@@ -39,7 +39,7 @@ static GLOBAL_REGISTRY: OnceLock<MetricsRegistry> = OnceLock::new();
 
 /// Get or initialize the global registry.
 pub fn global_registry() -> &'static MetricsRegistry {
-    GLOBAL_REGISTRY.get_or_init(MetricsRegistry::new)
+    GLOBAL_REGISTRY.get_or_init(MetricsRegistry::with_exemplars)
 }
 
 /// Snapshot of a single histogram data point.
@@ -83,16 +83,19 @@ pub enum MetricSnapshot {
     Counter {
         name: String,
         description: String,
+        unit: String,
         data_points: Vec<CounterDataPoint>,
     },
     Gauge {
         name: String,
         description: String,
+        unit: String,
         data_points: Vec<GaugeDataPoint>,
     },
     Histogram {
         name: String,
         description: String,
+        unit: String,
         boundaries: Vec<f64>,
         data_points: Vec<HistogramDataPoint>,
     },
@@ -121,6 +124,7 @@ pub struct MetricsRegistry {
     gauges: RwLock<HashMap<String, Gauge>>,
     histograms: RwLock<HashMap<String, Histogram>>,
     default_max_cardinality: usize,
+    capture_exemplars: bool,
 }
 
 impl Default for MetricsRegistry {
@@ -130,22 +134,30 @@ impl Default for MetricsRegistry {
 }
 
 impl MetricsRegistry {
+    /// Create an app-owned registry with exemplar capture disabled.
     pub fn new() -> Self {
-        Self {
-            counters: RwLock::new(HashMap::new()),
-            gauges: RwLock::new(HashMap::new()),
-            histograms: RwLock::new(HashMap::new()),
-            default_max_cardinality: DEFAULT_MAX_CARDINALITY,
-        }
+        Self::with_options(DEFAULT_MAX_CARDINALITY, false)
     }
 
-    /// Create a registry with a custom default cardinality limit for all metrics.
+    /// Create an app-owned registry that captures exemplars when a rolly
+    /// tracing layer provides a sampled span context.
+    pub fn with_exemplars() -> Self {
+        Self::with_options(DEFAULT_MAX_CARDINALITY, true)
+    }
+
+    /// Create a registry with a custom default cardinality limit and no exemplars.
     pub fn with_max_cardinality(max_cardinality: usize) -> Self {
+        Self::with_options(max_cardinality, false)
+    }
+
+    /// Configure default cardinality and whether to capture exemplars.
+    pub fn with_options(max_cardinality: usize, capture_exemplars: bool) -> Self {
         Self {
             counters: RwLock::new(HashMap::new()),
             gauges: RwLock::new(HashMap::new()),
             histograms: RwLock::new(HashMap::new()),
             default_max_cardinality: max_cardinality,
+            capture_exemplars,
         }
     }
 
@@ -188,11 +200,28 @@ impl MetricsRegistry {
         description: &str,
         max_cardinality: usize,
     ) -> Counter {
+        self.register_counter(name, description, "", max_cardinality)
+    }
+
+    /// Get or create a counter with an OTLP unit (for example `s` for seconds).
+    pub fn counter_with_unit(&self, name: &str, description: &str, unit: &str) -> Counter {
+        self.register_counter(name, description, unit, self.default_max_cardinality)
+    }
+
+    fn register_counter(
+        &self,
+        name: &str,
+        description: &str,
+        unit: &str,
+        max_cardinality: usize,
+    ) -> Counter {
         // Fast path: read lock
         {
             let counters = read_lock(&self.counters);
             if let Some(c) = counters.get(name) {
-                if c.inner.description != description || c.inner.max_cardinality != max_cardinality
+                if c.inner.description != description
+                    || c.inner.unit != unit
+                    || c.inner.max_cardinality != max_cardinality
                 {
                     tracing::warn!(
                         metric = name,
@@ -211,6 +240,8 @@ impl MetricsRegistry {
                 inner: Arc::new(CounterInner {
                     name: name.to_string(),
                     description: description.to_string(),
+                    unit: unit.to_string(),
+                    capture_exemplars: self.capture_exemplars,
                     max_cardinality,
                     overflow_warned: AtomicBool::new(false),
                     data: Mutex::new(HashMap::with_hasher(IdentityBuildHasher::default())),
@@ -231,11 +262,28 @@ impl MetricsRegistry {
         description: &str,
         max_cardinality: usize,
     ) -> Gauge {
+        self.register_gauge(name, description, "", max_cardinality)
+    }
+
+    /// Get or create a gauge with an OTLP unit (for example `s` for seconds).
+    pub fn gauge_with_unit(&self, name: &str, description: &str, unit: &str) -> Gauge {
+        self.register_gauge(name, description, unit, self.default_max_cardinality)
+    }
+
+    fn register_gauge(
+        &self,
+        name: &str,
+        description: &str,
+        unit: &str,
+        max_cardinality: usize,
+    ) -> Gauge {
         // Fast path: read lock
         {
             let gauges = read_lock(&self.gauges);
             if let Some(g) = gauges.get(name) {
-                if g.inner.description != description || g.inner.max_cardinality != max_cardinality
+                if g.inner.description != description
+                    || g.inner.unit != unit
+                    || g.inner.max_cardinality != max_cardinality
                 {
                     tracing::warn!(
                         metric = name,
@@ -254,6 +302,8 @@ impl MetricsRegistry {
                 inner: Arc::new(GaugeInner {
                     name: name.to_string(),
                     description: description.to_string(),
+                    unit: unit.to_string(),
+                    capture_exemplars: self.capture_exemplars,
                     max_cardinality,
                     overflow_warned: AtomicBool::new(false),
                     data: Mutex::new(HashMap::with_hasher(IdentityBuildHasher::default())),
@@ -282,11 +332,41 @@ impl MetricsRegistry {
         boundaries: &[f64],
         max_cardinality: usize,
     ) -> Histogram {
+        self.register_histogram(name, description, "", boundaries, max_cardinality)
+    }
+
+    /// Get or create a histogram with an OTLP unit (for example `s` for seconds).
+    pub fn histogram_with_unit(
+        &self,
+        name: &str,
+        description: &str,
+        unit: &str,
+        boundaries: &[f64],
+    ) -> Histogram {
+        self.register_histogram(
+            name,
+            description,
+            unit,
+            boundaries,
+            self.default_max_cardinality,
+        )
+    }
+
+    fn register_histogram(
+        &self,
+        name: &str,
+        description: &str,
+        unit: &str,
+        boundaries: &[f64],
+        max_cardinality: usize,
+    ) -> Histogram {
         // Fast path: read lock
         {
             let histograms = read_lock(&self.histograms);
             if let Some(h) = histograms.get(name) {
-                if h.inner.description != description || h.inner.max_cardinality != max_cardinality
+                if h.inner.description != description
+                    || h.inner.unit != unit
+                    || h.inner.max_cardinality != max_cardinality
                 {
                     tracing::warn!(
                         metric = name,
@@ -327,6 +407,8 @@ impl MetricsRegistry {
                 inner: Arc::new(HistogramInner {
                     name: name.to_string(),
                     description: description.to_string(),
+                    unit: unit.to_string(),
+                    capture_exemplars: self.capture_exemplars,
                     boundaries: sorted,
                     max_cardinality,
                     overflow_warned: AtomicBool::new(false),
@@ -355,6 +437,7 @@ impl MetricsRegistry {
                 snapshots.push(MetricSnapshot::Counter {
                     name: counter.inner.name.clone(),
                     description: counter.inner.description.clone(),
+                    unit: counter.inner.unit.clone(),
                     data_points,
                 });
             }
@@ -374,6 +457,7 @@ impl MetricsRegistry {
                 snapshots.push(MetricSnapshot::Gauge {
                     name: gauge.inner.name.clone(),
                     description: gauge.inner.description.clone(),
+                    unit: gauge.inner.unit.clone(),
                     data_points,
                 });
             }
@@ -405,6 +489,7 @@ impl MetricsRegistry {
                 snapshots.push(MetricSnapshot::Histogram {
                     name: histogram.inner.name.clone(),
                     description: histogram.inner.description.clone(),
+                    unit: histogram.inner.unit.clone(),
                     boundaries: histogram.inner.boundaries.clone(),
                     data_points,
                 });
@@ -530,6 +615,8 @@ fn capture_exemplar(value: ExemplarValue) -> Option<Exemplar> {
 struct CounterInner {
     name: String,
     description: String,
+    unit: String,
+    capture_exemplars: bool,
     max_cardinality: usize,
     overflow_warned: AtomicBool,
     data: Mutex<HashMap<u64, CounterDataPoint, IdentityBuildHasher>>,
@@ -547,7 +634,11 @@ impl Counter {
     /// Values above `i64::MAX` are clamped (OTLP counters use signed int64).
     pub fn add(&self, value: u64, attrs: &[(&str, &str)]) {
         let clamped = value.min(i64::MAX as u64) as i64;
-        let exemplar = capture_exemplar(ExemplarValue::Int(clamped));
+        let exemplar = if self.inner.capture_exemplars {
+            capture_exemplar(ExemplarValue::Int(clamped))
+        } else {
+            None
+        };
         let key = if attrs.is_empty() {
             0
         } else {
@@ -588,6 +679,8 @@ impl Counter {
 struct GaugeInner {
     name: String,
     description: String,
+    unit: String,
+    capture_exemplars: bool,
     max_cardinality: usize,
     overflow_warned: AtomicBool,
     data: Mutex<HashMap<u64, GaugeDataPoint, IdentityBuildHasher>>,
@@ -607,7 +700,11 @@ impl Gauge {
         if !value.is_finite() {
             return;
         }
-        let exemplar = capture_exemplar(ExemplarValue::Double(value));
+        let exemplar = if self.inner.capture_exemplars {
+            capture_exemplar(ExemplarValue::Double(value))
+        } else {
+            None
+        };
         let key = if attrs.is_empty() {
             0
         } else {
@@ -657,6 +754,8 @@ type HistogramEntry = (Attrs, HistogramState, Option<Exemplar>);
 struct HistogramInner {
     name: String,
     description: String,
+    unit: String,
+    capture_exemplars: bool,
     boundaries: Vec<f64>,
     max_cardinality: usize,
     overflow_warned: AtomicBool,
@@ -675,7 +774,11 @@ impl Histogram {
         if !value.is_finite() {
             return;
         }
-        let exemplar = capture_exemplar(ExemplarValue::Double(value));
+        let exemplar = if self.inner.capture_exemplars {
+            capture_exemplar(ExemplarValue::Double(value))
+        } else {
+            None
+        };
         // OTel explicit-bucket histograms use inclusive upper bounds:
         // value exactly equal to a boundary stays in the lower bucket.
         let bucket_idx = self.inner.boundaries.partition_point(|&b| b < value);

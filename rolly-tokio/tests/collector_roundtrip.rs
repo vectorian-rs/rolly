@@ -1,77 +1,145 @@
-//! Smoke test: verify traces/logs/metrics arrive at a real otel-collector.
+//! Real OTLP/HTTP round trip through the Collector's file exporter.
 //!
-//! Requires a running collector:
-//! ```sh
-//! docker run -d -p 4318:4318 -p 13133:13133 \
-//!   -v $(pwd)/tests/otel-config.yaml:/etc/otelcol/config.yaml \
-//!   otel/opentelemetry-collector:latest
-//! ```
-//!
-//! Run with: cargo test --features _bench collector_roundtrip -- --ignored
+//! From the workspace root, start the collector as in `.github/workflows/ci.yml`,
+//! then run `cargo test -p rolly-tokio --test collector_roundtrip -- --ignored`.
 
+use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 
-#[tokio::test(flavor = "multi_thread")]
-#[ignore]
-async fn traces_logs_metrics_arrive_at_collector() {
-    // Check collector health before proceeding
-    let client = reqwest::Client::new();
-    let health = client
-        .get("http://localhost:13133")
-        .timeout(Duration::from_secs(2))
-        .send()
-        .await;
+use opentelemetry_proto::tonic::metrics::v1::AggregationTemporality;
+use rolly_tokio::{start_metrics, MetricsConfig, MetricsRegistry};
+use serde_json::{json, Value};
 
-    match health {
-        Ok(resp) if resp.status().is_success() => {}
-        _ => {
-            panic!(
-                "otel-collector not reachable at localhost:13133; \
-                 start it with:\n  \
-                 docker run -d -p 4318:4318 -p 13133:13133 \
-                 -v $(pwd)/tests/otel-config.yaml:/etc/otelcol/config.yaml \
-                 otel/opentelemetry-collector:latest"
-            );
+#[tokio::test]
+#[ignore = "requires the real OTLP Collector configured in CI"]
+async fn histogram_arrives_at_collector_with_unit_buckets_counts_and_instance_id() {
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(1))
+        .build()
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            if client
+                .get("http://127.0.0.1:13133/")
+                .send()
+                .await
+                .is_ok_and(|r| r.status().is_success())
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
         }
-    }
+    })
+    .await
+    .expect("Collector did not become healthy");
 
-    let guard = rolly_tokio::init_global_once(rolly_tokio::TelemetryConfig {
-        service_name: "roundtrip-test".into(),
-        service_version: "0.0.1".into(),
-        environment: "test".into(),
-        otlp_traces_endpoint: Some("http://localhost:4318".into()),
-        otlp_logs_endpoint: Some("http://localhost:4318".into()),
-        otlp_metrics_endpoint: Some("http://localhost:4318".into()),
-        log_to_stderr: false,
-        use_metrics_interval: None,
-        metrics_flush_interval: Some(Duration::from_secs(1)),
-        sampling_rate: Some(1.0),
-        backpressure_strategy: rolly::BackpressureStrategy::Drop,
-        resource_attributes: vec![],
+    // Standalone metrics must work even when the app has its own global subscriber.
+    tracing::subscriber::set_global_default(tracing_subscriber::registry()).unwrap();
+    let registry = Arc::new(MetricsRegistry::new());
+    let duration =
+        registry.histogram_with_unit("request.duration", "Request duration", "s", &[0.125, 0.5]);
+    // Use a unique instance ID so stale file output can never satisfy the test.
+    let instance_id = format!(
+        "roundtrip-{}-{:?}",
+        std::process::id(),
+        std::time::SystemTime::now()
+    );
+    let config = MetricsConfig::default();
+    assert_eq!(config.interval, Duration::from_secs(60));
+    let guard = start_metrics(
+        "http://127.0.0.1:14318/v1/metrics",
+        registry,
+        MetricsConfig {
+            service_name: "roundtrip-test".into(),
+            resource_attributes: vec![("service.instance.id".into(), instance_id.clone())],
+            interval: Duration::from_millis(100),
+            ..config
+        },
+    )
+    .unwrap();
+    for value in [0.0625, 0.125, 0.25, 1.0] {
+        duration.observe(value, &[]);
+    }
+    // Assert periodic delivery before shutdown can send the final snapshot.
+    let file =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/collector-output/metrics.json");
+    let metric = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let contents = std::fs::read_to_string(&file).unwrap_or_default();
+            if let Some(metric) = find_metric(&contents, &instance_id) {
+                break metric;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        panic!(
+            "no request.duration for {instance_id} in {}",
+            file.display()
+        )
     });
 
-    // Create spans and events
-    {
-        let span = tracing::info_span!(
-            "roundtrip-span",
-            trace_id = "aabbccdd11223344aabbccdd11223344"
-        );
-        let _enter = span.enter();
-        tracing::info!("roundtrip-event");
+    assert_eq!(metric["unit"], "s");
+    let histogram = &metric["histogram"];
+    assert!(
+        histogram["aggregationTemporality"] == "AGGREGATION_TEMPORALITY_CUMULATIVE"
+            || histogram["aggregationTemporality"]
+                == json!(AggregationTemporality::Cumulative as i32)
+    );
+    let points = histogram["dataPoints"].as_array().unwrap();
+    assert_eq!(points.len(), 1);
+    let point = &points[0];
+    assert_eq!(point["explicitBounds"], json!([0.125, 0.5]));
+    assert_eq!(as_u64(&point["count"]), 4);
+    assert_eq!(
+        point["bucketCounts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(as_u64)
+            .collect::<Vec<_>>(),
+        [2, 1, 1]
+    );
+    assert_eq!(point["sum"], 1.4375);
+    guard.shutdown().await;
+}
+
+fn find_metric(contents: &str, instance_id: &str) -> Option<Value> {
+    for line in contents.lines() {
+        let Ok(payload) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        for resource in payload["resourceMetrics"].as_array().into_iter().flatten() {
+            let has_instance = resource["resource"]["attributes"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|attr| {
+                    attr["key"] == "service.instance.id"
+                        && attr["value"]["stringValue"] == instance_id
+                });
+            if has_instance {
+                for scope in resource["scopeMetrics"].as_array().into_iter().flatten() {
+                    if let Some(metric) = scope["metrics"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .find(|metric| metric["name"] == "request.duration")
+                    {
+                        return Some(metric.clone());
+                    }
+                }
+            }
+        }
     }
+    None
+}
 
-    // Record metrics
-    let ctr = rolly::counter("roundtrip_requests", "test counter");
-    ctr.add(1, &[("method", "GET")]);
-
-    let g = rolly::gauge("roundtrip_connections", "test gauge");
-    g.set(42.0, &[("pool", "main")]);
-
-    // Allow metrics flush to fire
-    tokio::time::sleep(Duration::from_secs(2)).await;
-
-    // Drop guard in a separate thread to avoid "runtime within runtime" panic.
-    std::thread::spawn(move || drop(guard)).join().unwrap();
-
-    // If we got here without panicking, the smoke test passes.
+fn as_u64(value: &Value) -> u64 {
+    value
+        .as_u64()
+        .or_else(|| value.as_str()?.parse().ok())
+        .expect("OTLP uint64")
 }

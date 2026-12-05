@@ -8,7 +8,7 @@ pub(crate) mod proto;
 pub mod trace_id;
 pub(crate) mod use_metrics;
 
-pub use metrics::{counter, gauge, histogram, Counter, Gauge, Histogram};
+pub use metrics::{counter, gauge, histogram, Counter, Gauge, Histogram, MetricsRegistry};
 pub use use_metrics::UseMetricsState;
 
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -20,7 +20,7 @@ use tracing_subscriber::{fmt, EnvFilter, Layer};
 
 // ── Drop counter ────────────────────────────────────────────────────────
 
-/// Global counter for telemetry messages dropped due to a full channel.
+/// Global counter for telemetry messages dropped by exporter admission limits.
 ///
 /// Shared across all exporter implementations (tokio, monoio, etc.).
 static DROPPED_TOTAL: AtomicU64 = AtomicU64::new(0);
@@ -33,7 +33,8 @@ pub fn increment_dropped_total() {
     DROPPED_TOTAL.fetch_add(1, Ordering::Relaxed);
 }
 
-/// Return the total number of telemetry messages dropped due to a full channel.
+/// Return the total number of telemetry messages dropped by exporter admission limits.
+/// Does not count coalesced cumulative snapshots or failed HTTP delivery.
 pub fn telemetry_dropped_total() -> u64 {
     DROPPED_TOTAL.load(Ordering::Relaxed)
 }
@@ -267,14 +268,20 @@ pub struct MetricsExportConfig {
 /// Collect current metric snapshots and encode as OTLP protobuf.
 ///
 /// Returns the encoded `ExportMetricsServiceRequest` bytes, ready to
-/// pass to `TelemetrySink::send_metrics()`. Returns `None` if no metrics
-/// have been recorded since the last collection.
-///
-/// The caller decides when and how often to call this.
+/// pass to `TelemetrySink::send_metrics()`. Returns `None` if the global
+/// registry contains no recorded series. Values are cumulative.
 pub fn collect_and_encode_metrics(config: &MetricsExportConfig) -> Option<Vec<u8>> {
+    collect_and_encode_registry(metrics::global_registry(), config)
+}
+
+/// Collect and OTLP-encode a full cumulative snapshot of an app-owned registry.
+pub fn collect_and_encode_registry(
+    registry: &MetricsRegistry,
+    config: &MetricsExportConfig,
+) -> Option<Vec<u8>> {
     use otlp_trace::{AnyValue, KeyValue};
 
-    let snapshots = metrics::global_registry().collect();
+    let snapshots = registry.collect();
     if snapshots.is_empty() {
         return None;
     }

@@ -5,8 +5,9 @@ receivers:
         endpoint: 0.0.0.0:4318
 
 exporters:
-  debug:
-    verbosity: detailed
+  file:
+    path: /out/metrics.json
+    flush_interval: 100ms
 
 extensions:
   health_check:
@@ -15,12 +16,6 @@ extensions:
 service:
   extensions: [health_check]
   pipelines:
-    traces:
-      receivers: [otlp]
-      exporters: [debug]
-    logs:
-      receivers: [otlp]
-      exporters: [debug]
     metrics:
       receivers: [otlp]
-      exporters: [debug]
+      exporters: [file]
