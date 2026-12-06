@@ -198,11 +198,13 @@ Units are OTLP instrument metadata, not point attributes; rolly does not convert
 
 ### Tokio export limits and delivery
 
-The default exporter retains at most 1,024 ordinary payloads and 8 MiB of ordinary payload bytes across the channel, batching, and uploads (batch assembly may briefly use one extra batch copy). Excess logs, traces, and caller-supplied metrics are dropped rather than blocking producers. Built-in periodic metrics use a separate budget: at most one snapshot in flight and the newest pending snapshot, up to 4 MiB each. Replaced snapshots can lose intermediate gauge values and exemplars, but later cumulative counts include earlier observations. Oversized snapshots are dropped without replacing a valid pending snapshot.
+Traces, logs, and caller-supplied metrics share one 8 MiB memory budget covering queued payloads and uploads in flight; each payload is charged its size plus 64 bytes. When the budget is full, the oldest queued payloads are dropped, starting with whichever signal holds the most, and producers never block. The first drop prints one warning, and every drop is counted by `telemetry_dropped_total()`. Uploads in flight use at most half the budget, so new data always has room (batch assembly may briefly use one extra batch copy).
+
+Built-in periodic metrics use a separate budget: at most one snapshot in flight and the newest pending snapshot, up to 4 MiB each. Replaced snapshots can lose intermediate gauge values and exemplars, but later cumulative counts include earlier observations. An oversized snapshot is dropped with a one-time warning, without replacing a valid pending snapshot.
 
 Each upload has a 10-second deadline covering retries, server-directed delays, and the response. Only HTTP 429, 502, 503 and 504, refused connections, and connections closed before a response are retried, with jittered backoff and `Retry-After` honored; a retry that would not fit the deadline is not attempted. Other statuses (including 204, 401 and 500), redirects, TLS failures and invalid URLs are not retried. A retry after a dropped connection can duplicate data, so delivery is at-least-once at best.
 
-An HTTP 200 is read as an OTLP acknowledgment. Partial rejections and warnings are reported but not retried, and a malformed, truncated or oversized acknowledgment is reported as unconfirmed delivery rather than success. Reports go to stderr without URLs, credentials or collector-provided text. Set custom byte budgets or deadline via `TokioExporter::start_with_limits` or `MetricsConfig::limits`.
+An HTTP 200 is read as an OTLP acknowledgment. Partial rejections and warnings are reported but not retried, and a malformed, truncated or oversized acknowledgment is reported as unconfirmed delivery rather than success. Reports go to stderr without URLs, credentials or collector-provided text. Set custom budgets or deadline via `TokioExporter::start_with_limits`, `try_init_global_with_limits`, or `MetricsConfig::limits`.
 
 ## OTel Semantic Fields
 

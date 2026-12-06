@@ -4,6 +4,7 @@
 //! over HTTP, plus convenience functions for one-liner telemetry setup.
 
 mod ack;
+mod buffer;
 mod delivery;
 mod exporter;
 #[cfg(test)]
@@ -40,7 +41,7 @@ impl MetricsFlushState {
     fn collect(&self, final_flush: bool) {
         // Serialize final collection against a periodic tick already running
         // on another runtime thread: an older snapshot must not publish last.
-        let mut stopped = self.stopped.lock().unwrap();
+        let mut stopped = buffer::lock(&self.stopped);
         if *stopped {
             return;
         }
@@ -240,6 +241,15 @@ pub fn init_global_once(config: TelemetryConfig) -> TelemetryGuard {
 /// HTTP client cannot be built. Returns [`InitError::SubscriberAlreadySet`]
 /// if a global tracing subscriber is already installed.
 pub fn try_init_global(config: TelemetryConfig) -> Result<TelemetryGuard, InitError> {
+    try_init_global_with_limits(config, ExporterLimits::default())
+}
+
+/// Same as [`try_init_global`], with custom exporter memory budgets and
+/// export deadline, e.g. a larger `max_metrics_snapshot_bytes`.
+pub fn try_init_global_with_limits(
+    config: TelemetryConfig,
+    limits: ExporterLimits,
+) -> Result<TelemetryGuard, InitError> {
     use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
     let export_traces = config.otlp_traces_endpoint.is_some();
@@ -276,13 +286,16 @@ pub fn try_init_global(config: TelemetryConfig) -> Result<TelemetryGuard, InitEr
             .otlp_logs_endpoint
             .as_deref()
             .map(|ep| format!("{}/v1/logs", ep));
-        Some(exporter::Exporter::start(ExporterConfig {
-            traces_url,
-            logs_url,
-            metrics_url,
-            backpressure_strategy: config.backpressure_strategy,
-            ..ExporterConfig::default()
-        })?)
+        Some(exporter::Exporter::start_with_limits(
+            ExporterConfig {
+                traces_url,
+                logs_url,
+                metrics_url,
+                backpressure_strategy: config.backpressure_strategy,
+                ..ExporterConfig::default()
+            },
+            limits,
+        )?)
     } else {
         None
     };
@@ -458,10 +471,12 @@ fn spawn_periodic(
     interval: Duration,
     mut collect: impl FnMut() + Send + 'static,
 ) -> tokio::task::JoinHandle<()> {
-    let first = tokio::time::Instant::now() + interval;
     tokio::spawn(async move {
-        let mut ticker = tokio::time::interval_at(first, interval);
+        // `interval` saturates huge periods instead of overflowing; its first
+        // tick completes immediately, so skip it.
+        let mut ticker = tokio::time::interval(interval);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        ticker.tick().await;
         loop {
             ticker.tick().await;
             collect();
@@ -516,5 +531,36 @@ mod tests {
             points[1], points[0],
             "exporter restart reset the cumulative series"
         );
+    }
+
+    #[tokio::test]
+    async fn huge_intervals_and_poisoned_locks_do_not_panic() {
+        let registry = Arc::new(MetricsRegistry::new());
+        registry.counter("requests", "").add(1, &[]);
+        let guard = start_metrics(
+            "http://127.0.0.1:1/v1/metrics",
+            registry,
+            MetricsConfig {
+                interval: Duration::MAX,
+                limits: ExporterLimits {
+                    export_timeout: Duration::from_millis(100),
+                    ..ExporterLimits::default()
+                },
+                ..MetricsConfig::default()
+            },
+        )
+        .unwrap();
+        let state = guard.metrics_flush.clone().unwrap();
+        let poisoner = state.clone();
+        let poisoned = std::thread::spawn(move || {
+            let _stopped = poisoner.stopped.lock().unwrap();
+            panic!("poison the metrics lock");
+        })
+        .join();
+        assert!(poisoned.is_err() && state.stopped.is_poisoned());
+        // The final collection still runs; the unreachable collector just fails.
+        tokio::time::timeout(Duration::from_secs(5), guard.shutdown())
+            .await
+            .unwrap();
     }
 }
