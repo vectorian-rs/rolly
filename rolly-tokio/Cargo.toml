@@ -2,6 +2,7 @@
 name = "rolly-tokio"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 description = "Tokio-based transport for rolly observability. Exporter, init helpers, and TelemetryGuard."

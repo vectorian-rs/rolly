@@ -1,15 +1,19 @@
 //! Opt-in disk spool for batches the collector could not take.
 //!
-//! Disk I/O runs on Tokio's blocking pool. Any I/O error turns the spool off
-//! with one warning; the exporter then works as if no disk was configured.
-//! Data deleted to stay within the size or age limit counts as dropped.
+//! Disk I/O runs on Tokio's blocking pool, each operation bounded by the
+//! export deadline. An I/O error or a stuck disk turns the spool off with one
+//! warning; the exporter then works as if no disk was configured. Data
+//! deleted to stay within the size or age limit counts as dropped.
 
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use bytes::Bytes;
 use rolly::spool::{Chunk, Discards, Spool, SpoolConfig};
+use tokio::task::spawn_blocking;
+use tokio::time::timeout;
 
 use crate::buffer::lock;
 
@@ -20,41 +24,61 @@ const REPLAY_BYTES: usize = 1024 * 1024;
 pub(crate) struct Spooler {
     /// `None` once an I/O error has turned the spool off.
     spool: Mutex<Option<Spool>>,
-    /// The spool is on and holds data to replay.
-    has_data: AtomicBool,
-    warned: [AtomicBool; 3],
+    /// Cleared when an I/O error or a stuck disk turns the spool off.
+    on: AtomicBool,
+    /// Per signal: the spool holds data to replay.
+    has_data: [AtomicBool; 3],
+    /// Longest wait for one disk operation.
+    timeout: Duration,
+    warned: [AtomicBool; 4],
 }
 
 impl Spooler {
-    pub(crate) async fn open(config: SpoolConfig) -> Option<Arc<Self>> {
-        match tokio::task::spawn_blocking(move || Spool::open(config)).await {
-            Ok(Ok(spool)) => Some(Arc::new(Self {
-                has_data: AtomicBool::new(!spool.is_empty()),
+    pub(crate) async fn open(config: SpoolConfig, limit: Duration) -> Option<Arc<Self>> {
+        match timeout(limit, spawn_blocking(move || Spool::open(config))).await {
+            Ok(Ok(Ok(spool))) => Some(Arc::new(Self {
+                has_data: std::array::from_fn(|signal| AtomicBool::new(spool.has_data(signal))),
                 spool: Mutex::new(Some(spool)),
+                on: AtomicBool::new(true),
+                timeout: limit,
                 warned: Default::default(),
             })),
-            Ok(Err(error)) => {
+            Ok(Ok(Err(error))) => {
                 eprintln!("rolly-tokio: disk buffer disabled: {error}");
                 None
             }
-            Err(_) => None,
+            Ok(Err(_)) => None,
+            Err(_) => {
+                eprintln!("rolly-tokio: disk buffer disabled: opening it timed out");
+                None
+            }
         }
     }
 
-    pub(crate) fn has_data(&self) -> bool {
-        self.has_data.load(Ordering::Relaxed)
+    /// Whether the spool is on and holds data of `signal` to replay.
+    pub(crate) fn has_data(&self, signal: usize) -> bool {
+        self.on.load(Ordering::Relaxed) && self.has_data[signal].load(Ordering::Relaxed)
     }
 
-    /// Append one batch. Returns false if the spool is off.
-    pub(crate) async fn append(self: &Arc<Self>, signal: usize, body: Bytes) -> bool {
-        self.blocking(move |spool| Ok(((), spool.append(signal, &body)?)))
-            .await
-            .is_some()
+    /// Append one batch of `payloads` payloads. Returns whether it was stored.
+    pub(crate) async fn append(
+        self: &Arc<Self>,
+        signal: usize,
+        body: Bytes,
+        payloads: usize,
+    ) -> bool {
+        let items = u32::try_from(payloads).unwrap_or(u32::MAX);
+        self.blocking(move |spool| {
+            let discards = spool.append(signal, &body, items)?;
+            Ok((discards.oversized == 0, discards))
+        })
+        .await
+        .unwrap_or(false)
     }
 
-    /// The oldest spooled batches within the age limit, if any.
-    pub(crate) async fn read(self: &Arc<Self>) -> Option<Chunk> {
-        self.blocking(|spool| spool.read(REPLAY_BYTES))
+    /// The oldest spooled batches of `signal` within the age limit, if any.
+    pub(crate) async fn read(self: &Arc<Self>, signal: usize) -> Option<Chunk> {
+        self.blocking(move |spool| spool.read(signal, REPLAY_BYTES))
             .await
             .flatten()
     }
@@ -66,37 +90,48 @@ impl Spooler {
     }
 
     /// Run a spool operation on the blocking pool. Returns `None` if the
-    /// spool is off or the operation failed, which turns it off.
+    /// spool is off or the operation failed or timed out, which turns it off.
     async fn blocking<T: Send + 'static>(
         self: &Arc<Self>,
         op: impl FnOnce(&mut Spool) -> io::Result<(T, Discards)> + Send + 'static,
     ) -> Option<T> {
+        if !self.on.load(Ordering::Relaxed) {
+            return None;
+        }
         let spooler = self.clone();
-        tokio::task::spawn_blocking(move || {
+        let task = spawn_blocking(move || {
             let mut guard = lock(&spooler.spool);
             let spool = guard.as_mut()?;
-            let result = op(spool);
-            let has_data = result.is_ok() && !spool.is_empty();
-            spooler.has_data.store(has_data, Ordering::Relaxed);
-            match result {
+            match op(spool) {
                 Ok((value, discards)) => {
+                    for (signal, flag) in spooler.has_data.iter().enumerate() {
+                        flag.store(spool.has_data(signal), Ordering::Relaxed);
+                    }
                     drop(guard);
                     spooler.report(discards);
                     Some(value)
                 }
                 Err(error) => {
+                    // Release the directory; the next start recovers the files.
                     *guard = None;
-                    eprintln!(
-                        "rolly-tokio: disk buffer disabled after an I/O error: {}",
-                        error.kind()
-                    );
+                    spooler.turn_off(&format!("an I/O error: {}", error.kind()));
                     None
                 }
             }
-        })
-        .await
-        .ok()
-        .flatten()
+        });
+        match timeout(self.timeout, task).await {
+            Ok(result) => result.ok().flatten(),
+            Err(_) => {
+                self.turn_off("a disk operation timed out");
+                None
+            }
+        }
+    }
+
+    fn turn_off(&self, reason: &str) {
+        if self.on.swap(false, Ordering::Relaxed) {
+            eprintln!("rolly-tokio: disk buffer disabled after {reason}");
+        }
     }
 
     fn report(&self, discards: Discards) {
@@ -104,6 +139,10 @@ impl Spooler {
             (
                 discards.full,
                 "disk buffer full; deleting the oldest spooled telemetry",
+            ),
+            (
+                discards.oversized,
+                "a batch is larger than the disk buffer's max_bytes; dropping it",
             ),
             (
                 discards.expired,

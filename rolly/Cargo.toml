@@ -2,6 +2,7 @@
 name = "rolly"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 description = "Lightweight Rust observability. Hand-rolled OTLP protobuf over HTTP, built on tracing."

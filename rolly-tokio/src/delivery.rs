@@ -64,6 +64,18 @@ impl Outcome {
     pub(crate) fn spillable(&self) -> bool {
         self.retryable() || *self == Self::Deadline
     }
+
+    /// The collector took the data or refused it as data it can never
+    /// accept, so sending it again cannot help. Other failures, such as
+    /// authentication or TLS errors, say nothing about the data.
+    pub(crate) fn settled(&self) -> bool {
+        match self {
+            Self::Delivered | Self::Warning | Self::PartialRejection(_) | Self::Unconfirmed => true,
+            // OTLP answers 400 for invalid data; 413 means the body is too large.
+            Self::Http(status) => matches!(status.as_u16(), 400 | 413),
+            _ => false,
+        }
+    }
 }
 
 impl From<Ack> for Outcome {
@@ -85,15 +97,18 @@ pub(crate) fn client() -> Result<reqwest::Client, reqwest::Error> {
         .map_err(reqwest::Error::without_url)
 }
 
+/// Send one export, retrying transient failures within `deadline`. Also
+/// returns the delay the server asked for on the last failure, if any.
 pub(crate) async fn upload(
     client: &reqwest::Client,
     url: &str,
     data: Bytes,
     deadline: Duration,
-) -> Outcome {
+) -> (Outcome, Duration) {
     let start = Instant::now();
     // After a 200, running out of time leaves delivery unconfirmed.
     let mut answered = false;
+    let mut last_retry_after = None;
     let result = timeout(deadline, async {
         let mut backoffs = BACKOFF.into_iter();
         loop {
@@ -112,6 +127,7 @@ pub(crate) async fn upload(
                 Ok(response) => (Outcome::Http(response.status()), retry_after(&response)),
                 Err(error) => (transport_failure(&error), None),
             };
+            last_retry_after = retry_after;
             let Some(backoff) = backoffs.next().filter(|_| failure.retryable()) else {
                 return failure;
             };
@@ -128,11 +144,12 @@ pub(crate) async fn upload(
         }
     })
     .await;
-    result.unwrap_or(if answered {
+    let outcome = result.unwrap_or(if answered {
         Outcome::Unconfirmed
     } else {
         Outcome::Deadline
-    })
+    });
+    (outcome, last_retry_after.unwrap_or_default())
 }
 
 fn retry_after(response: &reqwest::Response) -> Option<Duration> {
@@ -254,7 +271,7 @@ mod tests {
     async fn scripted(
         responses: Vec<Vec<u8>>,
         deadline: Duration,
-    ) -> (Outcome, Vec<(String, Vec<u8>, Instant)>) {
+    ) -> ((Outcome, Duration), Vec<(String, Vec<u8>, Instant)>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/v1/metrics", listener.local_addr().unwrap());
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
@@ -284,7 +301,7 @@ mod tests {
 
     #[tokio::test]
     async fn retries_otlp_statuses_and_honors_retry_after() {
-        let (outcome, requests) = scripted(
+        let ((outcome, _), requests) = scripted(
             vec![
                 reply("429 Too Many Requests", "Retry-After: 1\r\n", b""),
                 reply("502 Bad Gateway", "Retry-After: 0\r\n", b""),
@@ -305,7 +322,7 @@ mod tests {
     #[tokio::test]
     async fn stops_after_bounded_retries() {
         let unavailable = reply("504 Gateway Timeout", "Retry-After: 0\r\n", b"");
-        let (outcome, requests) = scripted(vec![unavailable; 5], Duration::from_secs(5)).await;
+        let ((outcome, _), requests) = scripted(vec![unavailable; 5], Duration::from_secs(5)).await;
         assert_eq!(outcome, Outcome::Http(StatusCode::GATEWAY_TIMEOUT));
         assert_eq!(requests.len(), 1 + BACKOFF.len());
     }
@@ -334,7 +351,7 @@ mod tests {
             ),
             ("204 No Content", "", StatusCode::NO_CONTENT),
         ] {
-            let (outcome, requests) = scripted(
+            let ((outcome, _), requests) = scripted(
                 vec![reply(status, headers, b""), OK.to_vec()],
                 Duration::from_secs(2),
             )
@@ -385,7 +402,7 @@ mod tests {
             ),
             ("truncated", truncated.to_vec(), Outcome::Unconfirmed),
         ] {
-            let (outcome, requests) =
+            let ((outcome, _), requests) =
                 scripted(vec![first, OK.to_vec()], Duration::from_secs(2)).await;
             assert_eq!(outcome, expected, "{name}");
             assert_eq!(requests.len(), 1, "{name}");
@@ -394,12 +411,12 @@ mod tests {
 
     #[tokio::test]
     async fn retries_a_disconnect_but_not_a_malformed_response() {
-        let (outcome, requests) =
+        let ((outcome, _), requests) =
             scripted(vec![Vec::new(), OK.to_vec()], Duration::from_secs(2)).await;
         assert_eq!(outcome, Outcome::Delivered);
         assert_eq!(requests.len(), 2);
 
-        let (outcome, requests) = scripted(
+        let ((outcome, _), requests) = scripted(
             vec![b"NOT HTTP\r\n\r\n".to_vec(), OK.to_vec()],
             Duration::from_secs(2),
         )
@@ -410,7 +427,7 @@ mod tests {
 
     #[tokio::test]
     async fn will_not_retry_before_retry_after_even_to_fit_deadline() {
-        let (outcome, requests) = scripted(
+        let ((outcome, retry_after), requests) = scripted(
             vec![
                 reply("504 Gateway Timeout", "Retry-After: 10\r\n", b""),
                 OK.to_vec(),
@@ -419,6 +436,7 @@ mod tests {
         )
         .await;
         assert_eq!(outcome, Outcome::Http(StatusCode::GATEWAY_TIMEOUT));
+        assert_eq!(retry_after, Duration::from_secs(10));
         assert_eq!(requests.len(), 1);
     }
 
@@ -431,7 +449,8 @@ mod tests {
             Bytes::new(),
             Duration::from_secs(2),
         )
-        .await;
+        .await
+        .0;
         assert_eq!(outcome, Outcome::InvalidRequest);
 
         // A plain HTTP server cannot complete a TLS handshake.
@@ -452,7 +471,8 @@ mod tests {
             Bytes::new(),
             Duration::from_secs(2),
         )
-        .await;
+        .await
+        .0;
         server.abort();
         assert_eq!(outcome, Outcome::Tls);
         assert_eq!(connections.load(Ordering::SeqCst), 1);
@@ -471,7 +491,8 @@ mod tests {
             Bytes::new(),
             Duration::from_millis(400),
         )
-        .await;
+        .await
+        .0;
         assert_eq!(outcome, Outcome::Unreachable);
         // One retry after 100-150 ms fits; the next 400-600 ms delay does not.
         assert!(start.elapsed() >= BACKOFF[0]);
@@ -493,7 +514,8 @@ mod tests {
             Bytes::new(),
             Duration::from_millis(300),
         )
-        .await;
+        .await
+        .0;
         server.abort();
         assert_eq!(outcome, Outcome::Deadline);
     }
@@ -527,7 +549,8 @@ mod tests {
             ),
         )
         .await
-        .unwrap();
+        .unwrap()
+        .0;
         server.abort();
         assert_eq!(outcome, Outcome::Unconfirmed);
     }
