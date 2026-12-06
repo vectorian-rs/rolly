@@ -196,7 +196,7 @@ fn parse_status_code(s: &str) -> Option<StatusCode> {
     }
 }
 
-fn now_nanos() -> u64 {
+pub(crate) fn now_nanos() -> u64 {
     SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
         .unwrap_or_default()

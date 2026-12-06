@@ -261,15 +261,14 @@ pub struct MetricsExportConfig {
     pub scope_name: String,
     /// Instrumentation scope version.
     pub scope_version: String,
-    /// Start time for cumulative metrics (nanos since epoch).
-    pub start_time: u64,
 }
 
 /// Collect current metric snapshots and encode as OTLP protobuf.
 ///
 /// Returns the encoded `ExportMetricsServiceRequest` bytes, ready to
 /// pass to `TelemetrySink::send_metrics()`. Returns `None` if the global
-/// registry contains no recorded series. Values are cumulative.
+/// registry contains no recorded series. Values are cumulative from the
+/// registry's creation.
 pub fn collect_and_encode_metrics(config: &MetricsExportConfig) -> Option<Vec<u8>> {
     collect_and_encode_registry(metrics::global_registry(), config)
 }
@@ -307,17 +306,13 @@ pub fn collect_and_encode_registry(
         });
     }
 
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos() as u64;
     Some(otlp_metrics::encode_export_metrics_request(
         &resource_attrs,
         &config.scope_name,
         &config.scope_version,
         &snapshots,
-        config.start_time,
-        now,
+        registry.start_time_unix_nano(),
+        otlp_layer::now_nanos(),
     ))
 }
 

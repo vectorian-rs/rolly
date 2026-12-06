@@ -432,10 +432,6 @@ fn metrics_encoding_config(
         resource_attributes,
         scope_name: constants::scope::DEFAULT_NAME.to_string(),
         scope_version: constants::scope::DEFAULT_VERSION.to_string(),
-        start_time: std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos() as u64,
     }
 }
 
@@ -470,4 +466,54 @@ fn spawn_periodic(
             collect();
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_http::{accept_request, OK};
+    use opentelemetry_proto::tonic::collector::metrics::v1::ExportMetricsServiceRequest;
+    use opentelemetry_proto::tonic::metrics::v1::metric::Data;
+    use prost::Message;
+    use tokio::io::AsyncWriteExt;
+
+    #[tokio::test]
+    async fn restarting_only_the_exporter_keeps_cumulative_counts_and_start_time() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/v1/metrics", listener.local_addr().unwrap());
+        let registry = Arc::new(MetricsRegistry::new());
+        registry
+            .histogram("request.duration", "", &[1.0])
+            .observe(0.5, &[]);
+        let config = MetricsConfig {
+            resource_attributes: vec![("service.instance.id".into(), "instance-1".into())],
+            ..MetricsConfig::default()
+        };
+
+        let mut points = Vec::new();
+        for _ in 0..2 {
+            // The 60 s interval never fires, so each run uploads only the
+            // final collection made on shutdown. Nothing is recorded between.
+            let guard = start_metrics(url.as_str(), registry.clone(), config.clone()).unwrap();
+            let ((), body) = tokio::join!(guard.shutdown(), async {
+                let (mut stream, (_, body)) = accept_request(&listener).await;
+                stream.write_all(OK).await.unwrap();
+                body
+            });
+            let request = ExportMetricsServiceRequest::decode(body.as_slice()).unwrap();
+            let metric = &request.resource_metrics[0].scope_metrics[0].metrics[0];
+            let Some(Data::Histogram(histogram)) = &metric.data else {
+                panic!("expected a histogram");
+            };
+            let point = &histogram.data_points[0];
+            assert!(point.start_time_unix_nano > 0);
+            assert!(point.start_time_unix_nano <= point.time_unix_nano);
+            points.push((point.count, point.start_time_unix_nano));
+        }
+        assert_eq!(points[0].0, 1);
+        assert_eq!(
+            points[1], points[0],
+            "exporter restart reset the cumulative series"
+        );
+    }
 }

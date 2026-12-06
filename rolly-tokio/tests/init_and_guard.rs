@@ -146,7 +146,6 @@ async fn spawn_metrics_loop_sends_metrics_through_sink() {
         resource_attributes: vec![],
         scope_name: "rolly".into(),
         scope_version: "0.0.1".into(),
-        start_time: 0,
     };
 
     let handle = rolly_tokio::spawn_metrics_loop(config, sink, Duration::from_millis(50));

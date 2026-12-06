@@ -119,12 +119,17 @@ impl MetricKind {
 }
 
 /// Central registry holding all counters, gauges, and histograms.
+///
+/// Counters and histograms accumulate for the registry's lifetime, so their
+/// exported start time is the registry's creation time. Restarting an
+/// exporter over the same registry does not reset cumulative series.
 pub struct MetricsRegistry {
     counters: RwLock<HashMap<String, Counter>>,
     gauges: RwLock<HashMap<String, Gauge>>,
     histograms: RwLock<HashMap<String, Histogram>>,
     default_max_cardinality: usize,
     capture_exemplars: bool,
+    start_time_unix_nano: u64,
 }
 
 impl Default for MetricsRegistry {
@@ -158,7 +163,13 @@ impl MetricsRegistry {
             histograms: RwLock::new(HashMap::new()),
             default_max_cardinality: max_cardinality,
             capture_exemplars,
+            start_time_unix_nano: crate::otlp_layer::now_nanos(),
         }
+    }
+
+    /// Start of the cumulative accumulation period (nanos since epoch).
+    pub(crate) fn start_time_unix_nano(&self) -> u64 {
+        self.start_time_unix_nano
     }
 
     /// Warn if a metric name is already used by a different instrument type.
@@ -598,10 +609,7 @@ fn capture_exemplar(enabled: bool, value: ExemplarValue) -> Option<Exemplar> {
     if trace_id == [0u8; 16] {
         return None;
     }
-    let time_unix_nano = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos() as u64;
+    let time_unix_nano = crate::otlp_layer::now_nanos();
     Some(Exemplar {
         trace_id,
         span_id,

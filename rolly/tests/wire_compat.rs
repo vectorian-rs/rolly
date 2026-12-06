@@ -51,7 +51,6 @@ fn app_registry_encodes_instrument_units_and_only_captures_opt_in_exemplars() {
         resource_attributes: vec![],
         scope_name: "test".into(),
         scope_version: "test".into(),
-        start_time: 1,
     };
     for (registry, expected_exemplars, expected_metrics) in
         [(&no_exemplars, 0, 3), (&with_exemplars, 1, 1)]

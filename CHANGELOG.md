@@ -15,6 +15,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Tokio OTLP delivery has an overall deadline, honors `Retry-After` on retryable failures, disables redirects, and reports partial rejection without retrying it.
 - App-owned registries no longer capture exemplars by default. Use `MetricsRegistry::with_exemplars()` to restore capture when a rolly tracing layer is present. The global registry is unchanged.
 - `MetricSnapshot` variants now carry a `unit` string (empty for instruments with no unit).
+- **Breaking:** `MetricsExportConfig::start_time` is removed. Cumulative points use the registry's creation time as `start_time_unix_nano`.
+
+### Fixed
+- Restarting an exporter over the same registry no longer resets cumulative counters and histograms: their start time no longer moves with the exporter.
 
 ## [0.16.0] - 2026-04-14
 
