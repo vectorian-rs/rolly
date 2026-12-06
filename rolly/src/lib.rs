@@ -5,6 +5,11 @@ pub(crate) mod otlp_log;
 pub(crate) mod otlp_metrics;
 pub(crate) mod otlp_trace;
 pub(crate) mod proto;
+/// On-disk spool that keeps telemetry while the OTLP collector is unreachable.
+///
+/// A low-level building block for the runtime crates (`rolly-tokio`,
+/// `rolly-monoio`); applications do not use it directly.
+pub mod spool;
 pub mod trace_id;
 pub(crate) mod use_metrics;
 
