@@ -25,6 +25,7 @@ fn make_counter_snapshots(n_metrics: usize, n_data_points: usize) -> Vec<MetricS
         .map(|i| MetricSnapshot::Counter {
             name: format!("http_requests_total_{}", i),
             description: format!("Total HTTP requests {}", i),
+            unit: String::new(),
             data_points: (0..n_data_points)
                 .map(|j| {
                     (
@@ -46,6 +47,7 @@ fn make_gauge_snapshots(n_metrics: usize, n_data_points: usize) -> Vec<MetricSna
         .map(|i| MetricSnapshot::Gauge {
             name: format!("cpu_usage_{}", i),
             description: format!("CPU usage {}", i),
+            unit: String::new(),
             data_points: (0..n_data_points)
                 .map(|j| {
                     (
@@ -65,6 +67,7 @@ fn make_histogram_snapshots(n_metrics: usize, n_data_points: usize) -> Vec<Metri
         .map(|i| MetricSnapshot::Histogram {
             name: format!("request_duration_{}", i),
             description: format!("Request duration {}", i),
+            unit: String::new(),
             boundaries: boundaries.clone(),
             data_points: (0..n_data_points)
                 .map(|j| HistogramDataPoint {

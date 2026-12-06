@@ -7,6 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- Tokio standalone metrics export from an app-owned registry, with a 60-second default interval, OTLP instrument units, and opt-in exemplars.
+- `try_init_global_with_limits` sets exporter memory budgets and the export deadline when installing the global subscriber.
+
+### Changed
+- Tokio keeps traces, logs and caller-supplied metrics in one byte budget (default 8 MiB; each payload costs its size plus 64 bytes) covering queued payloads and uploads in flight. When full, the oldest queued payloads are dropped and the first drop prints a warning. Uploads in flight use at most half the budget. Built-in cumulative metrics keep one in-flight snapshot and only the newest pending snapshot.
+- **Breaking:** `ExporterConfig::channel_capacity` is removed; `ExporterLimits::max_buffered_bytes` is the memory limit.
+- Tokio OTLP delivery has an overall deadline, honors `Retry-After` on retryable failures, and disables redirects. It retries only HTTP 429/502/503/504, refused connections and disconnects before a response; other statuses, TLS failures, invalid URLs, DNS failures and malformed responses are not retried.
+- Tokio reads an HTTP 200 as an OTLP acknowledgment: full success, success with a warning, partial rejection, or unconfirmed delivery (malformed, truncated or oversized). None of these are retried, and collector text is never logged.
+- `rolly-tokio` no longer depends on `prost` at runtime. A small private parser decodes the acknowledgment; prost remains a test-only reference.
+- App-owned registries no longer capture exemplars by default. Use `MetricsRegistry::with_exemplars()` to restore capture when a rolly tracing layer is present. The global registry is unchanged.
+- `MetricSnapshot` variants now carry a `unit` string (empty for instruments with no unit).
+- **Breaking:** `MetricsExportConfig::start_time` is removed. Cumulative points use the registry's creation time as `start_time_unix_nano`.
+
+### Fixed
+- A panicking metrics upload no longer stops metrics export for the rest of the process.
+- Metrics collection recovers from a poisoned lock instead of panicking, including in `TelemetryGuard::drop`.
+- Very large metrics or USE intervals (such as `Duration::MAX`) no longer panic.
+- Oversized metrics snapshots print a one-time warning with the size and the limit.
+- Restarting an exporter over the same registry no longer resets cumulative counters and histograms: their start time no longer moves with the exporter.
+
 ## [0.16.0] - 2026-04-14
 
 ### Changed

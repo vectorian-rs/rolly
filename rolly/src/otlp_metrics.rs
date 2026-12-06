@@ -182,10 +182,12 @@ fn encode_metric(buf: &mut Vec<u8>, snapshot: &MetricSnapshot, start_time: u64, 
         MetricSnapshot::Counter {
             name,
             description,
+            unit,
             data_points,
         } => {
             encode_string_field(buf, 1, name);
             encode_string_field(buf, 2, description);
+            encode_string_field(buf, 3, unit);
             // Sum (field 7)
             encode_message_field_in_place(buf, 7, |buf| {
                 encode_sum(buf, data_points, start_time, time);
@@ -194,10 +196,12 @@ fn encode_metric(buf: &mut Vec<u8>, snapshot: &MetricSnapshot, start_time: u64, 
         MetricSnapshot::Gauge {
             name,
             description,
+            unit,
             data_points,
         } => {
             encode_string_field(buf, 1, name);
             encode_string_field(buf, 2, description);
+            encode_string_field(buf, 3, unit);
             // Gauge (field 5)
             encode_message_field_in_place(buf, 5, |buf| {
                 encode_gauge_msg(buf, data_points, start_time, time);
@@ -206,11 +210,13 @@ fn encode_metric(buf: &mut Vec<u8>, snapshot: &MetricSnapshot, start_time: u64, 
         MetricSnapshot::Histogram {
             name,
             description,
+            unit,
             boundaries,
             data_points,
         } => {
             encode_string_field(buf, 1, name);
             encode_string_field(buf, 2, description);
+            encode_string_field(buf, 3, unit);
             // Histogram (field 9)
             encode_message_field_in_place(buf, 9, |buf| {
                 encode_histogram_msg(buf, data_points, boundaries, start_time, time);
@@ -267,6 +273,7 @@ mod tests {
         let snapshots = vec![MetricSnapshot::Counter {
             name: "http_requests_total".to_string(),
             description: "Total HTTP requests".to_string(),
+            unit: String::new(),
             data_points: vec![(
                 Arc::new(vec![
                     ("method".to_string(), "GET".to_string()),
@@ -305,6 +312,7 @@ mod tests {
         let snapshots = vec![MetricSnapshot::Gauge {
             name: "cpu_usage".to_string(),
             description: "CPU usage percentage".to_string(),
+            unit: String::new(),
             data_points: vec![(
                 Arc::new(vec![("core".to_string(), "0".to_string())]),
                 75.5,
@@ -338,6 +346,7 @@ mod tests {
         let snapshots = vec![MetricSnapshot::Counter {
             name: "c".to_string(),
             description: String::new(),
+            unit: String::new(),
             data_points: vec![(Arc::new(vec![]), 99, None)],
         }];
 
@@ -356,6 +365,7 @@ mod tests {
         let snapshots = vec![MetricSnapshot::Counter {
             name: "multi".to_string(),
             description: String::new(),
+            unit: String::new(),
             data_points: vec![
                 (Arc::new(vec![("k".to_string(), "a".to_string())]), 10, None),
                 (Arc::new(vec![("k".to_string(), "b".to_string())]), 20, None),
@@ -376,6 +386,7 @@ mod tests {
         let snapshots = vec![MetricSnapshot::Counter {
             name: "c".to_string(),
             description: String::new(),
+            unit: String::new(),
             data_points: vec![(Arc::new(vec![]), 1, None)],
         }];
 
@@ -394,6 +405,7 @@ mod tests {
         let snapshots = vec![MetricSnapshot::Counter {
             name: "c".to_string(),
             description: String::new(),
+            unit: String::new(),
             data_points: vec![(Arc::new(vec![]), 1, None)],
         }];
 
@@ -413,11 +425,13 @@ mod tests {
             MetricSnapshot::Counter {
                 name: "requests".to_string(),
                 description: String::new(),
+                unit: String::new(),
                 data_points: vec![(Arc::new(vec![]), 100, None)],
             },
             MetricSnapshot::Gauge {
                 name: "temperature".to_string(),
                 description: String::new(),
+                unit: String::new(),
                 data_points: vec![(Arc::new(vec![]), 36.6, None)],
             },
         ];
@@ -433,6 +447,7 @@ mod tests {
         let snapshots = vec![MetricSnapshot::Histogram {
             name: "request_duration".to_string(),
             description: "Request duration histogram".to_string(),
+            unit: String::new(),
             boundaries: vec![10.0, 50.0, 100.0],
             data_points: vec![crate::metrics::HistogramDataPoint {
                 attrs: Arc::new(vec![("method".to_string(), "GET".to_string())]),
@@ -470,6 +485,7 @@ mod tests {
         let snapshots = vec![MetricSnapshot::Histogram {
             name: "h".to_string(),
             description: String::new(),
+            unit: String::new(),
             boundaries: vec![10.0],
             data_points: vec![crate::metrics::HistogramDataPoint {
                 attrs: Arc::new(vec![]),
@@ -496,6 +512,7 @@ mod tests {
         let snapshots = vec![MetricSnapshot::Histogram {
             name: "h".to_string(),
             description: String::new(),
+            unit: String::new(),
             boundaries: vec![10.0],
             data_points: vec![crate::metrics::HistogramDataPoint {
                 attrs: Arc::new(vec![]),
@@ -522,6 +539,7 @@ mod tests {
         let snapshots = vec![MetricSnapshot::Histogram {
             name: "h".to_string(),
             description: String::new(),
+            unit: String::new(),
             boundaries: vec![10.0],
             data_points: vec![crate::metrics::HistogramDataPoint {
                 attrs: Arc::new(vec![("method".to_string(), "GET".to_string())]),
@@ -546,16 +564,19 @@ mod tests {
             MetricSnapshot::Counter {
                 name: "requests".to_string(),
                 description: String::new(),
+                unit: String::new(),
                 data_points: vec![(Arc::new(vec![]), 100, None)],
             },
             MetricSnapshot::Gauge {
                 name: "temperature".to_string(),
                 description: String::new(),
+                unit: String::new(),
                 data_points: vec![(Arc::new(vec![]), 36.6, None)],
             },
             MetricSnapshot::Histogram {
                 name: "latency".to_string(),
                 description: String::new(),
+                unit: String::new(),
                 boundaries: vec![10.0],
                 data_points: vec![crate::metrics::HistogramDataPoint {
                     attrs: Arc::new(vec![]),
@@ -581,6 +602,7 @@ mod tests {
         let snapshots = vec![MetricSnapshot::Counter {
             name: "c".to_string(),
             description: String::new(),
+            unit: String::new(),
             data_points: vec![(
                 Arc::new(vec![("method".to_string(), "GET".to_string())]),
                 1,
@@ -605,6 +627,7 @@ mod tests {
         let snapshots = vec![MetricSnapshot::Counter {
             name: "c".to_string(),
             description: String::new(),
+            unit: String::new(),
             data_points: vec![(Arc::new(vec![]), 42, exemplar)],
         }];
 
@@ -627,6 +650,7 @@ mod tests {
         let snapshots = vec![MetricSnapshot::Histogram {
             name: "h".to_string(),
             description: String::new(),
+            unit: String::new(),
             boundaries: vec![10.0],
             data_points: vec![crate::metrics::HistogramDataPoint {
                 attrs: Arc::new(vec![]),

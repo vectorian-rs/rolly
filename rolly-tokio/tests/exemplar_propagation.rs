@@ -70,10 +70,6 @@ async fn counter_exemplar_contains_span_trace_id() {
         resource_attributes: vec![],
         scope_name: "rolly".into(),
         scope_version: env!("CARGO_PKG_VERSION").into(),
-        start_time: std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos() as u64,
     };
     if let Some(data) = rolly::collect_and_encode_metrics(&metrics_config) {
         sink.send_metrics(data);

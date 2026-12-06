@@ -1,29 +1,34 @@
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bytes::Bytes;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot, Notify};
+use tokio::task::JoinSet;
 
+use crate::buffer::{lock, Buffer, Reservation, PAYLOAD_OVERHEAD};
+use crate::delivery::{self, Outcome};
 pub use rolly::BackpressureStrategy;
 
-/// Message types sent to the exporter background task.
+/// Messages exposed by the test/benchmark exporter.
 #[derive(Debug)]
 pub enum ExportMessage {
     Traces(Bytes),
     Logs(Bytes),
     Metrics(Bytes),
-    Flush(tokio::sync::oneshot::Sender<()>),
-    Shutdown(tokio::sync::oneshot::Sender<()>),
+    Flush(oneshot::Sender<()>),
+    Shutdown(oneshot::Sender<()>),
 }
 
 /// Configuration for the exporter.
-///
-/// Use `Default` for standard values (1024 channel, 512 batch, 1s flush, 4 concurrent).
 #[derive(Debug, Clone)]
 pub struct ExporterConfig {
     pub traces_url: Option<String>,
     pub logs_url: Option<String>,
     pub metrics_url: Option<String>,
-    pub channel_capacity: usize,
+    /// Maximum number of payloads per HTTP batch. Batches are also limited so
+    /// uploads in flight stay within half of
+    /// [`ExporterLimits::max_buffered_bytes`].
     pub batch_size: usize,
     pub flush_interval: Duration,
     pub max_concurrent_exports: usize,
@@ -36,7 +41,6 @@ impl Default for ExporterConfig {
             traces_url: None,
             logs_url: None,
             metrics_url: None,
-            channel_capacity: 1024,
             batch_size: 512,
             flush_interval: Duration::from_secs(1),
             max_concurrent_exports: 4,
@@ -45,74 +49,167 @@ impl Default for ExporterConfig {
     }
 }
 
+/// Memory budgets and delivery deadline for the Tokio exporter.
+#[derive(Debug, Clone)]
+pub struct ExporterLimits {
+    /// Memory for traces, logs and caller-supplied metrics, covering queued
+    /// payloads and uploads in flight. Each payload is charged its size plus
+    /// 64 bytes. When full, the oldest queued payloads are dropped; uploads in
+    /// flight use at most half. Batch assembly may briefly use one extra copy
+    /// of a batch.
+    pub max_buffered_bytes: usize,
+    /// Maximum size of each full cumulative snapshot. At most one is pending
+    /// and one is in flight, with a separate budget from ordinary payloads.
+    pub max_metrics_snapshot_bytes: usize,
+    /// Maximum time spent on one export, including all attempts and delays.
+    pub export_timeout: Duration,
+}
+
+impl Default for ExporterLimits {
+    fn default() -> Self {
+        Self {
+            max_buffered_bytes: 8 * 1024 * 1024,
+            max_metrics_snapshot_bytes: 4 * 1024 * 1024,
+            export_timeout: Duration::from_secs(10),
+        }
+    }
+}
+
 /// Handle to the exporter background task.
 #[derive(Clone)]
 pub struct Exporter {
-    tx: mpsc::Sender<ExportMessage>,
-    #[allow(dead_code)] // Only one strategy currently; field reserved for future variants
-    backpressure_strategy: BackpressureStrategy,
+    transport: Transport,
 }
 
-impl Exporter {
-    /// Start the exporter background task. Returns a handle for sending data.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the HTTP client cannot be built (e.g. TLS
-    /// backend misconfiguration) or if no tokio runtime is active.
-    pub fn start(config: ExporterConfig) -> Result<Self, StartError> {
-        // Verify a tokio runtime is available before doing anything.
-        let _handle = tokio::runtime::Handle::try_current().map_err(|_| StartError::NoRuntime)?;
+#[derive(Clone)]
+enum Transport {
+    Http(mpsc::UnboundedSender<Command>, Arc<Shared>),
+    #[cfg(any(test, feature = "_bench"))]
+    Test(mpsc::Sender<ExportMessage>),
+}
 
-        if config.channel_capacity == 0 {
-            return Err(StartError::InvalidConfig("channel_capacity must be > 0"));
-        }
+/// State shared by producers and the background worker.
+struct Shared {
+    enabled: [bool; 3],
+    buffer: Arc<Buffer>,
+    snapshots: SnapshotSlot,
+    /// Wakes the worker when a full batch or a snapshot is ready.
+    wake: Notify,
+    warned_full: AtomicBool,
+}
+
+struct SnapshotSlot {
+    limit: usize,
+    state: Mutex<SnapshotState>,
+    warned_oversized: AtomicBool,
+}
+
+#[derive(Default)]
+struct SnapshotState {
+    pending: Option<Bytes>,
+    in_flight: bool,
+    closed: bool,
+}
+
+/// Marks the snapshot upload finished when dropped, even if the upload panics.
+struct SnapshotHold(Arc<Shared>);
+
+impl Drop for SnapshotHold {
+    fn drop(&mut self) {
+        lock(&self.0.snapshots.state).in_flight = false;
+    }
+}
+
+type Ack = oneshot::Sender<()>;
+
+enum Command {
+    Flush(Ack),
+    Shutdown(Ack),
+}
+
+const TRACES: usize = 0;
+const LOGS: usize = 1;
+const METRICS: usize = 2;
+const SNAPSHOT: usize = 3;
+
+impl Exporter {
+    /// Start the exporter with the default memory budgets and export deadline.
+    pub fn start(config: ExporterConfig) -> Result<Self, StartError> {
+        Self::start_with_limits(config, ExporterLimits::default())
+    }
+
+    /// Start the exporter with custom memory budgets and export deadline.
+    ///
+    /// Requires a Tokio runtime. Returns an error for invalid limits or if the
+    /// HTTP client cannot be built.
+    pub fn start_with_limits(
+        config: ExporterConfig,
+        limits: ExporterLimits,
+    ) -> Result<Self, StartError> {
+        tokio::runtime::Handle::try_current().map_err(|_| StartError::NoRuntime)?;
         if config.flush_interval.is_zero() {
             return Err(StartError::InvalidConfig("flush_interval must be > 0"));
         }
+        if limits.max_buffered_bytes < 2 * PAYLOAD_OVERHEAD {
+            return Err(StartError::InvalidConfig(
+                "max_buffered_bytes must be at least 128",
+            ));
+        }
+        if limits.max_metrics_snapshot_bytes == 0 || limits.export_timeout.is_zero() {
+            return Err(StartError::InvalidConfig(
+                "snapshot budget and export timeout must be > 0",
+            ));
+        }
 
-        let (tx, rx) = mpsc::channel(config.channel_capacity);
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(10))
-            .build()
-            .map_err(StartError::HttpClient)?;
-        let batch_config = BatchConfig {
-            traces_url: config.traces_url,
-            logs_url: config.logs_url,
-            metrics_url: config.metrics_url,
-            batch_size: config.batch_size,
-        };
-        tokio::spawn(exporter_loop(
-            rx,
+        let client = delivery::client().map_err(StartError::HttpClient)?;
+        let urls = [config.traces_url, config.logs_url, config.metrics_url];
+        let shared = Arc::new(Shared {
+            enabled: std::array::from_fn(|i| urls[i].is_some()),
+            buffer: Arc::new(Buffer::new(
+                limits.max_buffered_bytes,
+                config.batch_size.max(1),
+            )),
+            snapshots: SnapshotSlot {
+                limit: limits.max_metrics_snapshot_bytes,
+                state: Mutex::default(),
+                warned_oversized: AtomicBool::new(false),
+            },
+            wake: Notify::new(),
+            warned_full: AtomicBool::new(false),
+        });
+        let (tx, rx) = mpsc::unbounded_channel();
+        let worker = Worker {
             client,
-            batch_config,
-            config.flush_interval,
-            config.max_concurrent_exports.max(1),
-        ));
+            urls,
+            timeout: limits.export_timeout,
+            concurrency: config.max_concurrent_exports.max(1),
+            shared: shared.clone(),
+            jobs: JoinSet::new(),
+            next_signal: 0,
+            ready: [false; 3],
+        };
+        tokio::spawn(worker.run(rx, config.flush_interval));
         Ok(Self {
-            tx,
-            backpressure_strategy: config.backpressure_strategy,
+            transport: Transport::Http(tx, shared),
         })
     }
 
     /// Create an exporter for testing that doesn't spawn the HTTP loop.
-    /// Returns the exporter and receiver so tests can read messages directly.
     #[cfg(any(test, feature = "_bench"))]
     pub fn start_test() -> (Self, mpsc::Receiver<ExportMessage>) {
         Self::start_test_with_capacity(64, BackpressureStrategy::Drop)
     }
 
-    /// Create a test exporter with a specific channel capacity and backpressure strategy.
+    /// Create a test exporter with a specific channel capacity.
     #[cfg(any(test, feature = "_bench"))]
     pub fn start_test_with_capacity(
         capacity: usize,
-        strategy: BackpressureStrategy,
+        _strategy: BackpressureStrategy,
     ) -> (Self, mpsc::Receiver<ExportMessage>) {
         let (tx, rx) = mpsc::channel(capacity);
         (
             Self {
-                tx,
-                backpressure_strategy: strategy,
+                transport: Transport::Test(tx),
             },
             rx,
         )
@@ -120,44 +217,81 @@ impl Exporter {
 
     /// Send encoded trace data to the exporter (non-blocking).
     pub fn send_traces(&self, data: Vec<u8>) {
-        self.try_send(ExportMessage::Traces(Bytes::from(data)));
+        self.send_data(TRACES, data);
     }
 
-    /// Send encoded log data to the exporter.
+    /// Send encoded log data to the exporter (non-blocking).
     pub fn send_logs(&self, data: Vec<u8>) {
-        self.try_send(ExportMessage::Logs(Bytes::from(data)));
+        self.send_data(LOGS, data);
     }
 
-    /// Send encoded metrics data to the exporter.
+    /// Send encoded metrics without assuming they are full cumulative snapshots.
     pub fn send_metrics(&self, data: Vec<u8>) {
-        self.try_send(ExportMessage::Metrics(Bytes::from(data)));
+        self.send_data(METRICS, data);
     }
 
-    fn try_send(&self, msg: ExportMessage) {
-        match self.tx.try_send(msg) {
-            Ok(()) => {}
-            Err(mpsc::error::TrySendError::Full(_)) => {
-                rolly::increment_dropped_total();
+    fn send_data(&self, signal: usize, data: Vec<u8>) {
+        let dropped = match &self.transport {
+            Transport::Http(_, shared) => shared.push(signal, data),
+            #[cfg(any(test, feature = "_bench"))]
+            Transport::Test(tx) => {
+                let data = Bytes::from(data);
+                let message = match signal {
+                    TRACES => ExportMessage::Traces(data),
+                    LOGS => ExportMessage::Logs(data),
+                    _ => ExportMessage::Metrics(data),
+                };
+                u64::from(tx.try_send(message).is_err())
             }
-            Err(mpsc::error::TrySendError::Closed(_)) => {
-                rolly::increment_dropped_total();
-            }
+        };
+        for _ in 0..dropped {
+            rolly::increment_dropped_total();
         }
     }
 
-    /// Flush all pending data. Blocks until the exporter has processed everything.
+    // Only the built-in collector can assert that every submission contains
+    // all cumulative series, so never replace caller-supplied metrics.
+    pub(crate) fn send_metrics_snapshot(&self, data: Vec<u8>) {
+        match &self.transport {
+            Transport::Http(_, shared) if shared.enabled[METRICS] => {
+                shared.snapshots.replace(data, &shared.wake);
+            }
+            _ => {}
+        }
+    }
+
+    /// Wait for pending uploads to finish attempting delivery.
+    /// Failures and partial rejections are reported to stderr.
     pub async fn flush(&self) {
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        if self.tx.send(ExportMessage::Flush(tx)).await.is_ok() {
-            let _ = rx.await;
-        }
+        self.control(false).await;
     }
 
-    /// Signal the exporter to stop after draining remaining messages.
-    /// Waits for the exporter loop to finish processing before returning.
+    /// Signal the exporter to stop after attempting delivery of queued data.
     pub async fn shutdown(&self) {
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        if self.tx.send(ExportMessage::Shutdown(tx)).await.is_ok() {
+        self.control(true).await;
+    }
+
+    async fn control(&self, shutdown: bool) {
+        let (done, rx) = oneshot::channel();
+        let sent = match &self.transport {
+            Transport::Http(tx, _) => tx
+                .send(if shutdown {
+                    Command::Shutdown(done)
+                } else {
+                    Command::Flush(done)
+                })
+                .is_ok(),
+            #[cfg(any(test, feature = "_bench"))]
+            Transport::Test(tx) => tx
+                .send(if shutdown {
+                    ExportMessage::Shutdown(done)
+                } else {
+                    ExportMessage::Flush(done)
+                })
+                .await
+                .is_ok(),
+        };
+        if sent {
             let _ = rx.await;
         }
     }
@@ -186,7 +320,7 @@ pub enum StartError {
     /// No tokio runtime is active. Call from within a `#[tokio::main]`
     /// or `tokio::runtime::Runtime` context.
     NoRuntime,
-    /// A configuration value is invalid (e.g. zero capacity or zero interval).
+    /// A configuration value is invalid (e.g. a zero interval).
     InvalidConfig(&'static str),
 }
 
@@ -211,285 +345,190 @@ impl std::error::Error for StartError {
 
 // ── Exporter background loop ────────────────────────────────────────────
 
-const RETRY_DELAYS: [Duration; 3] = [
-    Duration::from_millis(100),
-    Duration::from_millis(400),
-    Duration::from_millis(1600),
-];
-
-/// Immutable config for batch accumulation.
-struct BatchConfig {
-    traces_url: Option<String>,
-    logs_url: Option<String>,
-    metrics_url: Option<String>,
-    batch_size: usize,
-}
-
-/// Mutable state for batch accumulation and in-flight export tasks.
-struct BatchState {
-    traces: Vec<Bytes>,
-    logs: Vec<Bytes>,
-    metrics: Vec<Bytes>,
-    join_set: tokio::task::JoinSet<()>,
-}
-
-impl BatchState {
-    fn new() -> Self {
-        Self {
-            traces: Vec::new(),
-            logs: Vec::new(),
-            metrics: Vec::new(),
-            join_set: tokio::task::JoinSet::new(),
+impl Shared {
+    /// Queue a payload; returns how many payloads were dropped.
+    fn push(&self, signal: usize, data: Vec<u8>) -> u64 {
+        if !self.enabled[signal] {
+            return 0;
         }
-    }
-
-    fn batches_empty(&self) -> bool {
-        self.traces.is_empty() && self.logs.is_empty() && self.metrics.is_empty()
-    }
-
-    /// Flush all batches and drain in-flight tasks, retrying until
-    /// all local buffers are empty (handles semaphore contention).
-    async fn flush_and_drain(
-        &mut self,
-        config: &BatchConfig,
-        client: &reqwest::Client,
-        semaphore: &std::sync::Arc<tokio::sync::Semaphore>,
-    ) {
-        for _ in 0..64 {
-            self.flush_all(config, client, semaphore);
-            self.drain().await;
-            if self.batches_empty() {
-                return;
-            }
-            // Yield to let in-flight tasks complete and release permits.
-            tokio::task::yield_now().await;
+        let dropped = self.buffer.push(signal, data, &self.wake);
+        if dropped > 0 && !self.warned_full.swap(true, Ordering::Relaxed) {
+            eprintln!(
+                "rolly-tokio: export buffer full; dropping the oldest queued telemetry \
+                 (counted by telemetry_dropped_total)"
+            );
         }
+        dropped
     }
 
-    /// Route a single message into the appropriate batch, flushing when
-    /// the batch reaches `config.batch_size`.
-    fn collect(
-        &mut self,
-        msg: ExportMessage,
-        config: &BatchConfig,
-        client: &reqwest::Client,
-        semaphore: &std::sync::Arc<tokio::sync::Semaphore>,
-    ) {
-        match msg {
-            ExportMessage::Traces(data) => {
-                self.traces.push(data);
-                if self.traces.len() >= config.batch_size {
-                    flush_batch(
-                        &mut self.traces,
-                        config.traces_url.as_deref(),
-                        client,
-                        semaphore,
-                        &mut self.join_set,
-                    );
-                }
-            }
-            ExportMessage::Logs(data) => {
-                self.logs.push(data);
-                if self.logs.len() >= config.batch_size {
-                    flush_batch(
-                        &mut self.logs,
-                        config.logs_url.as_deref(),
-                        client,
-                        semaphore,
-                        &mut self.join_set,
-                    );
-                }
-            }
-            ExportMessage::Metrics(data) => {
-                self.metrics.push(data);
-                if self.metrics.len() >= config.batch_size {
-                    flush_batch(
-                        &mut self.metrics,
-                        config.metrics_url.as_deref(),
-                        client,
-                        semaphore,
-                        &mut self.join_set,
-                    );
-                }
-            }
-            // Control messages handled by the loop, not here
-            ExportMessage::Flush(_) | ExportMessage::Shutdown(_) => {}
+    fn take_snapshot(self: &Arc<Self>) -> Option<(Bytes, SnapshotHold)> {
+        let mut state = lock(&self.snapshots.state);
+        if state.in_flight {
+            return None;
         }
-    }
-
-    /// Flush all partial batches into export tasks.
-    fn flush_all(
-        &mut self,
-        config: &BatchConfig,
-        client: &reqwest::Client,
-        semaphore: &std::sync::Arc<tokio::sync::Semaphore>,
-    ) {
-        flush_batch(
-            &mut self.traces,
-            config.traces_url.as_deref(),
-            client,
-            semaphore,
-            &mut self.join_set,
-        );
-        flush_batch(
-            &mut self.logs,
-            config.logs_url.as_deref(),
-            client,
-            semaphore,
-            &mut self.join_set,
-        );
-        flush_batch(
-            &mut self.metrics,
-            config.metrics_url.as_deref(),
-            client,
-            semaphore,
-            &mut self.join_set,
-        );
-    }
-
-    /// Wait for all in-flight export tasks to complete.
-    async fn drain(&mut self) {
-        while self.join_set.join_next().await.is_some() {}
-    }
-
-    /// Reap completed tasks without blocking.
-    fn reap(&mut self) {
-        while self.join_set.try_join_next().is_some() {}
+        let body = state.pending.take()?;
+        state.in_flight = true;
+        Some((body, SnapshotHold(self.clone())))
     }
 }
 
-async fn exporter_loop(
-    mut rx: mpsc::Receiver<ExportMessage>,
-    client: reqwest::Client,
-    config: BatchConfig,
-    flush_interval: Duration,
-    max_concurrent_exports: usize,
-) {
-    use std::sync::Arc;
-    use tokio::sync::Semaphore;
-
-    let semaphore = Arc::new(Semaphore::new(max_concurrent_exports));
-    let mut state = BatchState::new();
-    let mut interval = tokio::time::interval(flush_interval);
-    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    interval.tick().await;
-
-    loop {
-        tokio::select! {
-            biased;
-            msg = rx.recv() => {
-                match msg {
-                    Some(ExportMessage::Flush(done)) => {
-                        state.flush_and_drain(&config, &client, &semaphore).await;
-                        let _ = done.send(());
-                    }
-                    Some(ExportMessage::Shutdown(done)) => {
-                        state.flush_and_drain(&config, &client, &semaphore).await;
-                        let _ = done.send(());
-                        break;
-                    }
-                    Some(msg) => {
-                        state.collect(msg, &config, &client, &semaphore);
-                    }
-                    None => {
-                        state.flush_and_drain(&config, &client, &semaphore).await;
-                        break;
-                    }
-                }
+impl SnapshotSlot {
+    fn replace(&self, data: Vec<u8>, wake: &Notify) {
+        if data.len() > self.limit {
+            if !self.warned_oversized.swap(true, Ordering::Relaxed) {
+                eprintln!(
+                    "rolly-tokio: dropping a {}-byte metrics snapshot over the {}-byte limit; \
+                     raise ExporterLimits::max_metrics_snapshot_bytes",
+                    data.len(),
+                    self.limit
+                );
             }
-            _ = interval.tick() => {
-                state.flush_all(&config, &client, &semaphore);
-            }
-        }
-
-        state.reap();
-    }
-}
-
-/// Concatenate batch payloads and spawn a concurrent POST task.
-///
-/// The semaphore permit is acquired synchronously (try_acquire) before
-/// spawning so that payloads cannot accumulate in an unbounded JoinSet
-/// when the collector is slow. If no permit is available, the batch is
-/// left for the next flush cycle.
-fn flush_batch(
-    batch: &mut Vec<Bytes>,
-    url: Option<&str>,
-    client: &reqwest::Client,
-    semaphore: &std::sync::Arc<tokio::sync::Semaphore>,
-    join_set: &mut tokio::task::JoinSet<()>,
-) {
-    if batch.is_empty() {
-        return;
-    }
-    let url = match url {
-        Some(u) => u,
-        None => {
-            batch.clear();
+            rolly::increment_dropped_total();
             return;
         }
-    };
-
-    let permit = match semaphore.clone().try_acquire_owned() {
-        Ok(permit) => permit,
-        Err(_) => return,
-    };
-
-    let total_len: usize = batch.iter().map(|b| b.len()).sum();
-    let mut payload = Vec::with_capacity(total_len);
-    for item in batch.drain(..) {
-        payload.extend_from_slice(&item);
+        // Convert outside the lock; the worker takes it on every loop pass.
+        let data = Bytes::from(data.into_boxed_slice());
+        let mut state = lock(&self.state);
+        if state.closed {
+            rolly::increment_dropped_total();
+            return;
+        }
+        // Coalescing is intentional: the newer snapshot carries the cumulative
+        // values. Older exemplars and intermediate gauge values may be lost.
+        let previous = state.pending.replace(data);
+        drop(state);
+        drop(previous);
+        wake.notify_one();
     }
-    let data = Bytes::from(payload);
-    let client = client.clone();
-    let url = url.to_string();
-
-    join_set.spawn(async move {
-        let _permit = permit;
-        post_with_retry(&client, &url, data).await;
-    });
 }
 
-/// POST with exponential backoff. On total failure, drop the batch.
-///
-/// Uses `eprintln!` intentionally — not `tracing::warn!` — because this runs
-/// inside the telemetry pipeline. Using tracing here would re-enter the OtlpLayer
-/// and cause infinite recursion.
-async fn post_with_retry(client: &reqwest::Client, url: &str, data: Bytes) {
-    for (attempt, delay) in RETRY_DELAYS.iter().enumerate() {
-        match client
-            .post(url)
-            .header("Content-Type", "application/x-protobuf")
-            .body(data.clone()) // Bytes::clone is O(1) — just an Arc bump
-            .send()
-            .await
-        {
-            Ok(resp) if resp.status().is_success() => return,
-            Ok(resp) => {
-                eprintln!(
-                    "rolly-tokio: export attempt {}/{} to {} failed: HTTP {}",
-                    attempt + 1,
-                    RETRY_DELAYS.len(),
-                    url,
-                    resp.status()
-                );
-            }
-            Err(e) => {
-                eprintln!(
-                    "rolly-tokio: export attempt {}/{} to {} failed: {}",
-                    attempt + 1,
-                    RETRY_DELAYS.len(),
-                    url,
-                    e
-                );
+struct Worker {
+    client: reqwest::Client,
+    urls: [Option<String>; 3],
+    timeout: Duration,
+    concurrency: usize,
+    shared: Arc<Shared>,
+    jobs: JoinSet<()>,
+    next_signal: usize,
+    /// Signals whose partial batches the timer marked for sending.
+    ready: [bool; 3],
+}
+
+impl Worker {
+    async fn run(mut self, mut rx: mpsc::UnboundedReceiver<Command>, flush_interval: Duration) {
+        let shared = self.shared.clone();
+        let mut interval = tokio::time::interval(flush_interval);
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        interval.tick().await;
+
+        loop {
+            self.dispatch(None, &mut true);
+            tokio::select! {
+                command = rx.recv() => {
+                    let flush = matches!(command, Some(Command::Flush(_)));
+                    self.drain(!flush).await;
+                    if let Some(Command::Flush(done) | Command::Shutdown(done)) = command {
+                        let _ = done.send(());
+                    }
+                    if !flush {
+                        break;
+                    }
+                }
+                _ = shared.wake.notified() => {}
+                _ = interval.tick() => {
+                    self.ready = std::array::from_fn(|s| shared.buffer.queued_len(s) > 0);
+                }
+                Some(result) = self.jobs.join_next(), if !self.jobs.is_empty() => {
+                    report_panic(result);
+                }
             }
         }
-        tokio::time::sleep(*delay).await;
     }
-    eprintln!(
-        "rolly-tokio: dropping batch after {} retries",
-        RETRY_DELAYS.len()
-    );
+
+    /// Send everything queued so far and wait for all uploads to finish.
+    async fn drain(&mut self, shutdown: bool) {
+        let barrier = if shutdown {
+            lock(&self.shared.snapshots.state).closed = true;
+            self.shared.buffer.close()
+        } else {
+            self.shared.buffer.barrier()
+        };
+        // Just one additional snapshot per flush. A live periodic producer
+        // must not keep this barrier open indefinitely.
+        let mut take_snapshot = true;
+        loop {
+            self.dispatch(Some(barrier), &mut take_snapshot);
+            match self.jobs.join_next().await {
+                Some(result) => report_panic(result),
+                None => break,
+            }
+        }
+    }
+
+    fn dispatch(&mut self, barrier: Option<u64>, take_snapshot: &mut bool) {
+        while self.jobs.len() < self.concurrency {
+            if !(0..4).any(|offset| {
+                let signal = (self.next_signal + offset) % 4;
+                if self.dispatch_one(signal, barrier, take_snapshot) {
+                    self.next_signal = (signal + 1) % 4;
+                    true
+                } else {
+                    false
+                }
+            }) {
+                break;
+            }
+        }
+    }
+
+    fn dispatch_one(
+        &mut self,
+        signal: usize,
+        barrier: Option<u64>,
+        take_snapshot: &mut bool,
+    ) -> bool {
+        let (body, reservation, snapshot) = if signal == SNAPSHOT {
+            if !*take_snapshot {
+                return false;
+            }
+            let Some((body, hold)) = self.shared.take_snapshot() else {
+                return false;
+            };
+            *take_snapshot = false;
+            (body, None, Some(hold))
+        } else {
+            // Partial batches wait for the timer, except during a drain.
+            let partial = barrier.is_some() || self.ready[signal];
+            let Some(batch) = self.shared.buffer.take(signal, barrier, partial) else {
+                return false;
+            };
+            // Keep a partial remainder ready if a timer marked it.
+            self.ready[signal] &= batch.remaining > 0;
+            (batch.body, Some(batch.reservation), None)
+        };
+
+        let url = self.urls[signal.min(METRICS)].as_ref().unwrap().clone();
+        let client = self.client.clone();
+        let timeout = self.timeout;
+        self.jobs.spawn(async move {
+            // Budgets are released when the upload ends, even on panic.
+            let _held: (Option<Reservation>, Option<SnapshotHold>) = (reservation, snapshot);
+            let outcome = delivery::upload(&client, &url, body, timeout).await;
+            if outcome != Outcome::Delivered {
+                let label = ["traces", "logs", "metrics", "metrics"][signal];
+                // Do not feed exporter diagnostics back through the tracing layer,
+                // or print request URLs or untrusted collector messages.
+                eprintln!("rolly-tokio: {label} export: {outcome}");
+            }
+        });
+        true
+    }
+}
+
+fn report_panic(result: Result<(), tokio::task::JoinError>) {
+    if let Err(error) = result {
+        eprintln!("rolly-tokio: export task failed: {error}");
+    }
 }
 
 #[cfg(test)]
@@ -530,7 +569,6 @@ mod tests {
             traces_url,
             logs_url,
             metrics_url: None,
-            channel_capacity: 16,
             batch_size: 512,
             flush_interval: Duration::from_secs(60),
             max_concurrent_exports: 4,
@@ -567,63 +605,104 @@ mod tests {
         exporter.shutdown().await;
     }
 
-    async fn respond_with_status(listener: &tokio::net::TcpListener, status: &str) {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let (mut stream, _) = listener.accept().await.unwrap();
-        let mut buf = [0u8; 65536];
-        let _ = stream.read(&mut buf).await;
-        let resp = format!(
-            "HTTP/1.1 {}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-            status
+    #[tokio::test]
+    async fn stalled_collector_keeps_the_newest_payloads_within_budget() {
+        use crate::test_http::{accept_request, OK};
+        use tokio::io::AsyncWriteExt;
+        use tokio::time::timeout;
+
+        const COST: usize = 4 + PAYLOAD_OVERHEAD;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let exporter = Exporter::start_with_limits(
+            ExporterConfig {
+                metrics_url: Some(format!("{base}/v1/metrics")),
+                traces_url: Some(format!("{base}/v1/traces")),
+                logs_url: Some(format!("{base}/v1/logs")),
+                batch_size: 1,
+                flush_interval: Duration::from_secs(60),
+                max_concurrent_exports: 2,
+                ..ExporterConfig::default()
+            },
+            ExporterLimits {
+                max_buffered_bytes: 6 * COST,
+                max_metrics_snapshot_bytes: 4,
+                export_timeout: Duration::from_secs(10),
+            },
+        )
+        .unwrap();
+        let Transport::Http(_, shared) = &exporter.transport else {
+            unreachable!()
+        };
+
+        // Occupy both upload slots with a stalled snapshot and trace upload.
+        exporter.send_metrics_snapshot(vec![1; 4]);
+        let (mut metrics, request) = accept_request(&listener).await;
+        assert_eq!(request, ("/v1/metrics".into(), vec![1; 4]));
+        exporter.send_traces(vec![11; 4]);
+        let (mut traces, request) = accept_request(&listener).await;
+        assert_eq!(request, ("/v1/traces".into(), vec![11; 4]));
+
+        // Five logs fit beside the trace upload; the oldest four are dropped.
+        let before = rolly::telemetry_dropped_total();
+        for n in 12..=20 {
+            exporter.send_logs(vec![n; 4]);
+            exporter.send_metrics_snapshot(vec![n; 4]);
+        }
+        exporter.send_metrics_snapshot(vec![21; 5]); // cannot displace the valid snapshot
+        assert_eq!(shared.buffer.usage(), (5 * COST, COST));
+        assert!(rolly::telemetry_dropped_total() - before >= 5);
+        assert_eq!(
+            lock(&shared.snapshots.state).pending.as_deref(),
+            Some(&[20; 4][..])
         );
-        stream.write_all(resp.as_bytes()).await.unwrap();
+
+        // Once the trace upload ends, the newest logs follow in order.
+        traces.write_all(OK).await.unwrap();
+        for n in 16..=20 {
+            let (mut log, request) = accept_request(&listener).await;
+            assert_eq!(request, ("/v1/logs".into(), vec![n; 4]));
+            log.write_all(OK).await.unwrap();
+        }
+        // Metrics never start a second upload while the first is stalled.
+        metrics.write_all(OK).await.unwrap();
+        let (mut newest, request) = accept_request(&listener).await;
+        assert_eq!(request, ("/v1/metrics".into(), vec![20; 4]));
+        newest.write_all(OK).await.unwrap();
+        timeout(Duration::from_secs(2), exporter.shutdown())
+            .await
+            .unwrap();
+        assert_eq!(shared.buffer.usage(), (0, 0));
     }
 
     #[tokio::test]
-    async fn post_with_retry_succeeds_on_first_attempt() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-
-        tokio::spawn(async move {
-            respond_with_status(&listener, "200 OK").await;
+    async fn a_panicking_snapshot_upload_releases_the_slot() {
+        let shared = Arc::new(Shared {
+            enabled: [true; 3],
+            buffer: Arc::new(Buffer::new(1024, 1)),
+            snapshots: SnapshotSlot {
+                limit: 16,
+                state: Mutex::default(),
+                warned_oversized: AtomicBool::new(false),
+            },
+            wake: Notify::new(),
+            warned_full: AtomicBool::new(false),
         });
-
-        let client = reqwest::Client::new();
-        let url = format!("http://{}/v1/traces", addr);
-        post_with_retry(&client, &url, Bytes::from_static(b"test")).await;
-    }
-
-    #[tokio::test]
-    async fn post_with_retry_retries_on_500_then_succeeds() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-
-        tokio::spawn(async move {
-            respond_with_status(&listener, "500 Internal Server Error").await;
-            respond_with_status(&listener, "200 OK").await;
-        });
-
-        let client = reqwest::Client::new();
-        let url = format!("http://{}/v1/traces", addr);
-        post_with_retry(&client, &url, Bytes::from_static(b"test")).await;
-    }
-
-    #[tokio::test]
-    async fn post_with_retry_gives_up_after_all_retries() {
-        // Takes ~2.1s due to real retry delays (100ms + 400ms + 1600ms)
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-
-        tokio::spawn(async move {
-            for _ in 0..3 {
-                respond_with_status(&listener, "500 Internal Server Error").await;
-            }
-        });
-
-        let client = reqwest::Client::new();
-        let url = format!("http://{}/v1/traces", addr);
-        post_with_retry(&client, &url, Bytes::from_static(b"test")).await;
-        // Returns without panic after exhausting retries
+        shared.snapshots.replace(vec![1], &shared.wake);
+        let (_, hold) = shared.take_snapshot().unwrap();
+        shared.snapshots.replace(vec![2], &shared.wake);
+        assert!(
+            shared.take_snapshot().is_none(),
+            "one snapshot upload at a time"
+        );
+        let result = tokio::spawn(async move {
+            let _hold = hold;
+            panic!("upload panicked");
+        })
+        .await;
+        assert!(result.is_err());
+        let (body, _) = shared.take_snapshot().unwrap();
+        assert_eq!(body, Bytes::from_static(&[2]));
     }
 
     #[tokio::test]
@@ -768,7 +847,6 @@ mod tests {
         let config = ExporterConfig {
             traces_url: None,
             logs_url: None,
-            channel_capacity: 16,
             metrics_url: None,
             batch_size: 100,
             flush_interval: Duration::from_millis(500),
@@ -818,7 +896,6 @@ mod tests {
             traces_url: Some(format!("http://{}/v1/traces", addr)),
             logs_url: None,
             metrics_url: None,
-            channel_capacity: 16,
             batch_size: 3,
             flush_interval: Duration::from_secs(60),
             max_concurrent_exports: 4,
@@ -877,7 +954,6 @@ mod tests {
             traces_url: Some(format!("http://{}/v1/traces", addr)),
             logs_url: None,
             metrics_url: None,
-            channel_capacity: 16,
             batch_size: 100, // large batch size — won't trigger batch flush
             flush_interval: Duration::from_millis(200), // short interval
             max_concurrent_exports: 4,
@@ -927,7 +1003,6 @@ mod tests {
             traces_url: Some(format!("http://{}/v1/traces", addr)),
             logs_url: None,
             metrics_url: None,
-            channel_capacity: 16,
             batch_size: 100, // large — won't trigger automatically
             flush_interval: Duration::from_secs(60), // long — won't trigger on time
             max_concurrent_exports: 4,
@@ -977,7 +1052,6 @@ mod tests {
             traces_url: Some(format!("http://{}/v1/traces", addr)),
             logs_url: None,
             metrics_url: None,
-            channel_capacity: 16,
             batch_size: 100,
             flush_interval: Duration::from_secs(60),
             max_concurrent_exports: 4,
@@ -1034,7 +1108,6 @@ mod tests {
             traces_url: Some(format!("http://{}/v1/traces", addr)),
             logs_url: Some(format!("http://{}/v1/logs", addr)),
             metrics_url: None,
-            channel_capacity: 16,
             batch_size: 2,
             flush_interval: Duration::from_secs(60),
             max_concurrent_exports: 4,
@@ -1117,7 +1190,6 @@ mod tests {
             traces_url: Some(format!("http://{}/v1/traces", addr)),
             logs_url: None,
             metrics_url: None,
-            channel_capacity: 64,
             batch_size: 1, // flush on every message — creates many concurrent posts
             flush_interval: Duration::from_secs(60),
             max_concurrent_exports: 8,
@@ -1183,7 +1255,6 @@ mod tests {
             traces_url: Some(format!("http://{}/v1/traces", addr)),
             logs_url: None,
             metrics_url: None,
-            channel_capacity: 64,
             batch_size: 1,
             flush_interval: Duration::from_secs(60),
             max_concurrent_exports: max_exports,

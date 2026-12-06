@@ -3,31 +3,74 @@
 //! Provides [`TokioExporter`] for batching and shipping OTLP telemetry
 //! over HTTP, plus convenience functions for one-liner telemetry setup.
 
+mod ack;
+mod buffer;
+mod delivery;
 mod exporter;
+#[cfg(test)]
+mod test_http;
 
 // Re-export the public API from the exporter module
 pub use exporter::ExportMessage;
 pub use exporter::Exporter as TokioExporter;
-pub use exporter::ExporterConfig;
 pub use exporter::StartError;
+pub use exporter::{ExporterConfig, ExporterLimits};
 
 /// Guard that flushes pending telemetry on drop.
 ///
-/// Hold this in your main function to ensure all spans are exported
-/// before shutdown. On a `current_thread` tokio runtime, `Drop` can
-/// only trigger a best-effort async drain; call [`TelemetryGuard::shutdown`]
-/// when you need deterministic delivery. Created by [`init_global_once`]
+/// Hold this in your main function to let pending export attempts finish
+/// before shutdown. On a `current_thread` Tokio runtime, `Drop` can only
+/// trigger a best-effort async drain; call [`TelemetryGuard::shutdown`] to
+/// wait for the drain. Created by [`init_global_once`] or [`start_metrics`],
 /// or manually.
 pub struct TelemetryGuard {
     exporter: Option<exporter::Exporter>,
     task_handles: Vec<tokio::task::JoinHandle<()>>,
     /// Stored so we can do one final metrics collect on shutdown.
-    metrics_flush: Option<MetricsFlushState>,
+    metrics_flush: Option<Arc<MetricsFlushState>>,
 }
 
 struct MetricsFlushState {
     config: MetricsExportConfig,
-    sink: Arc<dyn TelemetrySink>,
+    exporter: TokioExporter,
+    registry: Option<Arc<MetricsRegistry>>,
+    stopped: std::sync::Mutex<bool>,
+}
+
+impl MetricsFlushState {
+    fn collect(&self, final_flush: bool) {
+        // Serialize final collection against a periodic tick already running
+        // on another runtime thread: an older snapshot must not publish last.
+        let mut stopped = buffer::lock(&self.stopped);
+        if *stopped {
+            return;
+        }
+        *stopped = final_flush;
+        let registry = match &self.registry {
+            Some(registry) => registry.as_ref(),
+            None => rolly::metrics::global_registry(),
+        };
+        if let Some(data) = rolly::collect_and_encode_registry(registry, &self.config) {
+            self.exporter.send_metrics_snapshot(data);
+        }
+    }
+
+    fn spawn(
+        exporter: TokioExporter,
+        registry: Option<Arc<MetricsRegistry>>,
+        config: MetricsExportConfig,
+        interval: Duration,
+    ) -> (Arc<Self>, tokio::task::JoinHandle<()>) {
+        let state = Arc::new(Self {
+            config,
+            exporter,
+            registry,
+            stopped: std::sync::Mutex::new(false),
+        });
+        let periodic = state.clone();
+        let task = spawn_periodic(interval, move || periodic.collect(false));
+        (state, task)
+    }
 }
 
 impl From<exporter::Exporter> for TelemetryGuard {
@@ -47,17 +90,8 @@ impl TelemetryGuard {
     /// `current_thread` tokio runtime and you need a deterministic drain.
     pub async fn shutdown(mut self) {
         self.abort_tasks();
-        if let Some(mf) = self.metrics_flush.take() {
-            if let Some(ref exporter) = self.exporter {
-                // Drain channel first to make room for final metrics
-                exporter.flush().await;
-                if let Some(data) = rolly::collect_and_encode_metrics(&mf.config) {
-                    mf.sink.send_metrics(data);
-                }
-            }
-        }
+        self.final_metrics_flush();
         if let Some(exporter) = self.exporter.take() {
-            exporter.flush().await;
             exporter.shutdown().await;
         }
     }
@@ -71,10 +105,8 @@ impl TelemetryGuard {
     /// Collect any metrics still in the registry and send them through
     /// the sink, so the last interval is not lost on shutdown.
     fn final_metrics_flush(&self) {
-        if let Some(ref mf) = self.metrics_flush {
-            if let Some(data) = rolly::collect_and_encode_metrics(&mf.config) {
-                mf.sink.send_metrics(data);
-            }
+        if let Some(state) = &self.metrics_flush {
+            state.collect(true);
         }
     }
 }
@@ -84,10 +116,7 @@ impl Drop for TelemetryGuard {
         self.abort_tasks();
         self.final_metrics_flush();
         if let Some(ref exporter) = self.exporter {
-            let flush_shutdown = async {
-                exporter.flush().await;
-                exporter.shutdown().await;
-            };
+            let shutdown = exporter.shutdown();
             // If we're inside a tokio runtime, use block_in_place to avoid
             // the "cannot start a runtime from within a runtime" panic.
             if let Ok(handle) = tokio::runtime::Handle::try_current() {
@@ -96,14 +125,13 @@ impl Drop for TelemetryGuard {
                 // the work and hope the runtime lives long enough.
                 if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread {
                     tokio::task::block_in_place(|| {
-                        handle.block_on(flush_shutdown);
+                        handle.block_on(shutdown);
                     });
                 } else {
                     // current_thread runtime: spawn the flush and let it
                     // complete on the next poll. We cannot block here.
                     let exporter = exporter.clone();
                     handle.spawn(async move {
-                        exporter.flush().await;
                         exporter.shutdown().await;
                     });
                 }
@@ -113,7 +141,7 @@ impl Drop for TelemetryGuard {
                     .enable_all()
                     .build();
                 if let Ok(rt) = rt {
-                    rt.block_on(flush_shutdown);
+                    rt.block_on(shutdown);
                 }
             }
         }
@@ -213,6 +241,15 @@ pub fn init_global_once(config: TelemetryConfig) -> TelemetryGuard {
 /// HTTP client cannot be built. Returns [`InitError::SubscriberAlreadySet`]
 /// if a global tracing subscriber is already installed.
 pub fn try_init_global(config: TelemetryConfig) -> Result<TelemetryGuard, InitError> {
+    try_init_global_with_limits(config, ExporterLimits::default())
+}
+
+/// Same as [`try_init_global`], with custom exporter memory budgets and
+/// export deadline, e.g. a larger `max_metrics_snapshot_bytes`.
+pub fn try_init_global_with_limits(
+    config: TelemetryConfig,
+    limits: ExporterLimits,
+) -> Result<TelemetryGuard, InitError> {
     use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
     let export_traces = config.otlp_traces_endpoint.is_some();
@@ -249,13 +286,16 @@ pub fn try_init_global(config: TelemetryConfig) -> Result<TelemetryGuard, InitEr
             .otlp_logs_endpoint
             .as_deref()
             .map(|ep| format!("{}/v1/logs", ep));
-        Some(exporter::Exporter::start(ExporterConfig {
-            traces_url,
-            logs_url,
-            metrics_url,
-            backpressure_strategy: config.backpressure_strategy,
-            ..ExporterConfig::default()
-        })?)
+        Some(exporter::Exporter::start_with_limits(
+            ExporterConfig {
+                traces_url,
+                logs_url,
+                metrics_url,
+                backpressure_strategy: config.backpressure_strategy,
+                ..ExporterConfig::default()
+            },
+            limits,
+        )?)
     } else {
         None
     };
@@ -293,43 +333,28 @@ pub fn try_init_global(config: TelemetryConfig) -> Result<TelemetryGuard, InitEr
     // Spawn USE metrics polling (Linux only)
     #[cfg(target_os = "linux")]
     if let Some(interval) = config.use_metrics_interval {
-        let handle = tokio::spawn(async move {
-            let mut state = UseMetricsState::default();
-            let mut ticker = tokio::time::interval(interval);
-            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            ticker.tick().await;
-            loop {
-                ticker.tick().await;
-                rolly::collect_use_metrics(&mut state);
-            }
-        });
-        task_handles.push(handle);
+        let mut state = UseMetricsState::default();
+        task_handles.push(spawn_periodic(interval, move || {
+            rolly::collect_use_metrics(&mut state)
+        }));
     }
 
-    // Spawn metrics aggregation loop
     let metrics_flush = if export_metrics {
-        let flush_interval = config
-            .metrics_flush_interval
-            .unwrap_or(Duration::from_secs(10));
-        let metrics_config = MetricsExportConfig {
-            service_name: config.service_name,
-            service_version: config.service_version,
-            environment: config.environment,
-            resource_attributes: config.resource_attributes,
-            scope_name: "rolly".to_string(),
-            scope_version: env!("CARGO_PKG_VERSION").to_string(),
-            start_time: std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_nanos() as u64,
-        };
-        let guard_state = MetricsFlushState {
-            config: metrics_config.clone(),
-            sink: sink.clone(),
-        };
-        let handle = spawn_metrics_loop(metrics_config, sink, flush_interval);
-        task_handles.push(handle);
-        Some(guard_state)
+        let (state, task) = MetricsFlushState::spawn(
+            exporter.as_ref().unwrap().clone(),
+            None,
+            metrics_encoding_config(
+                config.service_name,
+                config.service_version,
+                config.environment,
+                config.resource_attributes,
+            ),
+            config
+                .metrics_flush_interval
+                .unwrap_or(Duration::from_secs(10)),
+        );
+        task_handles.push(task);
+        Some(state)
     } else {
         None
     };
@@ -339,6 +364,89 @@ pub fn try_init_global(config: TelemetryConfig) -> Result<TelemetryGuard, InitEr
         task_handles,
         metrics_flush,
     })
+}
+
+/// Configuration for standalone metrics export.
+#[derive(Debug, Clone)]
+pub struct MetricsConfig {
+    pub service_name: String,
+    pub service_version: String,
+    pub environment: String,
+    pub resource_attributes: Vec<(String, String)>,
+    /// Defaults to 60 seconds. The first collection waits one full interval.
+    pub interval: Duration,
+    pub limits: ExporterLimits,
+}
+
+impl Default for MetricsConfig {
+    fn default() -> Self {
+        Self {
+            service_name: constants::defaults::SERVICE_NAME.to_string(),
+            service_version: constants::defaults::SERVICE_VERSION.to_string(),
+            environment: constants::defaults::ENVIRONMENT.to_string(),
+            resource_attributes: Vec::new(),
+            interval: Duration::from_secs(60),
+            limits: ExporterLimits::default(),
+        }
+    }
+}
+
+/// Start metrics-only OTLP/HTTP export from an app-owned registry.
+/// Does not install or modify a tracing subscriber. Use
+/// [`MetricsRegistry::new()`] for no exemplars, or opt in using
+/// [`MetricsRegistry::with_exemplars()`] with a compatible tracing layer.
+///
+/// Pass the full metrics URL (including `/v1/metrics`), and call
+/// [`TelemetryGuard::shutdown`] to collect once more and drain the exporter.
+pub fn start_metrics(
+    metrics_url: impl Into<String>,
+    registry: Arc<MetricsRegistry>,
+    config: MetricsConfig,
+) -> Result<TelemetryGuard, StartError> {
+    if config.interval.is_zero() {
+        return Err(StartError::InvalidConfig("metrics interval must be > 0"));
+    }
+    let exporter = TokioExporter::start_with_limits(
+        ExporterConfig {
+            metrics_url: Some(metrics_url.into()),
+            // Snapshots wake the worker directly; the batch timer has no work here.
+            flush_interval: config.interval,
+            ..ExporterConfig::default()
+        },
+        config.limits,
+    )?;
+    let (state, task) = MetricsFlushState::spawn(
+        exporter.clone(),
+        Some(registry),
+        metrics_encoding_config(
+            config.service_name,
+            config.service_version,
+            config.environment,
+            config.resource_attributes,
+        ),
+        config.interval,
+    );
+    Ok(TelemetryGuard {
+        exporter: Some(exporter),
+        task_handles: vec![task],
+        metrics_flush: Some(state),
+    })
+}
+
+fn metrics_encoding_config(
+    service_name: String,
+    service_version: String,
+    environment: String,
+    resource_attributes: Vec<(String, String)>,
+) -> MetricsExportConfig {
+    MetricsExportConfig {
+        service_name,
+        service_version,
+        environment,
+        resource_attributes,
+        scope_name: constants::scope::DEFAULT_NAME.to_string(),
+        scope_version: constants::scope::DEFAULT_VERSION.to_string(),
+    }
 }
 
 /// Start the metrics aggregation loop as a background tokio task.
@@ -352,15 +460,107 @@ pub fn spawn_metrics_loop(
     sink: Arc<dyn TelemetrySink>,
     interval: Duration,
 ) -> tokio::task::JoinHandle<()> {
+    spawn_periodic(interval, move || {
+        if let Some(data) = rolly::collect_and_encode_metrics(&config) {
+            sink.send_metrics(data);
+        }
+    })
+}
+
+fn spawn_periodic(
+    interval: Duration,
+    mut collect: impl FnMut() + Send + 'static,
+) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
+        // `interval` saturates huge periods instead of overflowing; its first
+        // tick completes immediately, so skip it.
         let mut ticker = tokio::time::interval(interval);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         ticker.tick().await;
         loop {
             ticker.tick().await;
-            if let Some(data) = rolly::collect_and_encode_metrics(&config) {
-                sink.send_metrics(data);
-            }
+            collect();
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_http::{accept_request, OK};
+    use opentelemetry_proto::tonic::collector::metrics::v1::ExportMetricsServiceRequest;
+    use opentelemetry_proto::tonic::metrics::v1::metric::Data;
+    use prost::Message;
+    use tokio::io::AsyncWriteExt;
+
+    #[tokio::test]
+    async fn restarting_only_the_exporter_keeps_cumulative_counts_and_start_time() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/v1/metrics", listener.local_addr().unwrap());
+        let registry = Arc::new(MetricsRegistry::new());
+        registry
+            .histogram("request.duration", "", &[1.0])
+            .observe(0.5, &[]);
+        let config = MetricsConfig {
+            resource_attributes: vec![("service.instance.id".into(), "instance-1".into())],
+            ..MetricsConfig::default()
+        };
+
+        let mut points = Vec::new();
+        for _ in 0..2 {
+            // The 60 s interval never fires, so each run uploads only the
+            // final collection made on shutdown. Nothing is recorded between.
+            let guard = start_metrics(url.as_str(), registry.clone(), config.clone()).unwrap();
+            let ((), body) = tokio::join!(guard.shutdown(), async {
+                let (mut stream, (_, body)) = accept_request(&listener).await;
+                stream.write_all(OK).await.unwrap();
+                body
+            });
+            let request = ExportMetricsServiceRequest::decode(body.as_slice()).unwrap();
+            let metric = &request.resource_metrics[0].scope_metrics[0].metrics[0];
+            let Some(Data::Histogram(histogram)) = &metric.data else {
+                panic!("expected a histogram");
+            };
+            let point = &histogram.data_points[0];
+            assert!(point.start_time_unix_nano > 0);
+            assert!(point.start_time_unix_nano <= point.time_unix_nano);
+            points.push((point.count, point.start_time_unix_nano));
+        }
+        assert_eq!(points[0].0, 1);
+        assert_eq!(
+            points[1], points[0],
+            "exporter restart reset the cumulative series"
+        );
+    }
+
+    #[tokio::test]
+    async fn huge_intervals_and_poisoned_locks_do_not_panic() {
+        let registry = Arc::new(MetricsRegistry::new());
+        registry.counter("requests", "").add(1, &[]);
+        let guard = start_metrics(
+            "http://127.0.0.1:1/v1/metrics",
+            registry,
+            MetricsConfig {
+                interval: Duration::MAX,
+                limits: ExporterLimits {
+                    export_timeout: Duration::from_millis(100),
+                    ..ExporterLimits::default()
+                },
+                ..MetricsConfig::default()
+            },
+        )
+        .unwrap();
+        let state = guard.metrics_flush.clone().unwrap();
+        let poisoner = state.clone();
+        let poisoned = std::thread::spawn(move || {
+            let _stopped = poisoner.stopped.lock().unwrap();
+            panic!("poison the metrics lock");
+        })
+        .join();
+        assert!(poisoned.is_err() && state.stopped.is_poisoned());
+        // The final collection still runs; the unreachable collector just fails.
+        tokio::time::timeout(Duration::from_secs(5), guard.shutdown())
+            .await
+            .unwrap();
+    }
 }
