@@ -190,6 +190,18 @@ impl Buffer {
         state.closed = true;
         state.next_seq
     }
+
+    /// Reject new payloads and drop everything queued. Returns how many
+    /// payloads were dropped.
+    pub(crate) fn discard(&self) -> u64 {
+        let mut state = lock(&self.state);
+        state.closed = true;
+        state.queued = [0; 3];
+        let queues = std::mem::take(&mut state.queues);
+        drop(state);
+        // Freed here, outside the lock.
+        queues.iter().map(|queue| queue.len() as u64).sum()
+    }
 }
 
 #[cfg(test)]

@@ -27,6 +27,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Very large metrics or USE intervals (such as `Duration::MAX`) no longer panic.
 - Oversized metrics snapshots print a one-time warning with the size and the limit.
 - Restarting an exporter over the same registry no longer resets cumulative counters and histograms: their start time no longer moves with the exporter.
+- Tokio telemetry sent after the exporter's worker has ended (its runtime shut down without `shutdown()`, or it panicked) is dropped and counted, and payloads still queued are freed and counted, instead of waiting for a worker that is gone.
+- The Tokio buffer-full warning is printed by the exporter's worker, so a blocked stderr can no longer stall an application thread that sends telemetry.
+- A Tokio `flush()` whose caller stops waiting (for example after a timeout) no longer runs a drain later, so timed-out flushes do not pile up behind a stalled collector.
 
 ## [0.16.0] - 2026-04-14
 

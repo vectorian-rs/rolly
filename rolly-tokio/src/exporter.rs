@@ -95,7 +95,9 @@ struct Shared {
     snapshots: SnapshotSlot,
     /// Wakes the worker when a full batch or a snapshot is ready.
     wake: Notify,
-    warned_full: AtomicBool,
+    /// Set when the buffer drops payloads. The worker prints the warning:
+    /// writing to stderr could block the producer.
+    full: AtomicBool,
 }
 
 struct SnapshotSlot {
@@ -175,7 +177,7 @@ impl Exporter {
                 warned_oversized: AtomicBool::new(false),
             },
             wake: Notify::new(),
-            warned_full: AtomicBool::new(false),
+            full: AtomicBool::new(false),
         });
         let (tx, rx) = mpsc::unbounded_channel();
         let worker = Worker {
@@ -187,6 +189,7 @@ impl Exporter {
             jobs: JoinSet::new(),
             next_signal: 0,
             ready: [false; 3],
+            warned_full: false,
         };
         tokio::spawn(worker.run(rx, config.flush_interval));
         Ok(Self {
@@ -261,7 +264,8 @@ impl Exporter {
     }
 
     /// Wait for pending uploads to finish attempting delivery.
-    /// Failures and partial rejections are reported to stderr.
+    /// Failures and partial rejections are reported to stderr. A flush whose
+    /// caller stops waiting before the exporter gets to it is skipped.
     pub async fn flush(&self) {
         self.control(false).await;
     }
@@ -352,11 +356,8 @@ impl Shared {
             return 0;
         }
         let dropped = self.buffer.push(signal, data, &self.wake);
-        if dropped > 0 && !self.warned_full.swap(true, Ordering::Relaxed) {
-            eprintln!(
-                "rolly-tokio: export buffer full; dropping the oldest queued telemetry \
-                 (counted by telemetry_dropped_total)"
-            );
+        if dropped > 0 {
+            self.full.store(true, Ordering::Relaxed);
         }
         dropped
     }
@@ -412,6 +413,24 @@ struct Worker {
     next_signal: usize,
     /// Signals whose partial batches the timer marked for sending.
     ready: [bool; 3],
+    warned_full: bool,
+}
+
+/// Runs however the worker ends, including when its runtime shuts down or it
+/// panics: later sends are refused and counted, and what is still queued is
+/// freed and counted instead of waiting for a worker that is gone.
+impl Drop for Worker {
+    fn drop(&mut self) {
+        let pending = {
+            let mut state = lock(&self.shared.snapshots.state);
+            state.closed = true;
+            state.pending.take()
+        };
+        let dropped = self.shared.buffer.discard() + u64::from(pending.is_some());
+        for _ in 0..dropped {
+            rolly::increment_dropped_total();
+        }
+    }
 }
 
 impl Worker {
@@ -422,9 +441,16 @@ impl Worker {
         interval.tick().await;
 
         loop {
+            self.warn_if_full();
             self.dispatch(None, &mut true);
             tokio::select! {
                 command = rx.recv() => {
+                    // A flush whose caller stopped waiting, e.g. after a
+                    // timeout, needs no drain. Draining for each would leave
+                    // later commands queued behind a stalled collector.
+                    if matches!(&command, Some(Command::Flush(done)) if done.is_closed()) {
+                        continue;
+                    }
                     let flush = matches!(command, Some(Command::Flush(_)));
                     self.drain(!flush).await;
                     if let Some(Command::Flush(done) | Command::Shutdown(done)) = command {
@@ -462,6 +488,17 @@ impl Worker {
                 Some(result) => report_panic(result),
                 None => break,
             }
+        }
+        self.warn_if_full();
+    }
+
+    fn warn_if_full(&mut self) {
+        if !self.warned_full && self.shared.full.load(Ordering::Relaxed) {
+            self.warned_full = true;
+            eprintln!(
+                "rolly-tokio: export buffer full; dropping the oldest queued telemetry \
+                 (counted by telemetry_dropped_total)"
+            );
         }
     }
 
@@ -686,7 +723,7 @@ mod tests {
                 warned_oversized: AtomicBool::new(false),
             },
             wake: Notify::new(),
-            warned_full: AtomicBool::new(false),
+            full: AtomicBool::new(false),
         });
         shared.snapshots.replace(vec![1], &shared.wake);
         let (_, hold) = shared.take_snapshot().unwrap();
@@ -703,6 +740,135 @@ mod tests {
         assert!(result.is_err());
         let (body, _) = shared.take_snapshot().unwrap();
         assert_eq!(body, Bytes::from_static(&[2]));
+    }
+
+    /// libtest captures test output, so this runs again as a child process
+    /// with `--nocapture`: only there do producers reach the real stderr,
+    /// whose lock the test holds.
+    #[test]
+    fn a_full_buffer_never_blocks_producers_on_stderr() {
+        const CHILD: &str = "ROLLY_TOKIO_STDERR_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "exporter::tests::a_full_buffer_never_blocks_producers_on_stderr",
+                    "--exact",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let _context = runtime.enter();
+        let exporter = Exporter::start_with_limits(
+            test_config(Some("http://127.0.0.1:1/v1/traces".to_string()), None),
+            ExporterLimits {
+                max_buffered_bytes: 2 * (4 + PAYLOAD_OVERHEAD),
+                ..ExporterLimits::default()
+            },
+        )
+        .unwrap();
+        // Nothing polls the runtime, so the worker never runs here.
+        let stderr = std::io::stderr().lock();
+        let producer = std::thread::spawn(move || {
+            for n in 0..3 {
+                exporter.send_traces(vec![n; 4]); // the third one overflows
+            }
+        });
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while !producer.is_finished() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let finished = producer.is_finished();
+        drop(stderr);
+        assert!(finished, "a producer blocked on stderr");
+    }
+
+    #[test]
+    fn sends_after_the_worker_is_gone_are_refused_and_counted() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let exporter = runtime.block_on(async {
+            Exporter::start(test_config(
+                Some("http://127.0.0.1:1/v1/traces".to_string()),
+                None,
+            ))
+            .unwrap()
+        });
+        let Transport::Http(_, shared) = &exporter.transport else {
+            unreachable!()
+        };
+        exporter.send_traces(vec![1; 4]);
+        exporter.send_traces(vec![2; 4]);
+        let before = rolly::telemetry_dropped_total();
+        // The worker ends with its runtime, without a shutdown.
+        drop(runtime);
+        exporter.send_traces(vec![3; 4]);
+        assert_eq!(shared.buffer.usage(), (0, 0));
+        assert!(rolly::telemetry_dropped_total() - before >= 3);
+    }
+
+    #[tokio::test]
+    async fn flushes_whose_callers_gave_up_are_skipped() {
+        use crate::test_http::{accept_request, OK};
+        use tokio::io::AsyncWriteExt;
+        use tokio::time::timeout;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/v1/traces", listener.local_addr().unwrap());
+        let exporter = Exporter::start(test_config(Some(url), None)).unwrap();
+
+        // A flush gives up while its upload stalls.
+        exporter.send_traces(vec![1; 4]);
+        assert!(timeout(Duration::from_millis(100), exporter.flush())
+            .await
+            .is_err());
+        let (mut stalled, request) = accept_request(&listener).await;
+        assert_eq!(request, ("/v1/traces".into(), vec![1; 4]));
+
+        // Flushes queued behind it give up too; draining for them would send
+        // the new payload.
+        exporter.send_traces(vec![2; 4]);
+        for _ in 0..3 {
+            assert!(timeout(Duration::from_millis(10), exporter.flush())
+                .await
+                .is_err());
+        }
+        stalled.write_all(OK).await.unwrap();
+        assert!(
+            timeout(Duration::from_millis(300), listener.accept())
+                .await
+                .is_err(),
+            "a flush nobody waits for started a drain"
+        );
+
+        // A flush that waits still gets its drain.
+        let flush = tokio::spawn({
+            let exporter = exporter.clone();
+            async move { exporter.flush().await }
+        });
+        let (mut upload, request) = accept_request(&listener).await;
+        assert_eq!(request, ("/v1/traces".into(), vec![2; 4]));
+        upload.write_all(OK).await.unwrap();
+        timeout(Duration::from_secs(2), flush)
+            .await
+            .unwrap()
+            .unwrap();
+        exporter.shutdown().await;
     }
 
     #[tokio::test]
