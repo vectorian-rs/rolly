@@ -58,6 +58,14 @@ impl Outcome {
     }
 }
 
+impl Outcome {
+    /// Worth keeping on disk to try again later: the collector looked
+    /// unavailable rather than rejecting the data.
+    pub(crate) fn spillable(&self) -> bool {
+        self.retryable() || *self == Self::Deadline
+    }
+}
+
 impl From<Ack> for Outcome {
     fn from(ack: Ack) -> Self {
         match ack {

@@ -7,6 +7,7 @@ mod ack;
 mod buffer;
 mod delivery;
 mod exporter;
+mod spooler;
 #[cfg(test)]
 mod test_http;
 
