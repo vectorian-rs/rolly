@@ -35,10 +35,16 @@ static DROPPED_TOTAL: AtomicU64 = AtomicU64::new(0);
 /// Called by exporter implementations when a message is dropped
 /// due to backpressure.
 pub fn increment_dropped_total() {
-    DROPPED_TOTAL.fetch_add(1, Ordering::Relaxed);
+    add_dropped_total(1);
 }
 
-/// Return the total number of telemetry messages dropped by exporter admission limits.
+/// Add `count` to the global telemetry drop counter.
+pub fn add_dropped_total(count: u64) {
+    DROPPED_TOTAL.fetch_add(count, Ordering::Relaxed);
+}
+
+/// Return the total number of telemetry messages dropped by exporter admission limits,
+/// including batches a disk spool deletes to stay within its limits.
 /// Does not count coalesced cumulative snapshots or failed HTTP delivery.
 pub fn telemetry_dropped_total() -> u64 {
     DROPPED_TOTAL.load(Ordering::Relaxed)

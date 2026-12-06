@@ -3,10 +3,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bytes::Bytes;
+use rolly::spool::{SpoolConfig, LOGS, METRICS, SIGNALS, TRACES};
 use tokio::sync::{mpsc, oneshot, Notify};
-use tokio::task::JoinSet;
-
-use rolly::spool::SpoolConfig;
+use tokio::task::{Id, JoinError, JoinSet};
 use tokio::time::Instant;
 
 use crate::buffer::{lock, Buffer, Reservation, PAYLOAD_OVERHEAD};
@@ -139,9 +138,8 @@ enum Command {
     Shutdown(Ack),
 }
 
-const TRACES: usize = 0;
-const LOGS: usize = 1;
-const METRICS: usize = 2;
+/// Dispatch slot for cumulative snapshots, after the signals in [`SIGNALS`].
+/// Snapshots go to the metrics endpoint.
 const SNAPSHOT: usize = 3;
 
 impl Exporter {
@@ -191,9 +189,11 @@ impl Exporter {
         });
         let (tx, rx) = mpsc::unbounded_channel();
         let worker = Worker {
-            client,
-            urls: Arc::new(urls),
-            timeout: limits.export_timeout,
+            uploader: Uploader {
+                client,
+                urls: Arc::new(urls),
+                timeout: limits.export_timeout,
+            },
             concurrency: config.max_concurrent_exports.max(1),
             shared: shared.clone(),
             jobs: JoinSet::new(),
@@ -201,12 +201,8 @@ impl Exporter {
             ready: [false; 3],
             warned_full: false,
             spool: None,
-            spooled: false,
-            replaying: false,
-            replay_cursor: None,
-            degraded: false,
-            probe_at: Instant::now(),
-            probe_delay: PROBE_MIN,
+            replay: None,
+            probe: None,
         };
         tokio::spawn(worker.run(rx, config.flush_interval, limits.disk));
         Ok(Self {
@@ -264,9 +260,7 @@ impl Exporter {
                 u64::from(tx.try_send(message).is_err())
             }
         };
-        for _ in 0..dropped {
-            rolly::increment_dropped_total();
-        }
+        rolly::add_dropped_total(dropped);
     }
 
     // Only the built-in collector can assert that every submission contains
@@ -421,26 +415,19 @@ impl SnapshotSlot {
 }
 
 struct Worker {
-    client: reqwest::Client,
-    urls: Arc<[Option<String>; 3]>,
-    timeout: Duration,
+    uploader: Uploader,
     concurrency: usize,
     shared: Arc<Shared>,
-    jobs: JoinSet<Report>,
+    jobs: JoinSet<Collector>,
     next_signal: usize,
     /// Signals whose partial batches the timer marked for sending.
     ready: [bool; 3],
     spool: Option<Arc<Spooler>>,
-    /// The spool may hold batches to replay.
-    spooled: bool,
-    replaying: bool,
-    /// Where an interrupted replay stopped: segment id and records sent.
-    replay_cursor: Option<(u64, usize)>,
-    /// The collector looks unavailable: spool new batches without trying,
-    /// and probe it by replaying the spool after `probe_at`.
-    degraded: bool,
-    probe_at: Instant,
-    probe_delay: Duration,
+    /// The job replaying spooled data, if one is running.
+    replay: Option<Id>,
+    /// Set while the collector looks unavailable: new batches are spooled
+    /// without trying it, and replay waits for the probe time.
+    probe: Option<Probe>,
     warned_full: bool,
 }
 
@@ -461,29 +448,46 @@ impl Drop for Worker {
     }
 }
 
-/// What a finished job tells the worker about the collector and the spool.
-#[derive(Default)]
-struct Report {
-    /// The collector answered or refused the data for good.
-    answered: bool,
-    /// The collector looked unavailable.
-    unavailable: bool,
-    /// A batch was written to the spool.
-    spooled: bool,
-    /// A batch could not be spooled because the spool is off.
-    spool_off: bool,
-    replay: Option<ReplayEnd>,
+/// Sends request bodies to the configured endpoints.
+#[derive(Clone)]
+struct Uploader {
+    client: reqwest::Client,
+    urls: Arc<[Option<String>; 3]>,
+    timeout: Duration,
 }
 
-enum ReplayEnd {
-    Empty,
-    Done,
-    Stopped { id: u64, sent: usize },
+impl Uploader {
+    async fn upload(&self, url: &str, body: Bytes) -> Outcome {
+        delivery::upload(&self.client, url, body, self.timeout).await
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Probe {
+    at: Instant,
+    delay: Duration,
+}
+
+/// What a finished job learned about the collector.
+enum Collector {
+    Unknown,
+    /// It answered, or refused the data for good.
+    Answered,
+    Unavailable,
+}
+
+impl From<&Outcome> for Collector {
+    fn from(outcome: &Outcome) -> Self {
+        if outcome.spillable() {
+            Self::Unavailable
+        } else {
+            Self::Answered
+        }
+    }
 }
 
 const PROBE_MIN: Duration = Duration::from_secs(1);
 const PROBE_MAX: Duration = Duration::from_secs(30);
-const LABELS: [&str; 4] = ["traces", "logs", "metrics", "metrics"];
 
 impl Worker {
     async fn run(
@@ -494,9 +498,6 @@ impl Worker {
     ) {
         if let Some(config) = disk {
             self.spool = Spooler::open(config).await;
-            if let Some(spool) = &self.spool {
-                self.spooled = spool.has_data().await;
-            }
         }
         let shared = self.shared.clone();
         let mut interval = tokio::time::interval(flush_interval);
@@ -506,8 +507,7 @@ impl Worker {
         loop {
             self.warn_if_full();
             self.dispatch(None, &mut true);
-            self.start_replay();
-            let probe_wait = self.degraded && self.spooled && !self.replaying;
+            let probe_at = self.start_replay();
             tokio::select! {
                 command = rx.recv() => {
                     // A flush whose caller stopped waiting, e.g. after a
@@ -529,8 +529,8 @@ impl Worker {
                 _ = interval.tick() => {
                     self.ready = std::array::from_fn(|s| shared.buffer.queued_len(s) > 0);
                 }
-                _ = tokio::time::sleep_until(self.probe_at), if probe_wait => {}
-                Some(result) = self.jobs.join_next(), if !self.jobs.is_empty() => {
+                _ = tokio::time::sleep_until(probe_at.unwrap_or_else(Instant::now)), if probe_at.is_some() => {}
+                Some(result) = self.jobs.join_next_with_id(), if !self.jobs.is_empty() => {
                     self.finished(result);
                 }
             }
@@ -551,7 +551,7 @@ impl Worker {
         let mut take_snapshot = true;
         loop {
             self.dispatch(Some(barrier), &mut take_snapshot);
-            match self.jobs.join_next().await {
+            match self.jobs.join_next_with_id().await {
                 Some(result) => self.finished(result),
                 None => break,
             }
@@ -563,46 +563,32 @@ impl Worker {
         }
     }
 
-    fn finished(&mut self, result: Result<Report, tokio::task::JoinError>) {
-        let report = match result {
-            Ok(report) => report,
-            Err(error) => {
-                eprintln!("rolly-tokio: export task failed: {error}");
-                return;
-            }
-        };
-        if report.spool_off {
-            self.spool = None;
+    fn finished(&mut self, result: Result<(Id, Collector), JoinError>) {
+        let (id, collector) = result.unwrap_or_else(|error| {
+            eprintln!("rolly-tokio: export task failed: {error}");
+            (error.id(), Collector::Unknown)
+        });
+        if self.replay == Some(id) {
+            self.replay = None;
         }
-        self.spooled |= report.spooled;
-        match report.replay {
-            Some(ReplayEnd::Empty) => {
-                self.replaying = false;
-                self.spooled = false;
+        match collector {
+            Collector::Answered => self.probe = None,
+            Collector::Unavailable => {
+                // Entering degraded mode, or a probe failed: wait before the next.
+                let delay = self
+                    .probe
+                    .map_or(PROBE_MIN, |probe| (probe.delay * 2).min(PROBE_MAX));
+                self.probe = Some(Probe {
+                    at: Instant::now() + delay,
+                    delay,
+                });
             }
-            Some(ReplayEnd::Done) => {
-                self.replaying = false;
-                self.replay_cursor = None;
-            }
-            Some(ReplayEnd::Stopped { id, sent }) => {
-                self.replaying = false;
-                self.replay_cursor = Some((id, sent));
-            }
-            None => {}
+            Collector::Unknown => {}
         }
-        if report.answered {
-            self.degraded = false;
-            self.probe_delay = PROBE_MIN;
-        } else if report.unavailable && self.spool.is_some() {
-            // Entering degraded mode, or a probe failed: wait before the next.
-            if self.degraded {
-                self.probe_delay = (self.probe_delay * 2).min(PROBE_MAX);
-            }
-            self.degraded = true;
-            self.probe_at = Instant::now() + self.probe_delay;
+        // Without spooled data there is nothing to probe with.
+        if !self.spool.as_ref().is_some_and(|spool| spool.has_data()) {
+            self.probe = None;
         }
-        // Without a spool, or with nothing in it, there is nothing to probe.
-        self.degraded &= self.spool.is_some() && self.spooled;
     }
 
     fn warn_if_full(&mut self) {
@@ -659,120 +645,82 @@ impl Worker {
         // Cumulative snapshots are never spooled: the next one supersedes them.
         let spool = self.spool.clone().filter(|_| signal != SNAPSHOT);
 
-        if let Some(spool) = spool.clone().filter(|_| self.degraded) {
+        if let Some(spool) = spool.clone().filter(|_| self.probe.is_some()) {
             // The collector looks unavailable: spool without trying it.
             self.jobs.spawn(async move {
                 let _reservation = reservation;
-                let spooled = spool.append(signal, body).await;
-                Report {
-                    spooled,
-                    spool_off: !spooled,
-                    ..Report::default()
+                if !spool.append(signal, body).await {
+                    rolly::increment_dropped_total();
                 }
+                Collector::Unknown
             });
             return true;
         }
 
-        let urls = self.urls.clone();
-        let client = self.client.clone();
-        let timeout = self.timeout;
+        let uploader = self.uploader.clone();
         self.jobs.spawn(async move {
             // Budgets are released when the job ends, even on panic.
             let _held: (Option<Reservation>, Option<SnapshotHold>) = (reservation, snapshot);
-            let url = urls[signal.min(METRICS)].as_deref().unwrap();
-            let outcome = delivery::upload(&client, url, body.clone(), timeout).await;
-            let mut report = Report::default();
-            if !outcome.spillable() {
-                report.answered = true;
-            } else if let Some(spool) = spool {
-                report.unavailable = true;
-                report.spooled = spool.append(signal, body).await;
-                report.spool_off = !report.spooled;
-            }
+            let url = uploader.urls[signal.min(METRICS)].as_deref().unwrap();
+            let outcome = uploader.upload(url, body.clone()).await;
+            let kept = match spool {
+                Some(spool) if outcome.spillable() => spool.append(signal, body).await,
+                _ => false,
+            };
             if outcome != Outcome::Delivered {
-                let kept = if report.spooled { "; kept on disk" } else { "" };
+                let kept = if kept { "; kept on disk" } else { "" };
                 // Do not feed exporter diagnostics back through the tracing layer,
                 // or print request URLs or untrusted collector messages.
-                eprintln!("rolly-tokio: {} export: {outcome}{kept}", LABELS[signal]);
+                eprintln!(
+                    "rolly-tokio: {} export: {outcome}{kept}",
+                    SIGNALS[signal.min(METRICS)]
+                );
             }
-            report
+            Collector::from(&outcome)
         });
         true
     }
 
-    /// Replay the oldest spooled segment when the collector is up, or as a
-    /// probe once `probe_at` passes while it looks unavailable.
-    fn start_replay(&mut self) {
-        let Some(spool) = self.spool.clone() else {
-            return;
-        };
-        if !self.spooled
-            || self.replaying
-            || self.jobs.len() >= self.concurrency
-            || (self.degraded && Instant::now() < self.probe_at)
-        {
-            return;
+    /// Start replaying spooled data if it is due: right away while the
+    /// collector is up, at the probe time while it looks unavailable.
+    /// Returns the probe time if replay waits for it.
+    fn start_replay(&mut self) -> Option<Instant> {
+        let spool = self.spool.clone()?;
+        if self.replay.is_some() || !spool.has_data() || self.jobs.len() >= self.concurrency {
+            return None;
         }
-        self.replaying = true;
-        let urls = self.urls.clone();
-        let client = self.client.clone();
-        let timeout = self.timeout;
-        let cursor = self.replay_cursor;
-        self.jobs
-            .spawn(replay(spool, client, urls, timeout, cursor));
+        if let Some(probe) = self.probe.filter(|probe| Instant::now() < probe.at) {
+            return Some(probe.at);
+        }
+        let job = self.jobs.spawn(replay(spool, self.uploader.clone()));
+        self.replay = Some(job.id());
+        None
     }
 }
 
-/// Send one spooled segment, oldest record first. Stops at the first failure
-/// that suggests the collector is unavailable, remembering how far it got.
-async fn replay(
-    spool: Arc<Spooler>,
-    client: reqwest::Client,
-    urls: Arc<[Option<String>; 3]>,
-    timeout: Duration,
-    cursor: Option<(u64, usize)>,
-) -> Report {
-    let Some(segment) = spool.next_segment().await else {
-        return Report {
-            replay: Some(ReplayEnd::Empty),
-            ..Report::default()
-        };
+/// Send the oldest spooled batches as one request.
+async fn replay(spool: Arc<Spooler>, uploader: Uploader) -> Collector {
+    let Some(mut chunk) = spool.read().await else {
+        return Collector::Unknown;
     };
-    let mut report = Report::default();
-    let Some(url) = urls[segment.signal].as_deref() else {
+    let Some(url) = uploader.urls[chunk.signal].as_deref() else {
         // This signal is no longer exported: drop its spooled data.
-        for _ in &segment.records {
-            rolly::increment_dropped_total();
-        }
-        spool.remove(segment.id).await;
-        report.replay = Some(ReplayEnd::Done);
-        return report;
+        rolly::add_dropped_total(chunk.records);
+        spool.consume(chunk).await;
+        return Collector::Unknown;
     };
-    let skip = match cursor {
-        Some((id, sent)) if id == segment.id => sent,
-        _ => 0,
-    };
-    for (index, record) in segment.records.into_iter().enumerate().skip(skip) {
-        let outcome = delivery::upload(&client, url, Bytes::from(record), timeout).await;
-        if outcome != Outcome::Delivered {
-            eprintln!(
-                "rolly-tokio: {} export from disk: {outcome}",
-                LABELS[segment.signal]
-            );
-        }
-        if outcome.spillable() {
-            report.unavailable = true;
-            report.replay = Some(ReplayEnd::Stopped {
-                id: segment.id,
-                sent: index,
-            });
-            return report;
-        }
-        report.answered = true;
+    let body = Bytes::from(std::mem::take(&mut chunk.body));
+    let outcome = uploader.upload(url, body).await;
+    if outcome != Outcome::Delivered {
+        eprintln!(
+            "rolly-tokio: {} export from disk: {outcome}",
+            SIGNALS[chunk.signal]
+        );
     }
-    spool.remove(segment.id).await;
-    report.replay = Some(ReplayEnd::Done);
-    report
+    if !outcome.spillable() {
+        spool.consume(chunk).await;
+    }
+    Collector::from(&outcome)
 }
 
 #[cfg(test)]
@@ -1103,13 +1051,13 @@ mod tests {
 
     #[tokio::test]
     async fn an_unavailable_collector_spools_then_replays_in_order() {
-        use crate::test_http::{collector, temp_dir};
+        use crate::test_http::{collector, TempDir};
         use std::sync::atomic::Ordering;
         use tokio::time::timeout;
 
-        let dir = temp_dir("replay");
+        let dir = TempDir::new("replay");
         let mut collector = collector("503 Service Unavailable").await;
-        let (config, limits) = spooling_exporter(&collector.base, &dir);
+        let (config, limits) = spooling_exporter(&collector.base, &dir.0);
         let exporter = Exporter::start_with_limits(config, limits).unwrap();
 
         exporter.send_traces(vec![1; 4]);
@@ -1121,33 +1069,38 @@ mod tests {
         exporter.flush().await;
         assert_eq!(collector.attempts.load(Ordering::SeqCst), attempts);
 
-        // The first probe, about a second later, replays oldest first.
+        // A probe about a second later fails and keeps the data...
+        timeout(Duration::from_secs(5), async {
+            while collector.attempts.load(Ordering::SeqCst) == attempts {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        // ...and the next one replays both batches, oldest first, as one request.
         collector.up.store(true, Ordering::SeqCst);
-        for n in 1..=2 {
-            let request = timeout(Duration::from_secs(5), collector.delivered.recv())
-                .await
-                .unwrap()
-                .unwrap();
-            assert_eq!(request, ("/v1/traces".into(), vec![n; 4]));
-        }
+        let request = timeout(Duration::from_secs(10), collector.delivered.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(request, ("/v1/traces".into(), [[1; 4], [2; 4]].concat()));
         exporter.shutdown().await;
-        assert!(spool_is_empty(&dir));
-        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(spool_is_empty(&dir.0));
     }
 
     #[tokio::test]
     async fn spooled_batches_survive_an_exporter_restart() {
-        use crate::test_http::{collector, temp_dir};
+        use crate::test_http::{collector, TempDir};
         use std::sync::atomic::Ordering;
         use tokio::time::timeout;
 
-        let dir = temp_dir("restart");
+        let dir = TempDir::new("restart");
         let mut collector = collector("503 Service Unavailable").await;
-        let (config, limits) = spooling_exporter(&collector.base, &dir);
+        let (config, limits) = spooling_exporter(&collector.base, &dir.0);
         let exporter = Exporter::start_with_limits(config.clone(), limits.clone()).unwrap();
         exporter.send_traces(vec![7; 4]);
         exporter.shutdown().await;
-        assert!(!spool_is_empty(&dir));
+        assert!(!spool_is_empty(&dir.0));
 
         collector.up.store(true, Ordering::SeqCst);
         let exporter = Exporter::start_with_limits(config, limits).unwrap();
@@ -1157,19 +1110,18 @@ mod tests {
             .unwrap();
         assert_eq!(request, ("/v1/traces".into(), vec![7; 4]));
         exporter.shutdown().await;
-        assert!(spool_is_empty(&dir));
-        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(spool_is_empty(&dir.0));
     }
 
     #[tokio::test]
     async fn rejected_batches_and_snapshots_are_never_spooled() {
-        use crate::test_http::{collector, temp_dir};
+        use crate::test_http::{collector, TempDir};
         use std::sync::atomic::Ordering;
 
-        let dir = temp_dir("rejected");
+        let dir = TempDir::new("rejected");
         let rejecting = collector("400 Bad Request").await;
         let unavailable = collector("503 Service Unavailable").await;
-        let (mut config, limits) = spooling_exporter(&rejecting.base, &dir);
+        let (mut config, limits) = spooling_exporter(&rejecting.base, &dir.0);
         config.metrics_url = Some(format!("{}/v1/metrics", unavailable.base));
         let exporter = Exporter::start_with_limits(config, limits).unwrap();
         exporter.send_traces(vec![1; 4]);
@@ -1177,8 +1129,7 @@ mod tests {
         exporter.shutdown().await;
         assert_eq!(rejecting.attempts.load(Ordering::SeqCst), 1);
         assert!(unavailable.attempts.load(Ordering::SeqCst) >= 1);
-        assert!(spool_is_empty(&dir));
-        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(spool_is_empty(&dir.0));
     }
 
     #[tokio::test]

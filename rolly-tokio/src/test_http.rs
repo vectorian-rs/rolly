@@ -4,6 +4,16 @@ use tokio::time::{timeout, Duration};
 
 pub(crate) const OK: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
 
+/// An HTTP response with extra `headers` (each ending in CRLF) and `body`.
+pub(crate) fn reply(status: &str, headers: &str, body: &[u8]) -> Vec<u8> {
+    let mut response = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: application/x-protobuf\r\nContent-Length: {}\r\nConnection: close\r\n{headers}\r\n",
+        body.len(),
+    ).into_bytes();
+    response.extend_from_slice(body);
+    response
+}
+
 pub(crate) async fn read_request(stream: &mut TcpStream) -> (String, Vec<u8>) {
     timeout(Duration::from_secs(2), async {
         let mut reader = BufReader::new(stream);
@@ -69,10 +79,9 @@ pub(crate) async fn collector(status_when_down: &'static str) -> Collector {
                 let _ = tx.send(request);
                 let _ = stream.write_all(OK).await;
             } else {
-                let reply = format!(
-                    "HTTP/1.1 {status_when_down}\r\nContent-Length: 0\r\nConnection: close\r\nRetry-After: 0\r\n\r\n"
-                );
-                let _ = stream.write_all(reply.as_bytes()).await;
+                let _ = stream
+                    .write_all(&reply(status_when_down, "Retry-After: 0\r\n", b""))
+                    .await;
             }
         }
     });
@@ -84,11 +93,22 @@ pub(crate) async fn collector(status_when_down: &'static str) -> Collector {
     }
 }
 
-/// A fresh, unique directory path under the system temp dir.
-pub(crate) fn temp_dir(name: &str) -> std::path::PathBuf {
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    std::env::temp_dir().join(format!("rolly-tokio-{name}-{}-{nanos}", std::process::id()))
+/// A fresh, unique directory under the system temp dir, removed on drop.
+pub(crate) struct TempDir(pub(crate) std::path::PathBuf);
+
+impl TempDir {
+    pub(crate) fn new(name: &str) -> Self {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let name = format!("rolly-tokio-{name}-{}-{nanos}", std::process::id());
+        Self(std::env::temp_dir().join(name))
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
 }

@@ -245,7 +245,7 @@ impl std::fmt::Display for Outcome {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_http::{read_request, OK};
+    use crate::test_http::{read_request, reply, OK};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
     use tokio::{io::AsyncWriteExt, net::TcpListener};
@@ -280,15 +280,6 @@ mod tests {
             requests.push(request);
         }
         (result, requests)
-    }
-
-    fn reply(status: &str, headers: &str, body: &[u8]) -> Vec<u8> {
-        let mut response = format!(
-            "HTTP/1.1 {status}\r\nContent-Type: application/x-protobuf\r\nContent-Length: {}\r\nConnection: close\r\n{headers}\r\n",
-            body.len(),
-        ).into_bytes();
-        response.extend_from_slice(body);
-        response
     }
 
     #[tokio::test]

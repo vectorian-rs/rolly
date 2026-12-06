@@ -9,13 +9,19 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
-use rolly::spool::{Discards, Segment, Spool, SpoolConfig};
+use rolly::spool::{Chunk, Discards, Spool, SpoolConfig};
 
 use crate::buffer::lock;
+
+/// Replay merges consecutive spooled batches of one signal into requests of
+/// up to this size.
+const REPLAY_BYTES: usize = 1024 * 1024;
 
 pub(crate) struct Spooler {
     /// `None` once an I/O error has turned the spool off.
     spool: Mutex<Option<Spool>>,
+    /// The spool is on and holds data to replay.
+    has_data: AtomicBool,
     warned: [AtomicBool; 3],
 }
 
@@ -23,6 +29,7 @@ impl Spooler {
     pub(crate) async fn open(config: SpoolConfig) -> Option<Arc<Self>> {
         match tokio::task::spawn_blocking(move || Spool::open(config)).await {
             Ok(Ok(spool)) => Some(Arc::new(Self {
+                has_data: AtomicBool::new(!spool.is_empty()),
                 spool: Mutex::new(Some(spool)),
                 warned: Default::default(),
             })),
@@ -34,11 +41,8 @@ impl Spooler {
         }
     }
 
-    /// Whether the spool holds data to replay.
-    pub(crate) async fn has_data(self: &Arc<Self>) -> bool {
-        self.blocking(|spool| Ok((!spool.is_empty(), Discards::default())))
-            .await
-            .unwrap_or(false)
+    pub(crate) fn has_data(&self) -> bool {
+        self.has_data.load(Ordering::Relaxed)
     }
 
     /// Append one batch. Returns false if the spool is off.
@@ -48,22 +52,16 @@ impl Spooler {
             .is_some()
     }
 
-    /// The oldest spooled segment within the age limit, if any.
-    pub(crate) async fn next_segment(self: &Arc<Self>) -> Option<Segment> {
-        self.blocking(|spool| {
-            let mut discards = spool.expire()?;
-            let segment = spool.next_segment()?.map(|(segment, corrupt)| {
-                discards += corrupt;
-                segment
-            });
-            Ok((segment, discards))
-        })
-        .await
-        .flatten()
+    /// The oldest spooled batches within the age limit, if any.
+    pub(crate) async fn read(self: &Arc<Self>) -> Option<Chunk> {
+        self.blocking(|spool| spool.read(REPLAY_BYTES))
+            .await
+            .flatten()
     }
 
-    pub(crate) async fn remove(self: &Arc<Self>, id: u64) {
-        self.blocking(move |spool| Ok((spool.remove(id)?, Discards::default())))
+    /// Mark a chunk from [`Spooler::read`] as sent.
+    pub(crate) async fn consume(self: &Arc<Self>, chunk: Chunk) {
+        self.blocking(move |spool| Ok((spool.consume(&chunk)?, Discards::default())))
             .await;
     }
 
@@ -77,7 +75,10 @@ impl Spooler {
         tokio::task::spawn_blocking(move || {
             let mut guard = lock(&spooler.spool);
             let spool = guard.as_mut()?;
-            match op(spool) {
+            let result = op(spool);
+            let has_data = result.is_ok() && !spool.is_empty();
+            spooler.has_data.store(has_data, Ordering::Relaxed);
+            match result {
                 Ok((value, discards)) => {
                     drop(guard);
                     spooler.report(discards);
@@ -120,9 +121,7 @@ impl Spooler {
             if !warned.swap(true, Ordering::Relaxed) {
                 eprintln!("rolly-tokio: {message} (counted by telemetry_dropped_total)");
             }
-            for _ in 0..count {
-                rolly::increment_dropped_total();
-            }
+            rolly::add_dropped_total(count);
         }
     }
 }

@@ -14,9 +14,10 @@
 //! ordering by seq is global age order.
 //!
 //! Guarantees and limits:
-//! - Delivery is at-least-once. A segment is deleted only when the caller
-//!   calls [`Spool::remove`](crate::spool::Spool::remove), so a crash
-//!   before that replays it again.
+//! - Delivery is at-least-once. Records are marked sent only when the
+//!   caller calls [`Spool::consume`](crate::spool::Spool::consume), and only
+//!   in memory, so after a crash or restart a partly sent segment is
+//!   replayed from its start.
 //! - Durability is best effort: nothing is fsynced, like other telemetry
 //!   spools. A torn or corrupt tail is detected by the framing, never
 //!   returned, and reported in
@@ -25,6 +26,8 @@
 //!   segments are deleted to make room. Segments older than `max_age` are
 //!   deleted too.
 //! - One `Spool` per directory at a time, enforced with a file lock.
+//! - After an I/O error the index may be out of step with the files: drop
+//!   the `Spool` and open it again, which recovers what is on disk.
 //!
 //! The spool does blocking file I/O and has no runtime of its own; the
 //! runtime crates decide where to run it.
@@ -32,7 +35,7 @@
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions, TryLockError};
-use std::io::{self, BufReader, Read, Write};
+use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
 use std::ops::AddAssign;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
@@ -47,9 +50,9 @@ pub const LOGS: usize = 1;
 pub const METRICS: usize = 2;
 
 /// An active segment is closed once it reaches this size.
-pub const SEGMENT_BYTES: u64 = 4 * 1024 * 1024;
+const SEGMENT_BYTES: u64 = 4 * 1024 * 1024;
 /// An active segment older than this is closed on the next append to it.
-pub const SEGMENT_AGE: Duration = Duration::from_secs(30);
+const SEGMENT_AGE: Duration = Duration::from_secs(30);
 
 const DEFAULT_MAX_BYTES: u64 = 64 * 1024 * 1024;
 const DEFAULT_MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
@@ -100,16 +103,6 @@ pub struct Discards {
     pub corrupt: u64,
 }
 
-impl Discards {
-    pub fn total(&self) -> u64 {
-        self.full + self.expired + self.corrupt
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.total() == 0
-    }
-}
-
 impl AddAssign for Discards {
     fn add_assign(&mut self, other: Self) {
         self.full += other.full;
@@ -118,15 +111,21 @@ impl AddAssign for Discards {
     }
 }
 
-/// The records of one segment, as returned by [`Spool::next_segment`].
+/// Consecutive records of one segment, as returned by [`Spool::read`].
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Segment {
-    /// Pass to [`Spool::remove`] once every record is sent or given up.
-    pub id: u64,
+pub struct Chunk {
     /// Index into [`SIGNALS`].
     pub signal: usize,
-    /// Record payloads in write order.
-    pub records: Vec<Vec<u8>>,
+    /// The record payloads in write order, concatenated. Concatenated OTLP
+    /// export requests of one signal form one valid request.
+    pub body: Vec<u8>,
+    /// How many records `body` holds.
+    pub records: u64,
+    /// Seq of the segment the records came from.
+    seq: u64,
+    /// Byte range of the records in the segment file.
+    start: u64,
+    end: u64,
 }
 
 // ── Spool ───────────────────────────────────────────────────────────────
@@ -139,6 +138,9 @@ struct SegmentInfo {
     bytes: u64,
     /// Complete records. CRCs are only checked when the segment is read.
     records: u64,
+    /// Bytes and records already consumed, from the start of the file.
+    offset: u64,
+    consumed: u64,
     /// Time of the newest write.
     modified: SystemTime,
 }
@@ -163,13 +165,10 @@ struct Active {
 /// // Collector unreachable: keep the export request.
 /// let _discards = spool.append(TRACES, &request)?;
 ///
-/// // Collector back: drop stale data, then replay oldest first.
-/// spool.expire()?;
-/// while let Some((segment, _discards)) = spool.next_segment()? {
-///     for record in &segment.records {
-///         send(segment.signal, record)?;
-///     }
-///     spool.remove(segment.id)?;
+/// // Collector back: replay oldest first, in requests of up to 1 MiB.
+/// while let (Some(chunk), _discards) = spool.read(1024 * 1024)? {
+///     send(chunk.signal, &chunk.body)?;
+///     spool.consume(&chunk)?;
 /// }
 /// # Ok(())
 /// # }
@@ -270,54 +269,90 @@ impl Spool {
         }
 
         self.rotate_if_due(signal)?;
-        let seq = match &self.active[signal] {
-            Some(active) => active.seq,
-            None => self.open_active(signal)?,
-        };
-        self.write_record(signal, seq, record)?;
+        if self.active[signal].is_none() {
+            self.open_active(signal)?;
+        }
+        self.write_record(signal, record)?;
         Ok(discards)
     }
 
-    /// Read the oldest segment of any signal, or `None` if the spool is empty.
+    /// Read the oldest unconsumed records, of any signal, after deleting
+    /// expired segments. Returns `None` if nothing is left to read.
     ///
-    /// An active segment is closed first, so later appends start a new one.
-    /// The segment stays on disk until [`Spool::remove`]; until then this
-    /// may return the same segment again. Reading stops at the first torn
-    /// or corrupt record, reported as `corrupt`. Expired segments are not
-    /// skipped here; call [`Spool::expire`] first for that.
+    /// The records come from one segment and fill at most `max_bytes` of
+    /// body, but at least one record is always returned. They stay
+    /// unconsumed until [`Spool::consume`], so until then this returns the
+    /// same records again. Reading an active segment closes it, so later
+    /// appends start a new one. A torn or corrupt record ends its segment
+    /// and is reported as `corrupt`.
     ///
-    /// A segment handed out here can still be deleted by `append` or
-    /// `expire` before `remove`; its records are then counted in their
-    /// `Discards` even though the caller holds them.
-    pub fn next_segment(&mut self) -> io::Result<Option<(Segment, Discards)>> {
+    /// Records handed out here can still be deleted by `append` before
+    /// `consume`; they are then counted in its `Discards` even though the
+    /// caller holds them.
+    pub fn read(&mut self, max_bytes: usize) -> io::Result<(Option<Chunk>, Discards)> {
+        let mut discards = self.expire()?;
         while let Some((&seq, &info)) = self.segments.first_key_value() {
             if self.is_active(seq, info.signal) {
                 self.close_active(info.signal)?;
             }
             let path = segment_path(&self.config.dir, info.signal, seq, CLOSED);
-            let Ok(data) = fs::read(&path) else {
-                // Gone or unreadable: stop tracking it instead of failing on
-                // every call. If the file is still there, `open` finds it again.
-                self.forget(seq);
-                continue;
+            let mut file = match File::open(&path) {
+                Ok(file) => file,
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                    // Deleted behind the spool's back.
+                    self.forget(seq);
+                    continue;
+                }
+                Err(err) => return Err(err),
             };
-            let (records, corrupt) = decode_records(&data);
-            let discards = Discards {
-                corrupt: u64::from(corrupt),
-                ..Discards::default()
-            };
-            let segment = Segment {
-                id: seq,
+            file.seek(SeekFrom::Start(info.offset))?;
+            let mut chunk = Chunk {
                 signal: info.signal,
-                records,
+                body: Vec::new(),
+                records: 0,
+                seq,
+                start: info.offset,
+                end: info.offset,
             };
-            return Ok(Some((segment, discards)));
+            let corrupt =
+                read_records(&mut BufReader::new(file), info.bytes, &mut chunk, max_bytes)?;
+            if chunk.records > 0 {
+                return Ok((Some(chunk), discards));
+            }
+            // Nothing readable is left in this segment.
+            discards.corrupt += u64::from(corrupt);
+            self.delete(seq)?;
         }
-        Ok(None)
+        Ok((None, discards))
     }
 
+    /// Mark the records of a chunk returned by [`Spool::read`] as sent, and
+    /// delete their segment once all of it is. Ignored if the records were
+    /// deleted or consumed in the meantime.
+    pub fn consume(&mut self, chunk: &Chunk) -> io::Result<()> {
+        let Some(info) = self.segments.get_mut(&chunk.seq) else {
+            return Ok(());
+        };
+        if info.offset != chunk.start {
+            return Ok(());
+        }
+        info.offset = chunk.end;
+        info.consumed += chunk.records;
+        if info.offset >= info.bytes {
+            self.delete(chunk.seq)?;
+        }
+        Ok(())
+    }
+
+    /// True when no segment is waiting to be read.
+    pub fn is_empty(&self) -> bool {
+        self.segments.is_empty()
+    }
+
+    // ── Internals ───────────────────────────────────────────────────────
+
     /// Delete every segment whose newest record is older than `max_age`.
-    pub fn expire(&mut self) -> io::Result<Discards> {
+    fn expire(&mut self) -> io::Result<Discards> {
         let now = SystemTime::now();
         let max_age = self.config.max_age;
         let expired: Vec<u64> = self
@@ -337,25 +372,6 @@ impl Spool {
         }
         Ok(discards)
     }
-
-    /// Delete a segment returned by [`Spool::next_segment`]. Unknown ids
-    /// (for example a segment already deleted to make room) are ignored.
-    pub fn remove(&mut self, id: u64) -> io::Result<()> {
-        self.delete(id)?;
-        Ok(())
-    }
-
-    /// True when no segment is waiting to be read.
-    pub fn is_empty(&self) -> bool {
-        self.segments.is_empty()
-    }
-
-    /// Sum of segment file sizes.
-    pub fn bytes(&self) -> u64 {
-        self.bytes
-    }
-
-    // ── Internals ───────────────────────────────────────────────────────
 
     /// Index a segment found by `open`. A leftover active segment is closed
     /// (crash recovery), an empty one is deleted, and one that cannot be
@@ -384,6 +400,8 @@ impl Spool {
             signal,
             bytes: meta.len(),
             records: count_records(&path, meta.len()),
+            offset: 0,
+            consumed: 0,
             modified: meta.modified().unwrap_or_else(|_| SystemTime::now()),
         };
         self.bytes += info.bytes;
@@ -394,8 +412,8 @@ impl Spool {
         self.active[signal].as_ref().is_some_and(|a| a.seq == seq)
     }
 
-    /// Start a new active segment for `signal` and return its seq.
-    fn open_active(&mut self, signal: usize) -> io::Result<u64> {
+    /// Start a new active segment for `signal`.
+    fn open_active(&mut self, signal: usize) -> io::Result<()> {
         let seq = self.next_seq;
         self.next_seq = seq.checked_add(1).ok_or_else(seq_exhausted)?;
         let path = segment_path(&self.config.dir, signal, seq, ACTIVE);
@@ -412,6 +430,8 @@ impl Spool {
             signal,
             bytes: 0,
             records: 0,
+            offset: 0,
+            consumed: 0,
             modified: SystemTime::now(),
         };
         self.segments.insert(seq, info);
@@ -420,7 +440,7 @@ impl Spool {
             file,
             opened: Instant::now(),
         });
-        Ok(seq)
+        Ok(())
     }
 
     fn rotate_if_due(&mut self, signal: usize) -> io::Result<()> {
@@ -442,45 +462,25 @@ impl Spool {
         drop(active.file);
         let from = segment_path(&self.config.dir, signal, active.seq, ACTIVE);
         let to = segment_path(&self.config.dir, signal, active.seq, CLOSED);
-        if let Err(err) = fs::rename(&from, &to) {
-            // Stop tracking it instead of failing on every call. If the file
-            // is still there, the next `open` recovers it.
-            self.forget(active.seq);
-            return Err(err);
-        }
-        Ok(())
+        fs::rename(from, to)
     }
 
-    /// Write one framed record to the active segment `seq` of `signal`.
-    fn write_record(&mut self, signal: usize, seq: u64, record: &[u8]) -> io::Result<()> {
-        let (Some(active), Some(info)) =
-            (self.active[signal].as_mut(), self.segments.get_mut(&seq))
-        else {
+    /// Write one framed record to the active segment of `signal`.
+    fn write_record(&mut self, signal: usize, record: &[u8]) -> io::Result<()> {
+        let Some(active) = self.active[signal].as_mut() else {
             return Err(io::Error::other("spool lost track of its active segment"));
         };
-
-        let mut frame = Vec::with_capacity(HEADER_LEN + record.len());
-        // `append` checked that the length fits in a u32.
-        frame.extend_from_slice(&(record.len() as u32).to_le_bytes());
-        frame.extend_from_slice(&crc32c(record).to_le_bytes());
-        frame.extend_from_slice(record);
-        let framed = frame.len() as u64;
-
-        if let Err(err) = active.file.write_all(&frame) {
-            // A failed write can leave a torn record at the tail. Cut it off;
-            // if that fails too, close the segment so no later record lands
-            // behind the torn one (readers then report it as corrupt).
-            if active.file.set_len(info.bytes).is_err() {
-                let size = active
-                    .file
-                    .metadata()
-                    .map_or(info.bytes + framed, |meta| meta.len());
-                self.bytes = self.bytes - info.bytes + size;
-                info.bytes = size;
-                let _ = self.close_active(signal);
-            }
-            return Err(err);
-        }
+        let Some(info) = self.segments.get_mut(&active.seq) else {
+            return Err(io::Error::other("spool lost track of its active segment"));
+        };
+        // `append` checked that the length fits in a u32. A failed write may
+        // leave a torn record, which readers report as corrupt.
+        let mut header = [0; HEADER_LEN];
+        header[..4].copy_from_slice(&(record.len() as u32).to_le_bytes());
+        header[4..].copy_from_slice(&crc32c(record).to_le_bytes());
+        active.file.write_all(&header)?;
+        active.file.write_all(record)?;
+        let framed = (HEADER_LEN + record.len()) as u64;
         info.bytes += framed;
         info.records += 1;
         info.modified = SystemTime::now();
@@ -500,17 +500,15 @@ impl Spool {
         Some((info, segment_path(&self.config.dir, info.signal, seq, ext)))
     }
 
-    /// Stop tracking a segment and delete its file. Returns its record count.
-    ///
-    /// The segment is forgotten even if deleting fails, so a stuck file
-    /// cannot wedge the spool; the error is still returned.
+    /// Stop tracking a segment and delete its file. Returns how many of its
+    /// records were not consumed yet.
     fn delete(&mut self, seq: u64) -> io::Result<u64> {
         let Some((info, path)) = self.forget(seq) else {
             return Ok(0);
         };
         match fs::remove_file(path) {
             Err(err) if err.kind() != io::ErrorKind::NotFound => Err(err),
-            _ => Ok(info.records),
+            _ => Ok(info.records - info.consumed),
         }
     }
 }
@@ -593,25 +591,41 @@ fn parse_header(header: [u8; HEADER_LEN]) -> (u32, u32) {
     )
 }
 
-/// Split segment bytes into record payloads. Stops at the first torn or
-/// corrupt record; the flag says whether that happened.
-fn decode_records(mut data: &[u8]) -> (Vec<Vec<u8>>, bool) {
-    let mut records = Vec::new();
-    while !data.is_empty() {
-        let Some((header, rest)) = data.split_first_chunk::<HEADER_LEN>() else {
-            return (records, true);
-        };
-        let (len, crc) = parse_header(*header);
-        let Some((payload, rest)) = rest.split_at_checked(len as usize) else {
-            return (records, true);
-        };
-        if crc32c(payload) != crc {
-            return (records, true);
+/// Add records from `reader`, positioned at `chunk.end` of a segment of
+/// `size` bytes, to `chunk` until the body would exceed `max_bytes` (the
+/// first record is always taken) or the segment ends. Returns true if it
+/// stopped at a torn or corrupt record.
+fn read_records(
+    reader: &mut impl Read,
+    size: u64,
+    chunk: &mut Chunk,
+    max_bytes: usize,
+) -> io::Result<bool> {
+    while chunk.end < size {
+        let mut header = [0; HEADER_LEN];
+        match reader.read_exact(&mut header) {
+            Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => return Ok(true),
+            result => result?,
         }
-        records.push(payload.to_vec());
-        data = rest;
+        let (len, crc) = parse_header(header);
+        if chunk.records > 0 && chunk.body.len() + len as usize > max_bytes {
+            break;
+        }
+        let start = chunk.body.len();
+        // Bounded by what the file holds, so a corrupt length cannot make
+        // this allocate more.
+        reader
+            .by_ref()
+            .take(u64::from(len))
+            .read_to_end(&mut chunk.body)?;
+        if chunk.body.len() - start != len as usize || crc32c(&chunk.body[start..]) != crc {
+            chunk.body.truncate(start);
+            return Ok(true);
+        }
+        chunk.records += 1;
+        chunk.end += (HEADER_LEN + len as usize) as u64;
     }
-    (records, false)
+    Ok(false)
 }
 
 /// CRC-32C (Castagnoli), reflected, as used by iSCSI, ext4 and Kafka.
@@ -694,22 +708,22 @@ mod tests {
         }
     }
 
-    /// Read and remove every segment, oldest first.
-    fn drain(spool: &mut Spool) -> Vec<(usize, Vec<Vec<u8>>)> {
+    /// Read and consume everything, one whole segment at a time.
+    fn drain(spool: &mut Spool) -> Vec<(usize, Vec<u8>)> {
         let mut out = Vec::new();
-        let mut last_id = None;
-        while let Some((segment, discards)) = spool.next_segment().unwrap() {
-            assert!(discards.is_empty(), "{discards:?}");
-            assert!(last_id < Some(segment.id), "segments out of order");
-            last_id = Some(segment.id);
-            spool.remove(segment.id).unwrap();
-            out.push((segment.signal, segment.records));
+        let mut last_seq = None;
+        while let (Some(chunk), discards) = spool.read(usize::MAX).unwrap() {
+            assert_eq!(discards, Discards::default());
+            assert!(last_seq < Some(chunk.seq), "segments out of order");
+            last_seq = Some(chunk.seq);
+            spool.consume(&chunk).unwrap();
+            out.push((chunk.signal, chunk.body));
         }
         out
     }
 
-    fn records(items: &[&str]) -> Vec<Vec<u8>> {
-        items.iter().map(|s| s.as_bytes().to_vec()).collect()
+    fn body(records: &[&str]) -> Vec<u8> {
+        records.concat().into_bytes()
     }
 
     fn has_ext(path: &Path, ext: &str) -> bool {
@@ -743,21 +757,22 @@ mod tests {
             (LOGS, "l2"),
         ];
         for (signal, record) in writes {
-            assert!(spool.append(signal, record.as_bytes()).unwrap().is_empty());
+            let discards = spool.append(signal, record.as_bytes()).unwrap();
+            assert_eq!(discards, Discards::default());
         }
-        assert_eq!(spool.bytes(), 5 * (8 + 2));
-        assert_eq!(dir.disk_bytes(), spool.bytes());
+        assert_eq!(spool.bytes, 5 * (8 + 2));
+        assert_eq!(dir.disk_bytes(), spool.bytes);
 
         assert_eq!(
             drain(&mut spool),
             vec![
-                (TRACES, records(&["t1", "t2"])),
-                (LOGS, records(&["l1", "l2"])),
-                (METRICS, records(&["m1"])),
+                (TRACES, body(&["t1", "t2"])),
+                (LOGS, body(&["l1", "l2"])),
+                (METRICS, body(&["m1"])),
             ]
         );
         assert!(spool.is_empty());
-        assert_eq!(spool.bytes(), 0);
+        assert_eq!(spool.bytes, 0);
         assert_eq!(dir.disk_bytes(), 0);
     }
 
@@ -775,8 +790,8 @@ mod tests {
 
         let segments = drain(&mut spool);
         assert_eq!(segments.len(), 4);
-        let replayed: Vec<Vec<u8>> = segments.into_iter().flat_map(|(_, r)| r).collect();
-        assert_eq!(replayed, written);
+        let replayed: Vec<u8> = segments.into_iter().flat_map(|(_, body)| body).collect();
+        assert_eq!(replayed, written.concat());
     }
 
     #[test]
@@ -792,11 +807,41 @@ mod tests {
         assert_eq!(
             drain(&mut spool),
             vec![
-                (LOGS, records(&["a"])),
-                (LOGS, records(&["b"])),
-                (LOGS, records(&["c"])),
+                (LOGS, body(&["a"])),
+                (LOGS, body(&["b"])),
+                (LOGS, body(&["c"])),
             ]
         );
+    }
+
+    #[test]
+    fn read_limits_chunks_and_resumes_after_consume() {
+        let dir = TestDir::new("chunks");
+        let mut spool = Spool::open(dir.config()).unwrap();
+        for record in ["aa", "bb", "cc"] {
+            spool.append(TRACES, record.as_bytes()).unwrap();
+        }
+
+        let (first, _) = spool.read(4).unwrap();
+        let first = first.unwrap();
+        assert_eq!((first.body.as_slice(), first.records), (&b"aabb"[..], 2));
+        // Not consumed yet, so the same records come back.
+        assert_eq!(spool.read(4).unwrap().0.as_ref(), Some(&first));
+
+        spool.consume(&first).unwrap();
+        // At least one record, even if it is larger than the limit.
+        let (rest, _) = spool.read(1).unwrap();
+        let rest = rest.unwrap();
+        assert_eq!((rest.body.as_slice(), rest.records), (&b"cc"[..], 1));
+
+        // Consuming a stale chunk changes nothing.
+        spool.consume(&first).unwrap();
+        assert_eq!(spool.read(1).unwrap().0.as_ref(), Some(&rest));
+
+        // The fully consumed segment is deleted.
+        spool.consume(&rest).unwrap();
+        assert!(spool.is_empty());
+        assert!(dir.files(TRACES).is_empty());
     }
 
     #[test]
@@ -809,9 +854,10 @@ mod tests {
         let record = |i: u8| vec![i; 92];
 
         for i in 0..6 {
-            assert!(spool.append(TRACES, &record(i)).unwrap().is_empty());
+            let discards = spool.append(TRACES, &record(i)).unwrap();
+            assert_eq!(discards, Discards::default());
         }
-        assert_eq!(spool.bytes(), 600);
+        assert_eq!(spool.bytes, 600);
 
         // Full: the oldest segment (records 0 and 1) makes room.
         let discards = spool.append(LOGS, &record(6)).unwrap();
@@ -822,21 +868,21 @@ mod tests {
                 ..Discards::default()
             }
         );
-        assert_eq!(spool.bytes(), 500);
+        assert_eq!(spool.bytes, 500);
         assert_eq!(dir.disk_bytes(), 500);
 
         // A record that can never fit is discarded without touching disk.
         let discards = spool.append(TRACES, &[0; 593]).unwrap();
         assert_eq!(discards.full, 1);
-        assert_eq!(spool.bytes(), 500);
+        assert_eq!(spool.bytes, 500);
         assert_eq!(dir.disk_bytes(), 500);
 
         assert_eq!(
             drain(&mut spool),
             vec![
-                (TRACES, vec![record(2), record(3)]),
-                (TRACES, vec![record(4), record(5)]),
-                (LOGS, vec![record(6)]),
+                (TRACES, [record(2), record(3)].concat()),
+                (TRACES, [record(4), record(5)].concat()),
+                (LOGS, record(6)),
             ]
         );
 
@@ -846,13 +892,30 @@ mod tests {
         spool.append(LOGS, &record(8)).unwrap();
         let discards = spool.append(METRICS, &[9; 592]).unwrap();
         assert_eq!(discards.full, 2);
-        assert_eq!(spool.bytes(), 600);
+        assert_eq!(spool.bytes, 600);
         assert_eq!(dir.disk_bytes(), 600);
 
         // The next append evicts the full-size record; LOGS starts afresh.
         let discards = spool.append(LOGS, &record(10)).unwrap();
         assert_eq!(discards.full, 1);
-        assert_eq!(drain(&mut spool), vec![(LOGS, vec![record(10)])]);
+        assert_eq!(drain(&mut spool), vec![(LOGS, record(10))]);
+    }
+
+    #[test]
+    fn eviction_counts_only_unconsumed_records() {
+        let dir = TestDir::new("evict_consumed");
+        let mut config = dir.config();
+        config.max_bytes = 30; // three 10-byte records
+        let mut spool = Spool::open(config).unwrap();
+        for record in ["t1", "t2", "t3"] {
+            spool.append(TRACES, record.as_bytes()).unwrap();
+        }
+        let (chunk, _) = spool.read(2).unwrap();
+        spool.consume(&chunk.unwrap()).unwrap();
+
+        let discards = spool.append(LOGS, b"l1").unwrap();
+        assert_eq!(discards.full, 2);
+        assert_eq!(drain(&mut spool), vec![(LOGS, body(&["l1"]))]);
     }
 
     /// Write two traces records and one logs record, then backdate the
@@ -877,11 +940,11 @@ mod tests {
     }
 
     #[test]
-    fn expire_deletes_old_segments() {
+    fn read_deletes_expired_segments_first() {
         let dir = TestDir::new("expire");
         let mut spool = spool_with_old_traces(&dir);
 
-        let discards = spool.expire().unwrap();
+        let (chunk, discards) = spool.read(usize::MAX).unwrap();
         assert_eq!(
             discards,
             Discards {
@@ -890,7 +953,7 @@ mod tests {
             }
         );
         assert!(dir.files(TRACES).is_empty());
-        assert_eq!(drain(&mut spool), vec![(LOGS, records(&["fresh"]))]);
+        assert_eq!(chunk.unwrap().body, b"fresh");
     }
 
     #[test]
@@ -902,7 +965,7 @@ mod tests {
         assert_eq!(discards.expired, 2);
         assert_eq!(
             drain(&mut spool),
-            vec![(LOGS, records(&["fresh"])), (METRICS, records(&["new"]))]
+            vec![(LOGS, body(&["fresh"])), (METRICS, body(&["new"]))]
         );
     }
 
@@ -917,14 +980,25 @@ mod tests {
 
         let mut spool = Spool::open(dir.config()).unwrap();
         assert!(has_ext(&dir.files(TRACES)[0], CLOSED));
-        assert_eq!(spool.bytes(), 2 * 9);
+        assert_eq!(spool.bytes, 2 * 9);
 
         // New records go to a new segment after the recovered one.
         spool.append(TRACES, b"c").unwrap();
         assert_eq!(
             drain(&mut spool),
-            vec![(TRACES, records(&["a", "b"])), (TRACES, records(&["c"]))]
+            vec![(TRACES, body(&["a", "b"])), (TRACES, body(&["c"]))]
         );
+    }
+
+    /// Read the first chunk, consume it, and return it with what the next
+    /// read finds.
+    fn read_past_corruption(spool: &mut Spool) -> (Chunk, Option<Chunk>, Discards) {
+        let (chunk, discards) = spool.read(usize::MAX).unwrap();
+        assert_eq!(discards, Discards::default());
+        let chunk = chunk.unwrap();
+        spool.consume(&chunk).unwrap();
+        let (next, discards) = spool.read(usize::MAX).unwrap();
+        (chunk, next, discards)
     }
 
     #[test]
@@ -949,8 +1023,9 @@ mod tests {
             let indexed: u64 = spool.segments.values().map(|info| info.records).sum();
             assert_eq!(indexed, 2, "{case}");
 
-            let (segment, discards) = spool.next_segment().unwrap().unwrap();
-            assert_eq!(segment.records, records(&["one", "two"]), "{case}");
+            let (chunk, next, discards) = read_past_corruption(&mut spool);
+            assert_eq!(chunk.body, b"onetwo", "{case}");
+            assert_eq!(next, None, "{case}");
             assert_eq!(
                 discards,
                 Discards {
@@ -959,6 +1034,7 @@ mod tests {
                 },
                 "{case}"
             );
+            assert!(spool.is_empty(), "{case}");
         }
     }
 
@@ -978,8 +1054,9 @@ mod tests {
         fs::write(path, data).unwrap();
 
         let mut spool = Spool::open(dir.config()).unwrap();
-        let (segment, discards) = spool.next_segment().unwrap().unwrap();
-        assert_eq!(segment.records, records(&["aaaa"]));
+        let (chunk, next, discards) = read_past_corruption(&mut spool);
+        assert_eq!(chunk.body, b"aaaa");
+        assert_eq!(next, None);
         assert_eq!(discards.corrupt, 1);
     }
 
@@ -996,26 +1073,22 @@ mod tests {
     }
 
     #[test]
-    fn next_segment_closes_the_active_segment() {
-        let dir = TestDir::new("next_closes");
+    fn read_closes_the_active_segment() {
+        let dir = TestDir::new("read_closes");
         let mut spool = Spool::open(dir.config()).unwrap();
         spool.append(TRACES, b"first").unwrap();
 
-        let (first, _) = spool.next_segment().unwrap().unwrap();
-        assert_eq!(first.records, records(&["first"]));
+        let first = spool.read(usize::MAX).unwrap().0.unwrap();
+        assert_eq!(first.body, b"first");
         assert!(has_ext(&dir.files(TRACES)[0], CLOSED));
 
         spool.append(TRACES, b"second").unwrap();
         assert_eq!(dir.files(TRACES).len(), 2);
 
-        // Not removed yet, so the same segment comes back.
-        let (again, _) = spool.next_segment().unwrap().unwrap();
-        assert_eq!(again, first);
-
-        spool.remove(first.id).unwrap();
-        let (second, _) = spool.next_segment().unwrap().unwrap();
-        assert!(second.id > first.id);
-        assert_eq!(second.records, records(&["second"]));
+        spool.consume(&first).unwrap();
+        let second = spool.read(usize::MAX).unwrap().0.unwrap();
+        assert!(second.seq > first.seq);
+        assert_eq!(second.body, b"second");
     }
 
     #[test]
@@ -1025,13 +1098,13 @@ mod tests {
         spool.append(TRACES, b"gone").unwrap();
         spool.append(LOGS, b"kept").unwrap();
 
-        let (traces, _) = spool.next_segment().unwrap().unwrap();
+        let traces = spool.read(usize::MAX).unwrap().0.unwrap();
         fs::remove_file(&dir.files(TRACES)[0]).unwrap();
 
-        let (logs, _) = spool.next_segment().unwrap().unwrap();
-        assert!(logs.id > traces.id);
-        assert_eq!(logs.records, records(&["kept"]));
-        assert_eq!(spool.bytes(), 8 + 4);
+        let logs = spool.read(usize::MAX).unwrap().0.unwrap();
+        assert!(logs.seq > traces.seq);
+        assert_eq!(logs.body, b"kept");
+        assert_eq!(spool.bytes, 8 + 4);
     }
 
     #[test]
@@ -1052,14 +1125,13 @@ mod tests {
 
         let mut spool = Spool::open(dir.config()).unwrap();
         assert!(spool.is_empty());
-        assert_eq!(spool.bytes(), 0);
+        assert_eq!(spool.bytes, 0);
         assert!(!traces.join("00000000000000000007.seg").exists());
         assert!(traces.join("notes.txt").exists());
 
         // Seqs continue after the highest one seen on disk.
         spool.append(TRACES, b"x").unwrap();
-        let (segment, _) = spool.next_segment().unwrap().unwrap();
-        assert_eq!(segment.id, 8);
+        assert_eq!(spool.read(usize::MAX).unwrap().0.unwrap().seq, 8);
     }
 
     #[test]

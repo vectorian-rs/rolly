@@ -12,9 +12,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `try_init_global_with_limits` sets exporter memory budgets and the export deadline when installing the global subscriber.
 - Opt-in disk spool for the Tokio exporter (`ExporterLimits::disk`). Batches the collector could not take are kept on disk (default 64 MiB and 24 hours, oldest dropped first) and replayed oldest first once it answers. While the collector is unavailable, new batches go to disk untried and the collector is probed with a 1–30 second backoff. Cumulative metric snapshots are never spooled.
 - `rolly::spool`: a std-only, size- and age-bounded on-disk segment store for the runtime crates.
+- `rolly::add_dropped_total` adds to the drop counter in one step.
 
 ### Changed
 - Requires Rust 1.89 or newer (`std::fs::File::try_lock` guards the spool directory).
+- `rolly-tokio` requires Tokio 1.41 or newer.
 - Tokio keeps traces, logs and caller-supplied metrics in one byte budget (default 8 MiB; each payload costs its size plus 64 bytes) covering queued payloads and uploads in flight. When full, the oldest queued payloads are dropped and the first drop prints a warning. Uploads in flight use at most half the budget. Built-in cumulative metrics keep one in-flight snapshot and only the newest pending snapshot.
 - **Breaking:** `ExporterConfig::channel_capacity` is removed; `ExporterLimits::max_buffered_bytes` is the memory limit.
 - Tokio OTLP delivery has an overall deadline, honors `Retry-After` on retryable failures, and disables redirects. It retries only HTTP 429/502/503/504, refused connections and disconnects before a response; other statuses, TLS failures, invalid URLs, DNS failures and malformed responses are not retried.
