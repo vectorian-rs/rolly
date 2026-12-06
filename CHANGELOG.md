@@ -12,7 +12,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 - Tokio now bounds ordinary payload count and bytes across enqueue, batching, and upload. Built-in cumulative metrics keep one in-flight snapshot and only the newest pending snapshot.
-- Tokio OTLP delivery has an overall deadline, honors `Retry-After` on retryable failures, disables redirects, and reports partial rejection without retrying it.
+- Tokio OTLP delivery has an overall deadline, honors `Retry-After` on retryable failures, and disables redirects. It retries only HTTP 429/502/503/504, refused connections and disconnects before a response; other statuses, TLS failures, invalid URLs, DNS failures and malformed responses are not retried.
+- Tokio reads an HTTP 200 as an OTLP acknowledgment: full success, success with a warning, partial rejection, or unconfirmed delivery (malformed, truncated or oversized). None of these are retried, and collector text is never logged.
+- `rolly-tokio` no longer depends on `prost` at runtime. A small private parser decodes the acknowledgment; prost remains a test-only reference.
 - App-owned registries no longer capture exemplars by default. Use `MetricsRegistry::with_exemplars()` to restore capture when a rolly tracing layer is present. The global registry is unchanged.
 - `MetricSnapshot` variants now carry a `unit` string (empty for instruments with no unit).
 - **Breaking:** `MetricsExportConfig::start_time` is removed. Cumulative points use the registry's creation time as `start_time_unix_nano`.

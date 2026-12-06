@@ -3,6 +3,7 @@
 //! Provides [`TokioExporter`] for batching and shipping OTLP telemetry
 //! over HTTP, plus convenience functions for one-liner telemetry setup.
 
+mod ack;
 mod delivery;
 mod exporter;
 #[cfg(test)]

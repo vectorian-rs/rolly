@@ -1787,6 +1787,7 @@ dependencies = [
  "bytes",
  "criterion",
  "httpdate",
+ "hyper",
  "inferno",
  "opentelemetry",
  "opentelemetry-proto",
