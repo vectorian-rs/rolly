@@ -81,7 +81,8 @@ pub struct Exporter {
 
 #[derive(Clone)]
 enum Transport {
-    Http(mpsc::Sender<Command>, Arc<Admission>),
+    // Unbounded: `Admission::count` already bounds queued data commands.
+    Http(mpsc::UnboundedSender<Command>, Arc<Admission>),
     #[cfg(any(test, feature = "_bench"))]
     Test(mpsc::Sender<ExportMessage>),
 }
@@ -107,8 +108,8 @@ struct SnapshotState {
 
 struct Payload {
     data: Bytes,
-    _count: OwnedSemaphorePermit,
-    _bytes: OwnedSemaphorePermit,
+    count: OwnedSemaphorePermit,
+    bytes: OwnedSemaphorePermit,
 }
 
 type Ack = oneshot::Sender<()>;
@@ -169,7 +170,7 @@ impl Exporter {
                 ready: Notify::new(),
             },
         });
-        let (tx, rx) = mpsc::channel(config.channel_capacity);
+        let (tx, rx) = mpsc::unbounded_channel();
         let worker = Worker {
             client,
             urls,
@@ -230,22 +231,9 @@ impl Exporter {
                 if !admission.enabled[signal] {
                     return;
                 }
-                (|| {
-                    let count = admission.count.clone().try_acquire_owned().ok()?;
-                    let len = data.len().try_into().ok()?;
-                    let bytes = admission.bytes.clone().try_acquire_many_owned(len).ok()?;
-                    let slot = tx.try_reserve().ok()?;
-                    slot.send(Command::Data(
-                        signal,
-                        Payload {
-                            data: Bytes::from(data.into_boxed_slice()),
-                            _count: count,
-                            _bytes: bytes,
-                        },
-                    ));
-                    Some(())
-                })()
-                .is_some()
+                admission
+                    .admit(data)
+                    .is_some_and(|payload| tx.send(Command::Data(signal, payload)).is_ok())
             }
             #[cfg(any(test, feature = "_bench"))]
             Transport::Test(tx) => {
@@ -294,7 +282,6 @@ impl Exporter {
                 } else {
                     Command::Flush(done)
                 })
-                .await
                 .is_ok(),
             #[cfg(any(test, feature = "_bench"))]
             Transport::Test(tx) => tx
@@ -360,12 +347,27 @@ impl std::error::Error for StartError {
 
 // ── Exporter background loop ────────────────────────────────────────────
 
+impl Admission {
+    fn admit(&self, data: Vec<u8>) -> Option<Payload> {
+        let count = self.count.clone().try_acquire_owned().ok()?;
+        let len = data.len().try_into().ok()?;
+        let bytes = self.bytes.clone().try_acquire_many_owned(len).ok()?;
+        Some(Payload {
+            data: Bytes::from(data.into_boxed_slice()),
+            count,
+            bytes,
+        })
+    }
+}
+
 impl SnapshotSlot {
     fn replace(&self, data: Vec<u8>) {
         if data.len() > self.limit {
             rolly::increment_dropped_total();
             return;
         }
+        // Convert outside the lock; the worker takes it on every loop pass.
+        let data = Bytes::from(data.into_boxed_slice());
         let mut state = self.state.lock().unwrap();
         if state.closed {
             rolly::increment_dropped_total();
@@ -373,7 +375,9 @@ impl SnapshotSlot {
         }
         // Coalescing is intentional: the newer snapshot carries the cumulative
         // values. Older exemplars and intermediate gauge values may be lost.
-        state.pending = Some(Bytes::from(data.into_boxed_slice()));
+        let previous = state.pending.replace(data);
+        drop(state);
+        drop(previous);
         self.ready.notify_one();
     }
 
@@ -402,7 +406,7 @@ struct Worker {
 impl Worker {
     async fn run(
         mut self,
-        mut rx: mpsc::Receiver<Command>,
+        mut rx: mpsc::UnboundedReceiver<Command>,
         admission: Arc<Admission>,
         flush_interval: Duration,
     ) {
@@ -508,7 +512,7 @@ impl Worker {
             };
             self.snapshot_in_flight = true;
             *take_snapshot = false;
-            (body, Vec::new())
+            (body, None)
         } else {
             let buffer = &mut self.buffers[signal];
             if !self.ready[signal] && buffer.len() < self.batch_size {
@@ -517,28 +521,25 @@ impl Worker {
             let count = buffer.len().min(self.batch_size);
             // Keep a partial remainder ready if a timer or barrier marked it.
             self.ready[signal] &= buffer.len() > count;
-            if count == 1 {
-                let Payload {
-                    data,
-                    _count,
-                    _bytes,
-                } = buffer.pop_front().unwrap();
-                (data, vec![(_count, _bytes)])
+            let len = buffer.iter().take(count).map(|p| p.data.len()).sum();
+            let mut batch = buffer.drain(..count);
+            let first = batch.next().unwrap();
+            let (mut count_permit, mut bytes_permit) = (first.count, first.bytes);
+            // A single payload is sent as is; a batch is copied into one body.
+            let body = if count == 1 {
+                first.data
             } else {
-                let len = buffer.iter().take(count).map(|p| p.data.len()).sum();
                 let mut body = Vec::with_capacity(len);
-                let mut reservations = Vec::with_capacity(count);
-                for Payload {
-                    data,
-                    _count,
-                    _bytes,
-                } in buffer.drain(..count)
-                {
-                    body.extend_from_slice(&data);
-                    reservations.push((_count, _bytes));
+                body.extend_from_slice(&first.data);
+                for payload in batch {
+                    body.extend_from_slice(&payload.data);
+                    // Merged permits release once when the upload finishes.
+                    count_permit.merge(payload.count);
+                    bytes_permit.merge(payload.bytes);
                 }
-                (Bytes::from(body), reservations)
-            }
+                Bytes::from(body)
+            };
+            (body, Some((count_permit, bytes_permit)))
         };
 
         let url = self.urls[signal.min(METRICS)].as_ref().unwrap().clone();
@@ -636,7 +637,7 @@ mod tests {
 
     #[tokio::test]
     async fn stalled_collector_bounds_all_payloads_and_coalesces_snapshots() {
-        use crate::test_http::{read_request, OK};
+        use crate::test_http::{accept_request, OK};
         use tokio::io::AsyncWriteExt;
         use tokio::time::timeout;
 
@@ -663,23 +664,11 @@ mod tests {
         // Occupy both upload slots. The ordinary budget must still account for
         // the in-flight bytes, even after the channel and worker have drained.
         exporter.send_metrics_snapshot(vec![1; 4]);
-        let (mut metrics, _) = timeout(Duration::from_secs(2), listener.accept())
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            read_request(&mut metrics).await,
-            ("/v1/metrics".into(), vec![1; 4])
-        );
+        let (mut metrics, request) = accept_request(&listener).await;
+        assert_eq!(request, ("/v1/metrics".into(), vec![1; 4]));
         exporter.send_traces(vec![11; 4]);
-        let (mut traces, _) = timeout(Duration::from_secs(2), listener.accept())
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            read_request(&mut traces).await,
-            ("/v1/traces".into(), vec![11; 4])
-        );
+        let (mut traces, request) = accept_request(&listener).await;
+        assert_eq!(request, ("/v1/traces".into(), vec![11; 4]));
 
         let Transport::Http(_, admission) = &exporter.transport else {
             unreachable!()
@@ -706,34 +695,16 @@ mod tests {
         // Free the other signal's slot first: metrics must not start a second
         // upload while the original is stalled.
         traces.write_all(OK).await.unwrap();
-        let (mut log, _) = timeout(Duration::from_secs(2), listener.accept())
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            read_request(&mut log).await,
-            ("/v1/logs".into(), vec![12; 4])
-        );
+        let (mut log, request) = accept_request(&listener).await;
+        assert_eq!(request, ("/v1/logs".into(), vec![12; 4]));
         log.write_all(OK).await.unwrap();
-        let (mut empty, _) = timeout(Duration::from_secs(2), listener.accept())
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            read_request(&mut empty).await,
-            ("/v1/traces".into(), vec![])
-        );
+        let (mut empty, request) = accept_request(&listener).await;
+        assert_eq!(request, ("/v1/traces".into(), vec![]));
         empty.write_all(OK).await.unwrap();
         metrics.write_all(OK).await.unwrap();
 
-        let (mut newest, _) = timeout(Duration::from_secs(2), listener.accept())
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            read_request(&mut newest).await,
-            ("/v1/metrics".into(), vec![100; 4])
-        );
+        let (mut newest, request) = accept_request(&listener).await;
+        assert_eq!(request, ("/v1/metrics".into(), vec![100; 4]));
         newest.write_all(OK).await.unwrap();
         timeout(Duration::from_secs(2), exporter.shutdown())
             .await

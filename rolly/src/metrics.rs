@@ -587,11 +587,11 @@ fn current_trace_context() -> Option<([u8; 16], [u8; 8])> {
     result
 }
 
-/// Capture an exemplar from the current trace context if available.
+/// Capture an exemplar from the current trace context if enabled and available.
 /// Skips all-zero trace_ids (no active trace).
-fn capture_exemplar(value: ExemplarValue) -> Option<Exemplar> {
+fn capture_exemplar(enabled: bool, value: ExemplarValue) -> Option<Exemplar> {
     // Fast bail: single Relaxed atomic load (~1ns) when no tracing subscriber is installed.
-    if !tracing::dispatcher::has_been_set() {
+    if !enabled || !tracing::dispatcher::has_been_set() {
         return None;
     }
     let (trace_id, span_id) = current_trace_context()?;
@@ -634,11 +634,7 @@ impl Counter {
     /// Values above `i64::MAX` are clamped (OTLP counters use signed int64).
     pub fn add(&self, value: u64, attrs: &[(&str, &str)]) {
         let clamped = value.min(i64::MAX as u64) as i64;
-        let exemplar = if self.inner.capture_exemplars {
-            capture_exemplar(ExemplarValue::Int(clamped))
-        } else {
-            None
-        };
+        let exemplar = capture_exemplar(self.inner.capture_exemplars, ExemplarValue::Int(clamped));
         let key = if attrs.is_empty() {
             0
         } else {
@@ -700,11 +696,7 @@ impl Gauge {
         if !value.is_finite() {
             return;
         }
-        let exemplar = if self.inner.capture_exemplars {
-            capture_exemplar(ExemplarValue::Double(value))
-        } else {
-            None
-        };
+        let exemplar = capture_exemplar(self.inner.capture_exemplars, ExemplarValue::Double(value));
         let key = if attrs.is_empty() {
             0
         } else {
@@ -774,11 +766,7 @@ impl Histogram {
         if !value.is_finite() {
             return;
         }
-        let exemplar = if self.inner.capture_exemplars {
-            capture_exemplar(ExemplarValue::Double(value))
-        } else {
-            None
-        };
+        let exemplar = capture_exemplar(self.inner.capture_exemplars, ExemplarValue::Double(value));
         // OTel explicit-bucket histograms use inclusive upper bounds:
         // value exactly equal to a boundary stays in the lower bucket.
         let bucket_idx = self.inner.boundaries.partition_point(|&b| b < value);

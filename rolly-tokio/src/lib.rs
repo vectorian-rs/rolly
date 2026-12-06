@@ -319,17 +319,10 @@ pub fn try_init_global(config: TelemetryConfig) -> Result<TelemetryGuard, InitEr
     // Spawn USE metrics polling (Linux only)
     #[cfg(target_os = "linux")]
     if let Some(interval) = config.use_metrics_interval {
-        let handle = tokio::spawn(async move {
-            let mut state = UseMetricsState::default();
-            let mut ticker = tokio::time::interval(interval);
-            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            ticker.tick().await;
-            loop {
-                ticker.tick().await;
-                rolly::collect_use_metrics(&mut state);
-            }
-        });
-        task_handles.push(handle);
+        let mut state = UseMetricsState::default();
+        task_handles.push(spawn_periodic(interval, move || {
+            rolly::collect_use_metrics(&mut state)
+        }));
     }
 
     let metrics_flush = if export_metrics {
@@ -373,11 +366,10 @@ pub struct MetricsConfig {
 
 impl Default for MetricsConfig {
     fn default() -> Self {
-        let config = TelemetryConfig::default();
         Self {
-            service_name: config.service_name,
-            service_version: config.service_version,
-            environment: config.environment,
+            service_name: constants::defaults::SERVICE_NAME.to_string(),
+            service_version: constants::defaults::SERVICE_VERSION.to_string(),
+            environment: constants::defaults::ENVIRONMENT.to_string(),
             resource_attributes: Vec::new(),
             interval: Duration::from_secs(60),
             limits: ExporterLimits::default(),
@@ -403,6 +395,8 @@ pub fn start_metrics(
     let exporter = TokioExporter::start_with_limits(
         ExporterConfig {
             metrics_url: Some(metrics_url.into()),
+            // Snapshots wake the worker directly; the batch timer has no work here.
+            flush_interval: config.interval,
             ..ExporterConfig::default()
         },
         config.limits,
