@@ -54,8 +54,8 @@
 
     <!-- rolly layer -->
     <rect x="15" y="96" width="270" height="40" rx="4" fill="#fff7ed" stroke="#fed7aa" stroke-width="0.5"/>
-    <text x="150" y="112" text-anchor="middle" class="box-title" fill="#ea580c">rolly</text>
-    <text x="150" y="126" text-anchor="middle" class="box-sm">OtlpLayer &#x2192; protobuf encoder &#x2192; HTTP exporter</text>
+    <text x="150" y="112" text-anchor="middle" class="box-title" fill="#ea580c">rolly + rolly-tokio</text>
+    <text x="150" y="126" text-anchor="middle" class="box-sm">Core layer / encoding &#x2192; Tokio HTTP exporter</text>
 
     <!-- Signal outputs -->
     <text x="15" y="156" class="signal" fill="#2563eb">&#x2192; traces (ExportTraceServiceRequest)</text>

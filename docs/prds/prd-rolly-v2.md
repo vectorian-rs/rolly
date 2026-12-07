@@ -2,7 +2,7 @@
 
 **Version:** 2.0
 **Date:** 2026-04-09
-**Status:** Draft
+**Status:** Historical — the refactor shipped; the three-crate 1.0 release plan is superseded by the [current direction](prd-rolly-v3.md).
 **Predecessor:** [prd-rolly-v1.md](prd-rolly-v1.md)
 **Repository:** [github.com/vectorian-rs/rolly](https://github.com/vectorian-rs/rolly)
 **License:** MIT
