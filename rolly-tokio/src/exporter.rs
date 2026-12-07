@@ -411,4 +411,12 @@ impl SnapshotSlot {
 }
 
 #[cfg(test)]
-mod tests;
+mod test_buffering;
+#[cfg(test)]
+mod test_control;
+#[cfg(test)]
+mod test_replay;
+#[cfg(test)]
+mod test_support;
+#[cfg(test)]
+mod test_upload;

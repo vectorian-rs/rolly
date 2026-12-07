@@ -587,4 +587,10 @@ fn seq_exhausted() -> io::Error {
 }
 
 #[cfg(test)]
-mod tests;
+mod test_filesystem;
+#[cfg(test)]
+mod test_recovery;
+#[cfg(test)]
+mod test_storage;
+#[cfg(test)]
+mod test_support;
