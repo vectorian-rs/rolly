@@ -56,29 +56,46 @@ impl Outcome {
             _ => false,
         }
     }
+
+    /// What this outcome says about the collector and the data.
+    pub(crate) fn verdict(&self) -> Verdict {
+        match self {
+            Self::Delivered | Self::Warning | Self::PartialRejection(_) | Self::Unconfirmed => {
+                Verdict::Taken
+            }
+            Self::Http(status) if matches!(status.as_u16(), 400 | 413) => Verdict::Refused,
+            Self::Deadline | Self::Disconnected => Verdict::Unanswered,
+            Self::ConnectFailed => Verdict::Down,
+            outcome if outcome.retryable() => Verdict::Down,
+            _ => Verdict::Failed,
+        }
+    }
 }
 
-impl Outcome {
-    /// Worth keeping on disk to try again later: the collector looked
-    /// unavailable rather than rejecting the data.
-    pub(crate) fn spillable(&self) -> bool {
-        self.retryable() || *self == Self::Deadline
-    }
+/// What an [`Outcome`] says about the collector and the data.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Verdict {
+    /// The collector took the data, or refused part of it for good.
+    Taken,
+    /// The request was rejected as invalid or too large (HTTP 400 or 413).
+    /// For a merged replay this says nothing about each original batch.
+    Refused,
+    /// No answer came: the deadline passed, or the connection closed after
+    /// the request was sent. The collector may have the data, and a smaller
+    /// request may get through.
+    Unanswered,
+    /// The collector looked unavailable: HTTP 429, 502, 503 or 504, or no
+    /// connection, including a failed DNS lookup.
+    Down,
+    /// Any other failure, such as an authentication, TLS or server error.
+    /// It says nothing about the data, and the collector is not down.
+    Failed,
+}
 
-    /// The collector took the data or refused it as data it can never
-    /// accept, so sending it again cannot help. Other failures, such as
-    /// authentication or TLS errors, say nothing about the data.
-    pub(crate) fn settled(&self) -> bool {
-        matches!(
-            self,
-            Self::Delivered | Self::Warning | Self::PartialRejection(_) | Self::Unconfirmed
-        ) || self.rejected_request()
-    }
-
-    /// The HTTP request was rejected as invalid or too large. For a merged
-    /// replay this says nothing about whether each original batch would fit.
-    pub(crate) fn rejected_request(&self) -> bool {
-        matches!(self, Self::Http(status) if matches!(status.as_u16(), 400 | 413))
+impl Verdict {
+    /// Worth keeping on disk to try again later.
+    pub(crate) fn spillable(self) -> bool {
+        matches!(self, Self::Unanswered | Self::Down)
     }
 }
 
@@ -102,17 +119,18 @@ pub(crate) fn client() -> Result<reqwest::Client, reqwest::Error> {
 }
 
 /// Send one export, retrying transient failures within `deadline`. Also
-/// returns the delay the server asked for on the last failure, if any.
+/// returns the time before which the server asked not to try again, from
+/// its last failed response, if it asked.
 pub(crate) async fn upload(
     client: &reqwest::Client,
     url: &str,
     data: Bytes,
     deadline: Duration,
-) -> (Outcome, Duration) {
+) -> (Outcome, Option<Instant>) {
     let start = Instant::now();
     // After a 200, running out of time leaves delivery unconfirmed.
     let mut answered = false;
-    let mut last_retry_after = None;
+    let mut retry_at = None;
     let result = timeout(deadline, async {
         let mut backoffs = BACKOFF.into_iter();
         loop {
@@ -131,7 +149,7 @@ pub(crate) async fn upload(
                 Ok(response) => (Outcome::Http(response.status()), retry_after(&response)),
                 Err(error) => (transport_failure(&error), None),
             };
-            last_retry_after = retry_after;
+            retry_at = retry_after.map(|delay| Instant::now() + delay);
             let Some(backoff) = backoffs.next().filter(|_| failure.retryable()) else {
                 return failure;
             };
@@ -153,7 +171,7 @@ pub(crate) async fn upload(
     } else {
         Outcome::Deadline
     });
-    (outcome, last_retry_after.unwrap_or_default())
+    (outcome, retry_at)
 }
 
 fn retry_after(response: &reqwest::Response) -> Option<Duration> {

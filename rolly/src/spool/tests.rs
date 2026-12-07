@@ -290,6 +290,8 @@ fn eviction_counts_only_unconsumed_items() {
     let mut config = dir.config();
     config.max_bytes = 3 * framed(2);
     let mut spool = Spool::open(config).unwrap();
+    // Keep all three records in one segment.
+    spool.segment_bytes = SEGMENT_BYTES;
     for record in ["t1", "t2", "t3"] {
         spool.append(TRACES, record.as_bytes(), 10).unwrap();
     }
@@ -403,7 +405,7 @@ fn torn_tail_is_cut_off_and_reported() {
         drop(file);
 
         let mut spool = Spool::open(dir.config()).unwrap();
-        let indexed: u64 = spool.segments.values().map(|info| info.items).sum();
+        let indexed: u64 = spool.segments.values().map(|info| info.unconsumed).sum();
         assert_eq!(indexed, 2, "{case}");
 
         let (chunk, next, discards) = read_past_corruption(&mut spool);
@@ -441,6 +443,46 @@ fn crc_mismatch_stops_the_segment() {
     assert_eq!(chunk.body, b"aaaa");
     assert_eq!(next, None);
     assert_eq!(discards.corrupt, 1);
+}
+
+#[test]
+fn a_corrupt_header_does_not_inflate_the_item_count() {
+    let dir = TestDir::new("corrupt_items");
+    let mut spool = Spool::open(dir.config()).unwrap();
+    spool.append(TRACES, b"aaaa", 1).unwrap();
+    spool.append(TRACES, b"bbbb", 1).unwrap();
+    drop(spool);
+
+    // Turn the second record's item count into u32::MAX; its CRC no
+    // longer matches.
+    let path = dir.files(TRACES).remove(0);
+    let mut data = fs::read(&path).unwrap();
+    let items = HEADER_LEN + 4 + 4;
+    data[items..items + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+    fs::write(path, data).unwrap();
+
+    let mut spool = Spool::open(dir.config()).unwrap();
+    let indexed: u64 = spool.segments.values().map(|info| info.unconsumed).sum();
+    assert_eq!(indexed, 1);
+    // Deleting the segment reports only the intact record.
+    let seq = *spool.segments.keys().next().unwrap();
+    assert_eq!(spool.delete(seq).unwrap(), 1);
+}
+
+#[test]
+fn segments_shrink_with_a_small_spool() {
+    let dir = TestDir::new("small_segments");
+    let spool = Spool::open(SpoolConfig {
+        max_bytes: 800,
+        ..dir.config()
+    })
+    .unwrap();
+    assert_eq!(spool.segment_bytes, 100);
+    drop(spool);
+    assert_eq!(
+        Spool::open(dir.config()).unwrap().segment_bytes,
+        SEGMENT_BYTES
+    );
 }
 
 #[cfg(unix)]
@@ -581,6 +623,34 @@ fn refuses_a_symlinked_spool_directory() {
         );
     }
     assert_eq!(fs::read_dir(&target).unwrap().count(), 0);
+}
+
+/// On macOS the temp dir is under `/var`, a symlink to `/private/var`
+/// that root owns. Elsewhere this has nothing to check.
+#[cfg(unix)]
+#[test]
+fn follows_symlinked_system_ancestors() {
+    let temp = std::env::temp_dir();
+    let real = temp.canonicalize().unwrap();
+    if temp == real {
+        return;
+    }
+    let dir = TestDir::new("root-link");
+    let through_link = temp.join(dir.0.strip_prefix(&real).unwrap());
+    let spool = Spool::open(SpoolConfig::new(through_link)).unwrap();
+    assert_eq!(spool.config.dir, dir.0);
+}
+
+#[test]
+fn link_targets_resolve_against_the_link_directory() {
+    let link = Path::new("/var/run");
+    for (target, resolved) in [
+        ("../run", "/run"),
+        ("/private/var/run", "/private/var/run"),
+        ("./sub/./dir", "/var/sub/dir"),
+    ] {
+        assert_eq!(link_target(link, Path::new(target)), Path::new(resolved));
+    }
 }
 
 #[cfg(any(unix, windows))]
@@ -772,10 +842,12 @@ fn vanished_segment_is_dropped_from_index() {
     let traces = spool.read(TRACES, usize::MAX).unwrap().0.unwrap();
     fs::remove_file(&dir.files(TRACES)[0]).unwrap();
 
-    assert_eq!(
-        spool.read(TRACES, usize::MAX).unwrap(),
-        (None, Discards::default())
-    );
+    // Its unsent item counts as lost.
+    let discards = Discards {
+        corrupt: 1,
+        ..Discards::default()
+    };
+    assert_eq!(spool.read(TRACES, usize::MAX).unwrap(), (None, discards));
     assert!(!spool.has_data(TRACES));
     assert_eq!(spool.bytes, framed(4));
     let logs = spool.read(LOGS, usize::MAX).unwrap().0.unwrap();

@@ -9,7 +9,7 @@ use tokio::task::{Id, JoinError, JoinSet};
 use tokio::time::Instant;
 
 use crate::buffer::{lock, Buffer, Reservation, PAYLOAD_OVERHEAD};
-use crate::delivery::{self, Outcome};
+use crate::delivery::{self, Outcome, Verdict};
 use crate::spooler::{Spill, Spooler};
 pub use rolly::BackpressureStrategy;
 
@@ -59,7 +59,8 @@ pub struct ExporterLimits {
     /// payloads and uploads in flight. Each payload is charged its size plus
     /// 64 bytes. When full, the oldest queued payloads are dropped; uploads in
     /// flight use at most half. Batch assembly may briefly use one extra copy
-    /// of a batch.
+    /// of a batch. Replays from the disk spool are not covered: each signal
+    /// replays one request at a time, of up to 1 MiB or one spooled batch.
     pub max_buffered_bytes: usize,
     /// Maximum size of each full cumulative snapshot. At most one is pending
     /// and one is in flight, with a separate budget from ordinary payloads.
@@ -67,9 +68,10 @@ pub struct ExporterLimits {
     /// Maximum time spent on one export, including all attempts and delays.
     pub export_timeout: Duration,
     /// Opt-in disk spool. Batches that fail because the collector looks
-    /// unavailable are kept on disk, within a size and age limit that drops
-    /// the oldest data first, and are replayed once the collector answers.
-    /// Cumulative metric snapshots are never spooled.
+    /// unavailable or does not answer are kept on disk, within a size and age
+    /// limit that drops the oldest data first, and are replayed once the
+    /// collector answers. Cumulative metric snapshots are never spooled, and
+    /// the standalone metrics exporter ignores this.
     pub disk: Option<SpoolConfig>,
 }
 
@@ -203,10 +205,7 @@ impl Exporter {
             next_signal: 0,
             ready: [false; 3],
             warned_full: false,
-            spool: None,
-            replays: [None; 3],
-            replay_limits: [REPLAY_BYTES; 3],
-            probes: [None; 3],
+            disk: None,
         };
         tokio::spawn(worker.run(rx, config.flush_interval, limits.disk));
         Ok(Self {
@@ -278,10 +277,13 @@ impl Exporter {
         }
     }
 
-    /// Wait for pending uploads to finish attempting delivery.
-    /// Failures and partial rejections are reported to stderr. A flush whose
-    /// caller stops waiting before the exporter gets to it is skipped.
-    /// Waits for control queue capacity if other requests are pending.
+    /// Wait until everything queued so far has been sent, or written to the
+    /// disk spool, and those jobs have finished. While an endpoint looks
+    /// unavailable its batches go to disk untried; a flush does not replay
+    /// spooled data. Failures and partial rejections are reported to
+    /// stderr. A flush whose caller stops waiting before the exporter gets
+    /// to it is skipped. Waits for control queue capacity if other requests
+    /// are pending.
     pub async fn flush(&self) {
         self.control(false).await;
     }
@@ -428,18 +430,64 @@ struct Worker {
     next_signal: usize,
     /// Signals whose partial batches the timer marked for sending.
     ready: [bool; 3],
-    spool: Option<Arc<Spooler>>,
-    /// Per signal: the job replaying its spooled data, if one is running.
-    /// Replay jobs do not count against `concurrency`.
-    replays: [Option<Id>; 3],
-    /// Per signal: the most body bytes one replay request merges. Halved
-    /// each time the endpoint rejects a merged request as invalid or too
-    /// large; reset once the signal's spool is empty.
-    replay_limits: [usize; 3],
-    /// Per signal: set while its endpoint looks unavailable. New batches are
-    /// then spooled without trying it, and replay waits for the probe time.
-    probes: [Option<Probe>; 3],
+    /// The disk spool, if one is configured and open.
+    disk: Option<Disk>,
     warned_full: bool,
+}
+
+struct Disk {
+    spool: Arc<Spooler>,
+    endpoints: [Endpoint; SIGNALS.len()],
+}
+
+/// Replay state of one signal's endpoint.
+#[derive(Clone, Copy)]
+struct Endpoint {
+    /// The job replaying its spooled data, if one is running. Replay jobs do
+    /// not count against `concurrency`.
+    replay: Option<Id>,
+    /// The most body bytes one replay request merges. Halved each time the
+    /// endpoint rejects a merged request as invalid or too large; reset once
+    /// the signal's spool is empty.
+    replay_limit: usize,
+    /// Set while replay waits: the endpoint looks unavailable, or failed the
+    /// last replay.
+    probe: Option<Probe>,
+}
+
+impl Endpoint {
+    /// Wait before the next replay, and at least until `retry_at`. A failed
+    /// replay doubles the wait; uploads that fail in the same outage do not.
+    fn back_off(&mut self, retry_at: Option<Instant>, replayed: bool, hold_back: bool) {
+        let now = Instant::now();
+        let retry_at = retry_at.map_or(now, |at| at.min(now + RETRY_AFTER_MAX));
+        self.probe = Some(match self.probe {
+            Some(current) if !replayed => Probe {
+                at: current.at.max(retry_at),
+                hold_back,
+                ..current
+            },
+            // Start probing, or a replay failed: wait longer.
+            current => {
+                let delay = current.map_or(PROBE_MIN, |p| (p.delay * 2).min(PROBE_MAX));
+                Probe {
+                    at: (now + delay).max(retry_at),
+                    delay,
+                    hold_back,
+                }
+            }
+        });
+    }
+}
+
+impl Default for Endpoint {
+    fn default() -> Self {
+        Self {
+            replay: None,
+            replay_limit: REPLAY_BYTES,
+            probe: None,
+        }
+    }
 }
 
 /// Runs however the worker ends, including when its runtime shuts down or it
@@ -460,37 +508,58 @@ impl Drop for Worker {
 #[derive(Clone)]
 struct Uploader {
     client: reqwest::Client,
-    urls: Arc<[Option<String>; 3]>,
+    urls: Arc<[Option<String>; SIGNALS.len()]>,
     timeout: Duration,
 }
 
 impl Uploader {
-    async fn upload(&self, url: &str, body: Bytes) -> (Outcome, Duration) {
+    /// Send `body` to the endpoint of `signal`, which must be configured.
+    async fn upload(&self, signal: usize, body: Bytes) -> (Outcome, Option<Instant>) {
+        let url = self.urls[signal].as_deref().unwrap();
         delivery::upload(&self.client, url, body, self.timeout).await
     }
 }
 
 #[derive(Clone, Copy)]
 struct Probe {
+    /// When to replay next.
     at: Instant,
     delay: Duration,
+    /// The endpoint looks unavailable: new batches go to disk untried.
+    /// Otherwise only replay waits.
+    hold_back: bool,
 }
 
 /// What a finished job learned about the endpoint of `signal`.
 struct Report {
     signal: usize,
     collector: Collector,
+    /// Set by a replay whose merged request was refused, or got no answer:
+    /// merge at most this many bytes from now on.
+    replay_limit: Option<usize>,
 }
 
+impl Report {
+    fn new(signal: usize, collector: Collector) -> Self {
+        Self {
+            signal,
+            collector,
+            replay_limit: None,
+        }
+    }
+}
+
+/// The `Option<Instant>` is the time the collector asked not to be tried
+/// before, if it asked.
 enum Collector {
     Unknown,
     /// It took the data or refused it for good.
     Answered,
-    /// It rejected a merged replay as invalid or too large: merge at most
-    /// this many bytes from now on.
-    SplitReplay(usize),
-    /// It looked unavailable, and asked to wait at least this long.
-    Unavailable(Duration),
+    /// It looked unavailable, or did not answer.
+    Down(Option<Instant>),
+    /// It failed a replay in a way that says nothing about the data, nor
+    /// that it is down, such as an authentication or server error.
+    Failed(Option<Instant>),
 }
 
 /// Replay merges consecutive spooled batches of one signal into requests of
@@ -509,7 +578,11 @@ impl Worker {
         disk: Option<SpoolConfig>,
     ) {
         if let Some(config) = disk {
-            self.spool = Spooler::open(config, self.uploader.timeout).await;
+            let spool = Spooler::open(config, self.uploader.timeout).await;
+            self.disk = spool.map(|spool| Disk {
+                spool,
+                endpoints: Default::default(),
+            });
         }
         let shared = self.shared.clone();
         let mut interval = tokio::time::interval(flush_interval);
@@ -571,61 +644,20 @@ impl Worker {
         self.warn_if_full();
         if shutdown {
             // Release the spool directory before acknowledging shutdown.
-            self.spool = None;
+            self.disk = None;
         }
     }
 
     fn finished(&mut self, result: Result<(Id, Report), JoinError>) {
-        let (id, report) = result.unwrap_or_else(|error| {
-            eprintln!("rolly-tokio: export task failed: {error}");
-            let report = Report {
-                signal: TRACES,
-                collector: Collector::Unknown,
-            };
-            (error.id(), report)
-        });
-        let replayed = self.replays.iter().position(|job| *job == Some(id));
-        if let Some(signal) = replayed {
-            self.replays[signal] = None;
-        }
-        let probe = &mut self.probes[report.signal];
-        match report.collector {
-            Collector::Answered => *probe = None,
-            Collector::SplitReplay(limit) => {
-                self.replay_limits[report.signal] = limit;
-                *probe = None;
+        let (id, report) = match result {
+            Ok((id, report)) => (id, Some(report)),
+            Err(error) => {
+                eprintln!("rolly-tokio: export task failed: {error}");
+                (error.id(), None)
             }
-            Collector::Unavailable(retry_after) => {
-                let now = Instant::now();
-                let retry_at = now + retry_after.min(RETRY_AFTER_MAX);
-                *probe = Some(match *probe {
-                    // Uploads that failed in the same outage do not back off further.
-                    Some(current) if replayed.is_none() => Probe {
-                        at: current.at.max(retry_at),
-                        ..current
-                    },
-                    // Start probing, or a probe failed: wait longer.
-                    current => {
-                        let delay = current.map_or(PROBE_MIN, |p| (p.delay * 2).min(PROBE_MAX));
-                        Probe {
-                            at: (now + delay).max(retry_at),
-                            delay,
-                        }
-                    }
-                });
-            }
-            Collector::Unknown => {}
-        }
-        // Without spooled data there is nothing to probe with or split.
-        for signal in 0..SIGNALS.len() {
-            if !self
-                .spool
-                .as_ref()
-                .is_some_and(|spool| spool.has_data(signal))
-            {
-                self.probes[signal] = None;
-                self.replay_limits[signal] = REPLAY_BYTES;
-            }
+        };
+        if let Some(disk) = &mut self.disk {
+            disk.finished(id, report);
         }
     }
 
@@ -640,7 +672,9 @@ impl Worker {
     }
 
     fn dispatch(&mut self, barrier: Option<u64>, take_snapshot: &mut bool) {
-        let replays = self.replays.iter().flatten().count();
+        let replays = self.disk.as_ref().map_or(0, |disk| {
+            disk.endpoints.iter().filter(|e| e.replay.is_some()).count()
+        });
         while self.jobs.len() - replays < self.concurrency {
             if !(0..4).any(|offset| {
                 let signal = (self.next_signal + offset) % 4;
@@ -684,29 +718,31 @@ impl Worker {
         // Snapshots share the metrics endpoint but are never spooled: the
         // next one supersedes them.
         let endpoint = signal.min(METRICS);
-        let spool = self.spool.clone().filter(|_| signal != SNAPSHOT);
+        let disk = self.disk.as_ref().filter(|_| signal != SNAPSHOT);
 
-        if let Some(spool) = spool.clone().filter(|_| self.probes[endpoint].is_some()) {
+        if let Some(disk) = disk.filter(|disk| {
+            let probe = disk.endpoints[endpoint].probe;
+            probe.is_some_and(|probe| probe.hold_back)
+        }) {
             // The endpoint looks unavailable: spool without trying it.
+            let spool = disk.spool.clone();
             self.jobs.spawn(async move {
                 let _reservation = reservation;
                 spool.append(signal, body, payloads, Spill::HeldBack).await;
-                Report {
-                    signal,
-                    collector: Collector::Unknown,
-                }
+                Report::new(signal, Collector::Unknown)
             });
             return true;
         }
 
+        let spool = disk.map(|disk| disk.spool.clone());
         let uploader = self.uploader.clone();
         self.jobs.spawn(async move {
             // Budgets are released when the job ends, even on panic.
             let _held: (Option<Reservation>, Option<SnapshotHold>) = (reservation, snapshot);
-            let url = uploader.urls[endpoint].as_deref().unwrap();
-            let (outcome, retry_after) = uploader.upload(url, body.clone()).await;
+            let (outcome, retry_at) = uploader.upload(endpoint, body.clone()).await;
+            let verdict = outcome.verdict();
             let kept = match spool {
-                Some(spool) if outcome.spillable() => {
+                Some(spool) if verdict.spillable() => {
                     spool
                         .append(signal, body, payloads, Spill::UploadFailed)
                         .await
@@ -719,49 +755,44 @@ impl Worker {
                 // or print request URLs or untrusted collector messages.
                 eprintln!("rolly-tokio: {} export: {outcome}{kept}", SIGNALS[endpoint]);
             }
-            let collector = if outcome.settled() {
-                Collector::Answered
-            } else if outcome.spillable() {
-                Collector::Unavailable(retry_after)
-            } else {
+            let collector = match verdict {
+                Verdict::Taken | Verdict::Refused => Collector::Answered,
+                Verdict::Unanswered | Verdict::Down => Collector::Down(retry_at),
                 // Not retried and not spooled, per the delivery rules.
-                Collector::Unknown
+                Verdict::Failed => Collector::Unknown,
             };
-            Report {
-                signal: endpoint,
-                collector,
-            }
+            Report::new(endpoint, collector)
         });
         true
     }
 
     /// Start replaying spooled data of each signal where it is due: right
-    /// away while its endpoint is up, at the probe time while it looks
-    /// unavailable. Returns the earliest probe time still ahead.
+    /// away while its endpoint is up, at the probe time after a failure.
+    /// Returns the earliest probe time still ahead.
     fn start_replays(&mut self) -> Option<Instant> {
-        let spool = self.spool.clone()?;
+        let disk = self.disk.as_mut()?;
         let now = Instant::now();
         let mut next_probe: Option<Instant> = None;
-        for signal in 0..SIGNALS.len() {
+        for (signal, endpoint) in disk.endpoints.iter_mut().enumerate() {
             // Data of signals this exporter does not send stays on disk.
-            if self.replays[signal].is_some()
+            if endpoint.replay.is_some()
                 || self.uploader.urls[signal].is_none()
-                || !spool.has_data(signal)
+                || !disk.spool.has_data(signal)
             {
                 continue;
             }
-            match self.probes[signal] {
+            match endpoint.probe {
                 Some(probe) if now < probe.at => {
                     next_probe = Some(next_probe.map_or(probe.at, |at| at.min(probe.at)));
                 }
                 _ => {
                     let job = replay(
-                        spool.clone(),
+                        disk.spool.clone(),
                         self.uploader.clone(),
                         signal,
-                        self.replay_limits[signal],
+                        endpoint.replay_limit,
                     );
-                    self.replays[signal] = Some(self.jobs.spawn(job).id());
+                    endpoint.replay = Some(self.jobs.spawn(job).id());
                 }
             }
         }
@@ -769,30 +800,57 @@ impl Worker {
     }
 }
 
+impl Disk {
+    /// Update the replay state with what the job `id` learned, if it did not
+    /// panic.
+    fn finished(&mut self, id: Id, report: Option<Report>) {
+        let replayed = self.endpoints.iter().position(|e| e.replay == Some(id));
+        if let Some(signal) = replayed {
+            self.endpoints[signal].replay = None;
+        }
+        if let Some(report) = report {
+            let endpoint = &mut self.endpoints[report.signal];
+            if let Some(limit) = report.replay_limit {
+                endpoint.replay_limit = limit;
+            }
+            match report.collector {
+                Collector::Answered if replayed.is_some() => endpoint.probe = None,
+                // A live answer ends an outage, not a replay's own backoff.
+                Collector::Answered => endpoint.probe = endpoint.probe.filter(|p| !p.hold_back),
+                Collector::Down(retry_at) => endpoint.back_off(retry_at, replayed.is_some(), true),
+                Collector::Failed(retry_at) => endpoint.back_off(retry_at, true, false),
+                Collector::Unknown => {}
+            }
+        }
+        // Without spooled data there is nothing to probe with or split.
+        for (signal, endpoint) in self.endpoints.iter_mut().enumerate() {
+            if !self.spool.has_data(signal) {
+                endpoint.probe = None;
+                endpoint.replay_limit = REPLAY_BYTES;
+            }
+        }
+    }
+}
+
 /// Replay the oldest records of one signal, merged up to `max_bytes`. A
-/// merged request rejected as invalid or too large is retried in halves, so
-/// only a batch rejected on its own is deleted.
+/// merged request that is refused as invalid or too large, or gets no
+/// answer, is retried in halves, so only a batch rejected on its own is
+/// deleted. Other failures keep the data on disk.
 async fn replay(
     spool: Arc<Spooler>,
     uploader: Uploader,
     signal: usize,
     max_bytes: usize,
 ) -> Report {
-    let mut report = Report {
-        signal,
-        collector: Collector::Unknown,
-    };
-    let (Some(url), Some(mut chunk)) = (
-        uploader.urls[signal].as_deref(),
-        spool.read(signal, max_bytes).await,
-    ) else {
-        return report;
+    let Some(mut chunk) = spool.read(signal, max_bytes).await else {
+        return Report::new(signal, Collector::Unknown);
     };
     let len = chunk.body.len();
     let body = Bytes::from(std::mem::take(&mut chunk.body));
-    let (outcome, retry_after) = uploader.upload(url, body).await;
-    let split = chunk.records > 1 && outcome.rejected_request();
-    let settled = !split && outcome.settled();
+    let (outcome, retry_at) = uploader.upload(signal, body).await;
+    let verdict = outcome.verdict();
+    let split = chunk.records > 1 && matches!(verdict, Verdict::Refused | Verdict::Unanswered);
+    let settled = !split && matches!(verdict, Verdict::Taken | Verdict::Refused);
     if outcome != Outcome::Delivered {
         let kept = if split {
             "; retrying in smaller requests"
@@ -806,15 +864,19 @@ async fn replay(
             SIGNALS[signal]
         );
     }
-    report.collector = if split {
-        Collector::SplitReplay(len / 2)
-    } else if settled {
+    if settled {
         spool.consume(chunk).await;
-        Collector::Answered
-    } else {
-        Collector::Unavailable(retry_after)
+    }
+    let collector = match verdict {
+        Verdict::Taken | Verdict::Refused => Collector::Answered,
+        Verdict::Unanswered | Verdict::Down => Collector::Down(retry_at),
+        Verdict::Failed => Collector::Failed(retry_at),
     };
-    report
+    Report {
+        signal,
+        collector,
+        replay_limit: split.then_some(len / 2),
+    }
 }
 
 #[cfg(test)]

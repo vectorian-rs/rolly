@@ -594,6 +594,70 @@ async fn rejected_merged_replays_shrink_until_drained() {
     }
 }
 
+/// Spool `batches` of four bytes each, one item per batch, for traces.
+fn spool_traces(dir: &std::path::Path, batches: &[u8]) {
+    let mut spool = rolly::spool::Spool::open(SpoolConfig::new(dir.to_path_buf())).unwrap();
+    for &id in batches {
+        spool.append(TRACES, &[id; 4], 1).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn unanswered_merged_replays_shrink() {
+    use crate::test_http::{accept_request, TempDir, OK};
+    use tokio::io::AsyncWriteExt;
+
+    let dir = TempDir::new("unanswered-replay");
+    spool_traces(&dir.0, &[1, 2]);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let (config, limits) = spooling_exporter(&base, &dir.0);
+    let exporter = Exporter::start_with_limits(config, limits).unwrap();
+
+    // No answer within the 300 ms deadline...
+    let (silent, (_, body)) = accept_request(&listener).await;
+    assert_eq!(body, [[1; 4], [2; 4]].concat());
+    // ...so after the probe delay, each batch goes on its own.
+    for id in [1, 2] {
+        let (mut socket, (_, body)) = accept_request(&listener).await;
+        assert_eq!(body, [id; 4]);
+        socket.write_all(OK).await.unwrap();
+    }
+    drop(silent);
+    exporter.flush().await;
+    exporter.shutdown().await;
+    assert!(spool_is_empty(&dir.0));
+}
+
+#[tokio::test]
+async fn a_failed_replay_does_not_hold_back_new_batches() {
+    use crate::test_http::{accept_request, reply, TempDir, OK};
+    use tokio::io::AsyncWriteExt;
+
+    let dir = TempDir::new("failed-replay");
+    spool_traces(&dir.0, &[1]);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let (config, limits) = spooling_exporter(&base, &dir.0);
+    let exporter = Exporter::start_with_limits(config, limits).unwrap();
+
+    // The collector fails the spooled batch, but it is up...
+    let (mut socket, (_, body)) = accept_request(&listener).await;
+    assert_eq!(body, [1; 4]);
+    socket
+        .write_all(&reply("500 Internal Server Error", "", b""))
+        .await
+        .unwrap();
+    exporter.flush().await;
+    // ...so new batches are still sent, while the spooled one waits.
+    exporter.send_traces(vec![2; 4]);
+    let (mut socket, (_, body)) = accept_request(&listener).await;
+    assert_eq!(body, [2; 4]);
+    socket.write_all(OK).await.unwrap();
+    exporter.shutdown().await;
+    assert!(!spool_is_empty(&dir.0));
+}
+
 #[tokio::test]
 async fn an_unavailable_endpoint_does_not_hold_back_other_signals() {
     use crate::test_http::{collector, TempDir};

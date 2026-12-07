@@ -20,6 +20,7 @@ _bench = []   # expose internals for benchmarks; not part of public API
 
 [dependencies]
 blake3 = "1"
+crc32c = "0.6.9"
 rand = "0.9"
 tracing = "0.1"
 tracing-subscriber.workspace = true

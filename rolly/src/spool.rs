@@ -55,7 +55,8 @@ pub const LOGS: usize = 1;
 /// Index of metrics in [`SIGNALS`].
 pub const METRICS: usize = 2;
 
-/// An active segment is closed once it reaches this size.
+/// An active segment is closed once it reaches this size, or an eighth of
+/// `max_bytes` if smaller, so a full spool deletes little at a time.
 const SEGMENT_BYTES: u64 = 4 * 1024 * 1024;
 /// An active segment older than this is closed on the next append to it.
 const SEGMENT_AGE: Duration = Duration::from_secs(30);
@@ -69,6 +70,8 @@ const LOCK_FILE: &str = ".lock";
 /// How often, and how far apart, `open` tries a lock that looks held.
 const LOCK_RETRIES: u32 = 20;
 const LOCK_RETRY_DELAY: Duration = Duration::from_millis(5);
+/// How many root-owned symlinks the spool path may pass through.
+const MAX_LINKS: u32 = 40;
 /// File extensions of closed and active segments.
 const CLOSED: &str = "seg";
 const ACTIVE: &str = "tmp";
@@ -81,7 +84,10 @@ pub struct SpoolConfig {
     /// Spool directory. Created if missing, as are its signal directories.
     ///
     /// The spool path and its ancestors must not be symlinks (or Windows
-    /// reparse points, including junctions). The path must not contain `..`.
+    /// reparse points, including junctions), with one exception on Unix: an
+    /// ancestor symlink owned by root, in a directory owned by root, such as
+    /// `/tmp` and `/var` on macOS, is followed, and the path through its
+    /// target is checked instead. The path must not contain `..`.
     ///
     /// On Unix:
     /// - The spool directory must belong to the effective user or root, and
@@ -123,7 +129,8 @@ pub struct Discards {
     pub oversized: u64,
     /// Deleted because they were older than `max_age`.
     pub expired: u64,
-    /// Torn or corrupt segment tails found while reading.
+    /// Torn or corrupt segment tails found while reading, and the items of
+    /// segment files that were deleted by something else.
     pub corrupt: u64,
 }
 
@@ -163,12 +170,10 @@ struct SegmentInfo {
     signal: usize,
     /// File size.
     bytes: u64,
-    /// Items in complete records. CRCs are only checked when the segment
-    /// is read.
-    items: u64,
-    /// Bytes and items already consumed, from the start of the file.
+    /// Items in complete, intact records not consumed yet.
+    unconsumed: u64,
+    /// Bytes already consumed, from the start of the file.
     offset: u64,
-    consumed: u64,
     /// Time of the newest write.
     modified: SystemTime,
 }
@@ -228,9 +233,9 @@ impl Spool {
     /// directory open. Active segments left by a crash are closed and kept,
     /// empty segments are deleted, and unknown files are ignored.
     ///
-    /// Fails if the spool path, a signal directory, or the lock file is
-    /// a symlink, or if it breaks the Unix permission rules on
-    /// [`SpoolConfig::dir`]. Unsafe segment entries, and segment files whose
+    /// Fails if the spool directory, a signal directory or the lock file is
+    /// a symlink, or if the path breaks the symlink or Unix permission rules
+    /// on [`SpoolConfig::dir`]. Unsafe segment entries, and segment files whose
     /// seq another segment file already uses, are skipped and counted by
     /// [`Spool::skipped_segments`]. Existing files and permissions are never
     /// changed.
@@ -251,10 +256,11 @@ impl Spool {
             for entry in fs::read_dir(&dir)?.flatten() {
                 if let Some((seq, active)) = parse_segment_name(&entry.file_name()) {
                     last_seq = last_seq.max(Some(seq));
-                    if is_exposed(&entry.metadata()?) {
-                        skipped += 1;
-                    } else {
-                        found.push((seq, active, signal));
+                    match entry.metadata() {
+                        Ok(meta) if !is_exposed(&meta) => found.push((seq, active, signal)),
+                        // Deleted since it was listed.
+                        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                        _ => skipped += 1,
                     }
                 }
             }
@@ -268,6 +274,7 @@ impl Spool {
             Some(max) => max.checked_add(1).ok_or_else(seq_exhausted)?,
         };
 
+        let segment_bytes = SEGMENT_BYTES.min(config.max_bytes / 8);
         let mut spool = Spool {
             config,
             _lock: lock,
@@ -275,7 +282,7 @@ impl Spool {
             bytes: 0,
             active: Default::default(),
             next_seq,
-            segment_bytes: SEGMENT_BYTES,
+            segment_bytes,
             segment_age: SEGMENT_AGE,
             skipped,
         };
@@ -357,6 +364,7 @@ impl Spool {
                 Err(err) if err.kind() == io::ErrorKind::NotFound => {
                     // Deleted behind the spool's back.
                     self.forget(seq);
+                    discards.corrupt += info.unconsumed;
                     continue;
                 }
                 Err(err) => return Err(err),
@@ -364,7 +372,11 @@ impl Spool {
             file.seek(SeekFrom::Start(info.offset))?;
             let mut chunk = Chunk {
                 signal,
-                body: Vec::new(),
+                // The rest of the segment, up to `max_bytes`; `read_records`
+                // grows it for a first record larger than that.
+                body: Vec::with_capacity(
+                    info.bytes.saturating_sub(info.offset).min(max_bytes as u64) as usize,
+                ),
                 items: 0,
                 records: 0,
                 seq,
@@ -394,7 +406,8 @@ impl Spool {
             return Ok(());
         }
         info.offset = chunk.end;
-        info.consumed += chunk.items;
+        // An undercount at `open` (unreadable file) must not underflow.
+        info.unconsumed = info.unconsumed.saturating_sub(chunk.items);
         if info.offset >= info.bytes {
             self.delete(chunk.seq)?;
         }
@@ -466,9 +479,8 @@ impl Spool {
         let info = SegmentInfo {
             signal,
             bytes: meta.len(),
-            items: count_items(&path, meta.len()),
+            unconsumed: count_items(&path, meta.len()),
             offset: 0,
-            consumed: 0,
             modified: meta.modified().unwrap_or_else(|_| SystemTime::now()),
         };
         self.bytes += info.bytes;
@@ -504,9 +516,8 @@ impl Spool {
         let info = SegmentInfo {
             signal,
             bytes: 0,
-            items: 0,
+            unconsumed: 0,
             offset: 0,
-            consumed: 0,
             modified: SystemTime::now(),
         };
         self.segments.insert(seq, info);
@@ -559,7 +570,7 @@ impl Spool {
         active.file.write_all(record)?;
         let framed = (HEADER_LEN + record.len()) as u64;
         info.bytes += framed;
-        info.items += u64::from(items);
+        info.unconsumed += u64::from(items);
         info.modified = SystemTime::now();
         self.bytes += framed;
         Ok(())
@@ -585,8 +596,7 @@ impl Spool {
         };
         match fs::remove_file(path) {
             Err(err) if err.kind() != io::ErrorKind::NotFound => Err(err),
-            // An undercount at `open` (unreadable file) must not underflow.
-            _ => Ok(info.items.saturating_sub(info.consumed)),
+            _ => Ok(info.unconsumed),
         }
     }
 }
@@ -607,13 +617,73 @@ fn prepare_spool_dir(path: &Path) -> io::Result<PathBuf> {
     }
     // Strip trailing separators and dots: metadata for `link/` or
     // `link/.` can describe the target rather than the link itself.
-    let path: PathBuf = std::path::absolute(path)?.components().collect();
-    let ancestors: Vec<_> = path.ancestors().skip(1).collect();
-    for ancestor in ancestors.into_iter().rev() {
-        ensure_dir(ancestor, Rule::Ancestor)?;
+    let mut path: PathBuf = std::path::absolute(path)?.components().collect();
+    let mut links = 0;
+    'walk: loop {
+        let ancestors: Vec<PathBuf> = path.ancestors().skip(1).map(Path::to_owned).collect();
+        for ancestor in ancestors.into_iter().rev() {
+            if let Some(target) = root_link(&ancestor)? {
+                links += 1;
+                if links > MAX_LINKS {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "spool path has too many levels of symlinks",
+                    ));
+                }
+                // Check the path again from the root, through the target.
+                let rest = path.strip_prefix(&ancestor).map_err(io::Error::other)?;
+                path = link_target(&ancestor, &target).join(rest);
+                continue 'walk;
+            }
+            ensure_dir(&ancestor, Rule::Ancestor)?;
+        }
+        ensure_dir(&path, Rule::Listed)?;
+        return Ok(path);
     }
-    ensure_dir(&path, Rule::Listed)?;
-    Ok(path)
+}
+
+/// The target of a symlink that only root can change: owned by root, in a
+/// directory owned by root that the walk already checked. Such system
+/// links, like `/var` and `/tmp` on macOS, are followed; others are refused.
+#[cfg(unix)]
+fn root_link(path: &Path) -> io::Result<Option<PathBuf>> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err),
+    };
+    let Some(parent) = path.parent() else {
+        return Ok(None);
+    };
+    if !meta.file_type().is_symlink() || meta.uid() != 0 || fs::symlink_metadata(parent)?.uid() != 0
+    {
+        return Ok(None);
+    }
+    fs::read_link(path).map(Some)
+}
+
+#[cfg(not(unix))]
+fn root_link(_: &Path) -> io::Result<Option<PathBuf>> {
+    Ok(None)
+}
+
+/// The absolute path a symlink at `link` names. Its parents are checked
+/// directories, not links, so `..` in the target is resolved by name. The
+/// result is checked again in full, so a target that is itself unusual can
+/// only fail those checks.
+fn link_target(link: &Path, target: &Path) -> PathBuf {
+    let mut path = link.parent().map(Path::to_owned).unwrap_or_default();
+    for component in target.components() {
+        match component {
+            std::path::Component::ParentDir => {
+                path.pop();
+            }
+            std::path::Component::CurDir => {}
+            // A root or prefix replaces what came before.
+            other => path.push(other),
+        }
+    }
+    path
 }
 
 /// Close a segment without replacing a file that recovery skipped (or
@@ -846,25 +916,24 @@ fn parse_segment_name(name: &OsStr) -> Option<(u64, bool)> {
     Some((stem.parse().ok()?, active))
 }
 
-/// Count complete records by walking the length headers, stopping at the
-/// first one that runs past the end of the file. CRCs are not checked.
+/// Count the items of the records in a segment of `size` bytes, up to the
+/// first torn or corrupt one, so a damaged header cannot inflate the count.
 fn count_items(path: &Path, size: u64) -> u64 {
     let Ok(file) = File::open(path) else {
         return 0;
     };
-    let mut reader = BufReader::new(file);
-    let mut header = [0u8; HEADER_LEN];
-    let (mut pos, mut count) = (0u64, 0u64);
-    while size - pos >= HEADER_LEN as u64 && reader.read_exact(&mut header).is_ok() {
-        let (len, items, _crc) = parse_header(&header);
-        let end = pos + HEADER_LEN as u64 + u64::from(len);
-        if end > size || reader.seek_relative(i64::from(len)).is_err() {
-            break;
-        }
-        pos = end;
-        count += u64::from(items);
-    }
-    count
+    // Only the item count matters; the records are read and checked whole.
+    let mut chunk = Chunk {
+        signal: 0,
+        body: Vec::new(),
+        items: 0,
+        records: 0,
+        seq: 0,
+        start: 0,
+        end: 0,
+    };
+    let _ = read_records(&mut BufReader::new(file), size, &mut chunk, usize::MAX);
+    chunk.items
 }
 
 // ── Records ─────────────────────────────────────────────────────────────
@@ -897,8 +966,10 @@ fn read_records(
             break;
         }
         let start = chunk.body.len();
-        // Bounded by what the file holds, so a corrupt length cannot make
+        // Bounded by what the segment holds, so a corrupt length cannot make
         // this allocate more.
+        let left = size.saturating_sub(chunk.end + HEADER_LEN as u64);
+        chunk.body.reserve(u64::from(len).min(left) as usize);
         reader
             .by_ref()
             .take(u64::from(len))
@@ -915,38 +986,11 @@ fn read_records(
     Ok(false)
 }
 
-/// CRC-32C (Castagnoli), reflected, as used by iSCSI, ext4 and Kafka.
-const CRC32C_TABLE: [u32; 256] = crc32c_table();
-
-const fn crc32c_table() -> [u32; 256] {
-    // Reversed Castagnoli polynomial 0x1EDC6F41.
-    const POLY: u32 = 0x82F6_3B78;
-    let mut table = [0u32; 256];
-    let mut i = 0;
-    while i < 256 {
-        let mut crc = i as u32;
-        let mut bit = 0;
-        while bit < 8 {
-            crc = if crc & 1 == 1 {
-                (crc >> 1) ^ POLY
-            } else {
-                crc >> 1
-            };
-            bit += 1;
-        }
-        table[i] = crc;
-        i += 1;
-    }
-    table
-}
-
-/// CRC-32C of the concatenated `parts`.
+/// CRC-32C (Castagnoli) of the concatenated `parts`.
 fn crc32c(parts: &[&[u8]]) -> u32 {
-    let mut crc = !0u32;
-    for &byte in parts.iter().flat_map(|part| part.iter()) {
-        crc = CRC32C_TABLE[((crc ^ byte as u32) & 0xFF) as usize] ^ (crc >> 8);
-    }
-    !crc
+    parts
+        .iter()
+        .fold(0, |crc, part| crc32c::crc32c_append(crc, part))
 }
 
 #[cfg(test)]

@@ -8,7 +8,7 @@ use tokio::{io::AsyncWriteExt, net::TcpListener};
 async fn scripted(
     responses: Vec<Vec<u8>>,
     deadline: Duration,
-) -> ((Outcome, Duration), Vec<(String, Vec<u8>, Instant)>) {
+) -> ((Outcome, Option<Instant>), Vec<(String, Vec<u8>, Instant)>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}/v1/metrics", listener.local_addr().unwrap());
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
@@ -164,7 +164,7 @@ async fn retries_a_disconnect_but_not_a_malformed_response() {
 
 #[tokio::test]
 async fn will_not_retry_before_retry_after_even_to_fit_deadline() {
-    let ((outcome, retry_after), requests) = scripted(
+    let ((outcome, retry_at), requests) = scripted(
         vec![
             reply("504 Gateway Timeout", "Retry-After: 10\r\n", b""),
             OK.to_vec(),
@@ -173,8 +173,36 @@ async fn will_not_retry_before_retry_after_even_to_fit_deadline() {
     )
     .await;
     assert_eq!(outcome, Outcome::Http(StatusCode::GATEWAY_TIMEOUT));
-    assert_eq!(retry_after, Duration::from_secs(10));
+    // Counted from the response, not from when the caller looks at it.
+    let wait = retry_at.unwrap() - Instant::now();
+    assert!(wait > Duration::from_secs(9) && wait <= Duration::from_secs(10));
     assert_eq!(requests.len(), 1);
+}
+
+#[test]
+fn verdicts_separate_answers_outages_and_other_failures() {
+    use Verdict::*;
+    let http = |code| Outcome::Http(StatusCode::from_u16(code).unwrap());
+    for (outcome, verdict) in [
+        (Outcome::Delivered, Taken),
+        (Outcome::PartialRejection(1), Taken),
+        (Outcome::Unconfirmed, Taken),
+        (http(400), Refused),
+        (http(413), Refused),
+        (Outcome::Deadline, Unanswered),
+        (Outcome::Disconnected, Unanswered),
+        (http(429), Down),
+        (http(503), Down),
+        (Outcome::Unreachable, Down),
+        (Outcome::ConnectFailed, Down),
+        (http(401), Failed),
+        (http(500), Failed),
+        (Outcome::Tls, Failed),
+        (Outcome::InvalidRequest, Failed),
+        (Outcome::Transport, Failed),
+    ] {
+        assert_eq!(outcome.verdict(), verdict, "{outcome}");
+    }
 }
 
 #[tokio::test]

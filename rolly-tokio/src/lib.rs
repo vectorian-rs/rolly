@@ -376,6 +376,8 @@ pub struct MetricsConfig {
     pub resource_attributes: Vec<(String, String)>,
     /// Defaults to 60 seconds. The first collection waits one full interval.
     pub interval: Duration,
+    /// `disk` is ignored: this exporter only sends cumulative snapshots,
+    /// which are never spooled, and leaves the spool directory to others.
     pub limits: ExporterLimits,
 }
 
@@ -414,7 +416,10 @@ pub fn start_metrics(
             flush_interval: config.interval,
             ..ExporterConfig::default()
         },
-        config.limits,
+        ExporterLimits {
+            disk: None,
+            ..config.limits
+        },
     )?;
     let (state, task) = MetricsFlushState::spawn(
         exporter.clone(),
