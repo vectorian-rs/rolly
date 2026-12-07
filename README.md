@@ -226,9 +226,9 @@ The spool keeps at most `max_bytes` in 4 MiB segment files and deletes the oldes
 
 On Unix, every spool path must belong to the service account (or root), and permissions are never changed:
 
-- The spool directory may be a symlink and may be readable by others, such as the 0755 of `mkdir` or systemd's `StateDirectory=`, but it must not be writable by group or other users. For a shared mount such as a Kubernetes `emptyDir` (0777), point `dir` at a subdirectory and let the exporter create it.
+- The spool directory may be a symlink (resolved once when opening) and may be readable by others, such as the 0755 of `mkdir` or systemd's `StateDirectory=`, but it must not be writable by group or other users. Ancestors of the resolved path must be owned by the service account or root; any group- or world-writable ancestor must have the sticky bit set. For a shared mount such as a Kubernetes `emptyDir` (0777), configure the mount as sticky (1777) or remove group/other write access, then point `dir` at a private subdirectory.
 - The `traces`, `logs` and `metrics` directories inside it are created 0700, segment files 0600. A signal directory that others can access, or that is a symlink, keeps the exporter from opening the spool.
-- A segment file that others could read or change is left unread, with one warning, so the spool keeps working. Restrict it and restart to replay it.
+- A segment file that others could read or change is left unread and outside the byte and age limits, with one warning, so the spool keeps working. Restrict it and restart to replay it. Recovery never overwrites an existing segment file.
 
 On platforms without Unix modes, configure equivalent permissions yourself.
 

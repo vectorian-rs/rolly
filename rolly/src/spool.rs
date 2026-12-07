@@ -76,9 +76,12 @@ pub struct SpoolConfig {
     /// Spool directory. Created if missing, as are its signal directories.
     ///
     /// On Unix, every spool path must belong to the effective user or root.
-    /// The spool directory may be a symlink and may be listed by others, but
-    /// not written by group or other users. Signal directories and segment
-    /// files are created owner-only (0700 and 0600) and must stay that way.
+    /// The spool directory may be a symlink (resolved once when opening) and
+    /// may be listed by others, but not written by group or other users.
+    /// Ancestor directories of the resolved path must belong to the effective
+    /// user or root and must not be group/other-writable unless sticky.
+    /// Signal directories and segment files are created owner-only (0700 and
+    /// 0600) and must stay that way.
     pub dir: PathBuf,
     /// Upper bound for the sum of segment file sizes. When an append would
     /// exceed it, the oldest segments are deleted to make room.
@@ -219,8 +222,10 @@ impl Spool {
     /// directory breaks the rules on [`SpoolConfig::dir`]. A segment file
     /// that breaks them is left unread instead and counted by
     /// [`Spool::exposed_segments`]. Existing permissions are never changed.
-    pub fn open(config: SpoolConfig) -> io::Result<Spool> {
-        ensure_spool_dir(&config.dir)?;
+    pub fn open(mut config: SpoolConfig) -> io::Result<Spool> {
+        // Use the same resolved directory for validation, locking and all
+        // later path lookups. The configured symlink can change after open.
+        config.dir = resolve_spool_dir(&config.dir)?;
         let lock = lock_dir(&config.dir)?;
 
         // (seq, active, signal) of every segment file; anything else is ignored.
@@ -442,7 +447,7 @@ impl Spool {
         }
         if active {
             let closed = segment_path(&self.config.dir, signal, seq, CLOSED);
-            if fs::rename(&path, &closed).is_err() {
+            if close_segment(&path, &closed).is_err() {
                 return;
             }
             path = closed;
@@ -520,7 +525,7 @@ impl Spool {
         drop(active.file);
         let from = segment_path(&self.config.dir, signal, active.seq, ACTIVE);
         let to = segment_path(&self.config.dir, signal, active.seq, CLOSED);
-        fs::rename(from, to)
+        close_segment(&from, &to)
     }
 
     /// Write one framed record to the active segment of `signal`.
@@ -583,14 +588,44 @@ const SHARED_WRITE: u32 = 0o022;
 #[cfg(unix)]
 const SHARED_ANY: u32 = 0o077;
 
-/// Create the spool directory if missing and check it on Unix. It holds
-/// only the private signal directories and the lock file, so others may
-/// list it, and it may be a symlink.
-fn ensure_spool_dir(path: &Path) -> io::Result<()> {
+/// Create the spool directory if missing, then resolve and validate the
+/// target. The configured name is not used again after this.
+fn resolve_spool_dir(path: &Path) -> io::Result<PathBuf> {
     create_dir(path)?;
+    let path = fs::canonicalize(path)?;
     #[cfg(unix)]
-    require_safe(path, &fs::metadata(path)?, SHARED_WRITE)?;
-    Ok(())
+    {
+        // Validate top-down so an untrusted ancestor cannot replace one
+        // of the entries we already checked. A trusted sticky directory
+        // (e.g. /tmp) protects the next entry, whose owner we also verify.
+        let ancestors: Vec<_> = path.ancestors().skip(1).collect();
+        for ancestor in ancestors.into_iter().rev() {
+            let meta = fs::symlink_metadata(ancestor)?;
+            let forbidden = if meta.mode() & 0o1000 != 0 {
+                0
+            } else {
+                SHARED_WRITE
+            };
+            require_safe(ancestor, &meta, forbidden)?;
+        }
+        require_safe(&path, &fs::symlink_metadata(&path)?, SHARED_WRITE)?;
+    }
+    Ok(path)
+}
+
+/// Close a segment without replacing a file that recovery skipped (or
+/// any other existing destination, including a dangling symlink).
+fn close_segment(from: &Path, to: &Path) -> io::Result<()> {
+    // All spool writers hold the directory lock, and on Unix the
+    // validated directories prevent untrusted users replacing entries.
+    match fs::symlink_metadata(to) {
+        Ok(_) => Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!("spool segment {} already exists", to.display()),
+        )),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => fs::rename(from, to),
+        Err(error) => Err(error),
+    }
 }
 
 /// Create a signal directory if missing and check it is private on Unix.
@@ -627,16 +662,15 @@ fn require_safe(path: &Path, meta: &fs::Metadata, forbidden: u32) -> io::Result<
     if is_safe(meta, forbidden) {
         return Ok(());
     }
-    let access = if forbidden == SHARED_WRITE {
-        "writable"
-    } else {
-        "accessible"
+    let access = match forbidden {
+        SHARED_WRITE => ", and must not be writable by group or other users",
+        SHARED_ANY => ", and must not be accessible to group or other users",
+        _ => "",
     };
     Err(io::Error::new(
         io::ErrorKind::PermissionDenied,
         format!(
-            "spool path {} must belong to this user or root, must not be a symlink, \
-             and must not be {access} by group or other users",
+            "spool path {} must belong to this user or root and must not be a symlink{access}",
             path.display()
         ),
     ))
@@ -665,19 +699,25 @@ fn private_file_options() -> OpenOptions {
 }
 
 fn lock_dir(dir: &Path) -> io::Result<File> {
+    let path = dir.join(LOCK_FILE);
+    let mut options = private_file_options();
     #[cfg(unix)]
-    if fs::symlink_metadata(dir.join(LOCK_FILE)).is_ok_and(|meta| meta.file_type().is_symlink()) {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "spool lock must not be a symlink",
-        ));
-    }
-    let file = private_file_options()
+    options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    let file = options
         .read(true)
         .write(true)
         .create(true)
         .truncate(false)
-        .open(dir.join(LOCK_FILE))?;
+        .open(&path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "spool lock must be a regular file",
+        ));
+    }
+    #[cfg(unix)]
+    require_safe(&path, &meta, SHARED_WRITE)?;
     match file.try_lock() {
         Ok(()) => Ok(file),
         Err(TryLockError::WouldBlock) => Err(io::Error::new(

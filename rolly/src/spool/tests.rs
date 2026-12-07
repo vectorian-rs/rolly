@@ -552,6 +552,78 @@ fn a_symlinked_spool_directory_is_followed() {
 
 #[cfg(unix)]
 #[test]
+fn retargeting_the_configured_symlink_does_not_redirect_spool_io() {
+    let dir = TestDir::new("retargeted-root");
+    let first = dir.0.join("first");
+    let second = dir.0.join("second");
+    let link = dir.0.join("link");
+    for (root, data) in [(&first, b"first"), (&second, b"other")] {
+        let mut spool = Spool::open(SpoolConfig::new(root)).unwrap();
+        spool.append(TRACES, data, 1).unwrap();
+        spool.read(TRACES, usize::MAX).unwrap(); // close the segment without consuming it
+    }
+    std::os::unix::fs::symlink(&first, &link).unwrap();
+    let mut spool = Spool::open(SpoolConfig::new(&link)).unwrap();
+    assert_eq!(
+        Spool::open(SpoolConfig::new(&first)).unwrap_err().kind(),
+        io::ErrorKind::ResourceBusy
+    );
+
+    fs::remove_file(&link).unwrap();
+    std::os::unix::fs::symlink(&second, &link).unwrap();
+    let chunk = spool.read(TRACES, usize::MAX).unwrap().0.unwrap();
+    assert_eq!(chunk.body, b"first");
+    spool.consume(&chunk).unwrap();
+    assert!(!first
+        .join("traces")
+        .join("00000000000000000000.seg")
+        .exists());
+    assert!(Spool::open(SpoolConfig::new(&second))
+        .unwrap()
+        .has_data(TRACES));
+}
+
+#[cfg(unix)]
+#[test]
+fn shared_writable_ancestors_must_be_sticky() {
+    let parent = TestDir::new("shared-parent");
+    fs::create_dir(&parent.0).unwrap();
+    let config = SpoolConfig::new(parent.0.join("spool"));
+    set_mode(&parent.0, 0o777);
+    assert_eq!(
+        Spool::open(config.clone()).unwrap_err().kind(),
+        io::ErrorKind::PermissionDenied
+    );
+    set_mode(&parent.0, 0o1777);
+    assert!(Spool::open(config).is_ok());
+}
+
+#[cfg(unix)]
+#[test]
+fn recovery_never_overwrites_a_skipped_segment() {
+    let dir = TestDir::new("recovery-destination");
+    let mut spool = Spool::open(dir.config()).unwrap();
+    spool.append(TRACES, b"active", 1).unwrap();
+    drop(spool);
+
+    let active = dir.files(TRACES).remove(0);
+    let closed = active.with_extension(CLOSED);
+    fs::write(&closed, b"leave alone").unwrap();
+    set_mode(&closed, 0o644);
+
+    let mut spool = Spool::open(dir.config()).unwrap();
+    assert_eq!(spool.exposed_segments(), 1);
+    assert_eq!(fs::read(&closed).unwrap(), b"leave alone");
+    assert_eq!(&fs::read(&active).unwrap()[HEADER_LEN..], b"active");
+    spool.append(TRACES, b"new", 1).unwrap();
+    assert_eq!(
+        spool.read(TRACES, usize::MAX).unwrap().0.unwrap().body,
+        b"new"
+    );
+}
+
+#[cfg(unix)]
+#[test]
 fn refuses_a_symlinked_signal_directory() {
     let dir = TestDir::new("symlinked-signal");
     drop(Spool::open(dir.config()).unwrap());
@@ -563,6 +635,25 @@ fn refuses_a_symlinked_signal_directory() {
         Spool::open(dir.config()).unwrap_err().kind(),
         io::ErrorKind::PermissionDenied
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn refuses_a_writable_or_symlinked_lock_file() {
+    let dir = TestDir::new("unsafe-lock");
+    drop(Spool::open(dir.config()).unwrap());
+    let lock = dir.0.join(LOCK_FILE);
+    set_mode(&lock, 0o666);
+    assert_eq!(
+        Spool::open(dir.config()).unwrap_err().kind(),
+        io::ErrorKind::PermissionDenied
+    );
+
+    let target = dir.0.join("other-lock");
+    set_mode(&lock, 0o600);
+    fs::rename(&lock, &target).unwrap();
+    std::os::unix::fs::symlink(&target, &lock).unwrap();
+    assert!(Spool::open(dir.config()).is_err());
 }
 
 #[test]
