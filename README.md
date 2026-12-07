@@ -222,7 +222,15 @@ When an upload fails because the collector looks unavailable (HTTP 429, 502, 503
 
 If a merged replay gets HTTP 400 or 413, the exporter falls back to sending original batches individually for that signal. A rejected merged request never deletes its constituent batches. Successful uploads, partial or unconfirmed acknowledgments, and original batches rejected with HTTP 400 or 413 are not replayed again. Other failures, such as authentication, TLS or DNS errors, keep the data on disk and back off. Data of a signal the exporter does not send stays on disk until it expires.
 
-The spool keeps at most `max_bytes` in 4 MiB segment files and deletes the oldest segment when full; data older than `max_age` is deleted too. Both count as drops, per payload. Spooled data survives restarts, so delivery is at-least-once: a dropped connection during replay can resend batches, and after a restart a partly replayed segment is replayed from its start. Writes are not fsynced. Use one directory per process; a second exporter on the same directory runs without a spool. On Unix, new spool directories and segment files are created with owner-only permissions (0700 and 0600). If using an existing spool, restrict its directories and segments to the service account before starting the exporter. It refuses to open a spool that is accessible to group or other users; on platforms without Unix modes, configure equivalent permissions yourself. Any disk error, or a disk operation that takes longer than the export deadline, turns the spool off with one warning.
+The spool keeps at most `max_bytes` in 4 MiB segment files and deletes the oldest segment when full; data older than `max_age` is deleted too, and a batch larger than `max_bytes` is not kept. All three count as drops, per payload, and so does a batch held back from an unavailable endpoint that cannot be written to disk. A batch whose upload failed and that cannot be written is a failed delivery, reported but not counted. Spooled data survives restarts, so delivery is at-least-once: a dropped connection during replay can resend batches, and after a restart a partly replayed segment is replayed from its start. Writes are not fsynced. Use one directory per process; a second exporter on the same directory runs without a spool. Any disk error, or a disk operation that takes longer than the export deadline, turns the spool off with one warning.
+
+On Unix, every spool path must belong to the service account (or root), and permissions are never changed:
+
+- The spool directory may be a symlink and may be readable by others, such as the 0755 of `mkdir` or systemd's `StateDirectory=`, but it must not be writable by group or other users. For a shared mount such as a Kubernetes `emptyDir` (0777), point `dir` at a subdirectory and let the exporter create it.
+- The `traces`, `logs` and `metrics` directories inside it are created 0700, segment files 0600. A signal directory that others can access, or that is a symlink, keeps the exporter from opening the spool.
+- A segment file that others could read or change is left unread, with one warning, so the spool keeps working. Restrict it and restart to replay it.
+
+On platforms without Unix modes, configure equivalent permissions yourself.
 
 ## OTel Semantic Fields
 

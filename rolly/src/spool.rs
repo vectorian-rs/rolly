@@ -40,7 +40,7 @@ use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
 use std::ops::AddAssign;
 #[cfg(unix)]
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -73,8 +73,12 @@ const ACTIVE: &str = "tmp";
 /// Where the spool lives and how much it may keep.
 #[derive(Debug, Clone)]
 pub struct SpoolConfig {
-    /// Spool directory. Created if missing. On Unix, spool directories and
-    /// segment files must not be accessible to group or other users.
+    /// Spool directory. Created if missing, as are its signal directories.
+    ///
+    /// On Unix, every spool path must belong to the effective user or root.
+    /// The spool directory may be a symlink and may be listed by others, but
+    /// not written by group or other users. Signal directories and segment
+    /// files are created owner-only (0700 and 0600) and must stay that way.
     pub dir: PathBuf,
     /// Upper bound for the sum of segment file sizes. When an append would
     /// exceed it, the oldest segments are deleted to make room.
@@ -129,19 +133,13 @@ pub struct Chunk {
     pub body: Vec<u8>,
     /// How many items the records hold.
     pub items: u64,
-    records: usize,
+    /// How many records were combined.
+    pub records: usize,
     /// Seq of the segment the records came from.
     seq: u64,
     /// Byte range of the records in the segment file.
     start: u64,
     end: u64,
-}
-
-impl Chunk {
-    /// Number of original batches combined into this chunk.
-    pub fn record_count(&self) -> usize {
-        self.records
-    }
 }
 
 // ── Spool ───────────────────────────────────────────────────────────────
@@ -206,6 +204,8 @@ pub struct Spool {
     /// `SEGMENT_BYTES` and `SEGMENT_AGE`, as fields so tests can shrink them.
     segment_bytes: u64,
     segment_age: Duration,
+    /// Segment files `open` left unread; see [`Spool::exposed_segments`].
+    exposed: usize,
 }
 
 impl Spool {
@@ -214,27 +214,30 @@ impl Spool {
     /// Fails if another `Spool`, in this or another process, has the
     /// directory open. Active segments left by a crash are closed and kept,
     /// empty segments are deleted, and unknown files are ignored.
-    /// On Unix, opening a spool with exposed directories or segments fails
-    /// with `PermissionDenied`; existing permissions are never changed.
+    ///
+    /// On Unix, fails with `PermissionDenied` if the spool or a signal
+    /// directory breaks the rules on [`SpoolConfig::dir`]. A segment file
+    /// that breaks them is left unread instead and counted by
+    /// [`Spool::exposed_segments`]. Existing permissions are never changed.
     pub fn open(config: SpoolConfig) -> io::Result<Spool> {
-        ensure_private_dir(&config.dir)?;
+        ensure_spool_dir(&config.dir)?;
         let lock = lock_dir(&config.dir)?;
 
         // (seq, active, signal) of every segment file; anything else is ignored.
         let mut found = Vec::new();
+        // Seqs of segment files others could have read or changed. They are
+        // never read, and new segments must not reuse their names.
+        let mut exposed = Vec::new();
         for (signal, name) in SIGNALS.iter().enumerate() {
             let dir = config.dir.join(name);
             ensure_private_dir(&dir)?;
             for entry in fs::read_dir(&dir)?.flatten() {
                 if let Some((seq, active)) = parse_segment_name(&entry.file_name()) {
-                    #[cfg(unix)]
-                    {
-                        let meta = fs::symlink_metadata(entry.path())?;
-                        if !meta.is_dir() {
-                            require_private(&entry.path(), &meta)?;
-                        }
+                    if is_exposed(&entry.path())? {
+                        exposed.push(seq);
+                    } else {
+                        found.push((seq, active, signal));
                     }
-                    found.push((seq, active, signal));
                 }
             }
         }
@@ -242,9 +245,14 @@ impl Spool {
         // seq (false < true), so a duplicate seq, which only foreign files
         // can cause, never makes `recover` rename over a closed segment.
         found.sort_unstable();
-        let next_seq = match found.last() {
+        let last_seq = found
+            .iter()
+            .map(|&(seq, _, _)| seq)
+            .chain(exposed.iter().copied())
+            .max();
+        let next_seq = match last_seq {
             None => 0,
-            Some(&(max, _, _)) => max.checked_add(1).ok_or_else(seq_exhausted)?,
+            Some(max) => max.checked_add(1).ok_or_else(seq_exhausted)?,
         };
 
         let mut spool = Spool {
@@ -256,6 +264,7 @@ impl Spool {
             next_seq,
             segment_bytes: SEGMENT_BYTES,
             segment_age: SEGMENT_AGE,
+            exposed: exposed.len(),
         };
         for (seq, active, signal) in found {
             if !spool.segments.contains_key(&seq) {
@@ -381,6 +390,14 @@ impl Spool {
     /// True when `signal` has records waiting to be read.
     pub fn has_data(&self, signal: usize) -> bool {
         self.oldest(signal).is_some()
+    }
+
+    /// Segment files [`Spool::open`] left unread because they break the
+    /// rules on [`SpoolConfig::dir`] (Unix only). They stay on disk, outside
+    /// `max_bytes`, until an operator fixes their permissions and the spool
+    /// is opened again.
+    pub fn exposed_segments(&self) -> usize {
+        self.exposed
     }
 
     // ── Internals ───────────────────────────────────────────────────────
@@ -559,29 +576,81 @@ impl Spool {
 
 // ── Files ───────────────────────────────────────────────────────────────
 
+/// Group and other permission bits a spool directory must not have.
+#[cfg(unix)]
+const SHARED_WRITE: u32 = 0o022;
+/// Group and other permission bits signal directories and segments must not have.
+#[cfg(unix)]
+const SHARED_ANY: u32 = 0o077;
+
+/// Create the spool directory if missing and check it on Unix. It holds
+/// only the private signal directories and the lock file, so others may
+/// list it, and it may be a symlink.
+fn ensure_spool_dir(path: &Path) -> io::Result<()> {
+    create_dir(path)?;
+    #[cfg(unix)]
+    require_safe(path, &fs::metadata(path)?, SHARED_WRITE)?;
+    Ok(())
+}
+
+/// Create a signal directory if missing and check it is private on Unix.
 fn ensure_private_dir(path: &Path) -> io::Result<()> {
+    create_dir(path)?;
+    #[cfg(unix)]
+    require_safe(path, &fs::symlink_metadata(path)?, SHARED_ANY)?;
+    Ok(())
+}
+
+fn create_dir(path: &Path) -> io::Result<()> {
     let mut builder = fs::DirBuilder::new();
     builder.recursive(true);
     #[cfg(unix)]
     builder.mode(0o700);
-    builder.create(path)?;
-    #[cfg(unix)]
-    require_private(path, &fs::symlink_metadata(path)?)?;
-    Ok(())
+    builder.create(path)
+}
+
+/// Whether a segment file breaks the rules on [`SpoolConfig::dir`].
+/// Directories named like segments are left to `recover`.
+#[cfg(unix)]
+fn is_exposed(path: &Path) -> io::Result<bool> {
+    let meta = fs::symlink_metadata(path)?;
+    Ok(!meta.is_dir() && !is_safe(&meta, SHARED_ANY))
+}
+
+#[cfg(not(unix))]
+fn is_exposed(_path: &Path) -> io::Result<bool> {
+    Ok(false)
 }
 
 #[cfg(unix)]
-fn require_private(path: &Path, meta: &fs::Metadata) -> io::Result<()> {
-    if meta.file_type().is_symlink() || meta.permissions().mode() & 0o077 != 0 {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            format!(
-                "spool path {} must not be a symlink or accessible to group/other users",
-                path.display()
-            ),
-        ));
+fn require_safe(path: &Path, meta: &fs::Metadata, forbidden: u32) -> io::Result<()> {
+    if is_safe(meta, forbidden) {
+        return Ok(());
     }
-    Ok(())
+    let access = if forbidden == SHARED_WRITE {
+        "writable"
+    } else {
+        "accessible"
+    };
+    Err(io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        format!(
+            "spool path {} must belong to this user or root, must not be a symlink, \
+             and must not be {access} by group or other users",
+            path.display()
+        ),
+    ))
+}
+
+/// Not a symlink, owned by the effective user or root, and without any of
+/// the `forbidden` permission bits.
+#[cfg(unix)]
+fn is_safe(meta: &fs::Metadata, forbidden: u32) -> bool {
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    let user = unsafe { libc::geteuid() };
+    !meta.file_type().is_symlink()
+        && (meta.uid() == user || meta.uid() == 0)
+        && meta.mode() & forbidden == 0
 }
 
 fn private_file_options() -> OpenOptions {
@@ -752,6 +821,8 @@ fn crc32c(parts: &[&[u8]]) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
     use std::time::UNIX_EPOCH;
 
     /// A unique scratch directory, removed on drop (also when a test fails).
@@ -949,7 +1020,7 @@ mod tests {
         spool.append(TRACES, b"", 1).unwrap();
         spool.append(TRACES, b"", 1).unwrap();
         let chunk = spool.read(TRACES, 0).unwrap().0.unwrap();
-        assert_eq!(chunk.record_count(), 1);
+        assert_eq!(chunk.records, 1);
         assert_eq!(chunk.items, 1);
         spool.consume(&chunk).unwrap();
         assert_eq!(spool.read(TRACES, 0).unwrap().0.unwrap().items, 1);
@@ -1212,30 +1283,108 @@ mod tests {
     }
 
     #[cfg(unix)]
+    fn set_mode(path: &Path, mode: u32) {
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    #[cfg(unix)]
+    fn mode(path: &Path) -> u32 {
+        fs::metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    #[cfg(unix)]
     #[test]
-    fn refuses_exposed_existing_spool_directories_and_segments() {
-        let dir = TestDir::new("exposed");
+    fn others_may_list_the_spool_directory_but_not_write_to_it() {
+        let dir = TestDir::new("shared-root");
         let mut spool = Spool::open(dir.config()).unwrap();
         spool.append(TRACES, b"private telemetry", 1).unwrap();
         drop(spool);
 
-        for (path, exposed, private) in [
-            (dir.0.clone(), 0o755, 0o700),
-            (dir.0.join(SIGNALS[TRACES]), 0o750, 0o700),
-            (dir.files(TRACES).remove(0), 0o644, 0o600),
-        ] {
-            fs::set_permissions(&path, fs::Permissions::from_mode(exposed)).unwrap();
+        // The default for `mkdir`, systemd's StateDirectory= and most volumes.
+        set_mode(&dir.0, 0o755);
+        assert!(Spool::open(dir.config()).unwrap().has_data(TRACES));
+        for writable in [0o775, 0o757] {
+            set_mode(&dir.0, writable);
             assert_eq!(
                 Spool::open(dir.config()).unwrap_err().kind(),
                 io::ErrorKind::PermissionDenied
             );
-            assert_eq!(
-                fs::metadata(&path).unwrap().permissions().mode() & 0o777,
-                exposed
-            );
-            fs::set_permissions(path, fs::Permissions::from_mode(private)).unwrap();
+            assert_eq!(mode(&dir.0), writable, "permissions are never changed");
         }
-        assert!(Spool::open(dir.config()).unwrap().has_data(TRACES));
+        set_mode(&dir.0, 0o700);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn refuses_exposed_signal_directories() {
+        let dir = TestDir::new("exposed-signal");
+        drop(Spool::open(dir.config()).unwrap());
+        let traces = dir.0.join(SIGNALS[TRACES]);
+        set_mode(&traces, 0o750);
+        assert_eq!(
+            Spool::open(dir.config()).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        assert_eq!(mode(&traces), 0o750);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn exposed_segments_are_left_unread_and_their_names_unused() {
+        let dir = TestDir::new("exposed-segment");
+        let mut spool = Spool::open(dir.config()).unwrap();
+        spool.append(LOGS, b"private", 1).unwrap();
+        // The newest segment, so its name is the next one to avoid.
+        spool.append(TRACES, b"maybe tampered", 1).unwrap();
+        drop(spool);
+        let exposed = dir.files(TRACES).remove(0);
+        set_mode(&exposed, 0o644);
+
+        let mut spool = Spool::open(dir.config()).unwrap();
+        assert_eq!(spool.exposed_segments(), 1);
+        assert!(!spool.has_data(TRACES));
+        assert!(spool.has_data(LOGS));
+        spool.append(TRACES, b"new", 1).unwrap();
+        let (chunk, _) = spool.read(TRACES, usize::MAX).unwrap();
+        assert_eq!(chunk.unwrap().body, b"new");
+        assert_eq!(
+            fs::read(&exposed).unwrap()[HEADER_LEN..],
+            *b"maybe tampered"
+        );
+        assert_eq!(mode(&exposed), 0o644);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_spool_directory_is_followed() {
+        let dir = TestDir::new("symlinked-root");
+        fs::create_dir(&dir.0).unwrap();
+        let target = dir.0.join("target");
+        let link = dir.0.join("link");
+        drop(Spool::open(SpoolConfig::new(target.clone())).unwrap());
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        let mut spool = Spool::open(SpoolConfig::new(link)).unwrap();
+        spool.append(TRACES, b"through the link", 1).unwrap();
+        assert_eq!(
+            fs::read_dir(target.join(SIGNALS[TRACES])).unwrap().count(),
+            1
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn refuses_a_symlinked_signal_directory() {
+        let dir = TestDir::new("symlinked-signal");
+        drop(Spool::open(dir.config()).unwrap());
+        let traces = dir.0.join(SIGNALS[TRACES]);
+        let elsewhere = dir.0.join("elsewhere");
+        fs::rename(&traces, &elsewhere).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &traces).unwrap();
+        assert_eq!(
+            Spool::open(dir.config()).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
     }
 
     #[test]

@@ -432,7 +432,8 @@ struct Worker {
     /// Per signal: the job replaying its spooled data, if one is running.
     /// Replay jobs do not count against `concurrency`.
     replays: [Option<Id>; 3],
-    /// Stop merging for a signal after its endpoint rejects a merged chunk.
+    /// Per signal: replay one original batch per request after the endpoint
+    /// rejected a merged one, until the signal's spooled data is gone.
     replay_one_at_a_time: [bool; 3],
     /// Per signal: set while its endpoint looks unavailable. New batches are
     /// then spooled without trying it, and replay waits for the probe time.
@@ -610,14 +611,16 @@ impl Worker {
             }
             Collector::Unknown => {}
         }
-        // Without spooled data there is nothing to probe with.
-        for (signal, probe) in self.probes.iter_mut().enumerate() {
+        // Without spooled data there is nothing to probe with, and the next
+        // backlog may merge again.
+        for signal in 0..SIGNALS.len() {
             if !self
                 .spool
                 .as_ref()
                 .is_some_and(|spool| spool.has_data(signal))
             {
-                *probe = None;
+                self.probes[signal] = None;
+                self.replay_one_at_a_time[signal] = false;
             }
         }
     }
@@ -680,10 +683,13 @@ impl Worker {
         let spool = self.spool.clone().filter(|_| signal != SNAPSHOT);
 
         if let Some(spool) = spool.clone().filter(|_| self.probes[endpoint].is_some()) {
-            // The endpoint looks unavailable: spool without trying it.
+            // The endpoint looks unavailable: spool without trying it. Data
+            // lost here was never sent, so it counts as dropped.
             self.jobs.spawn(async move {
                 let _reservation = reservation;
-                spool.append(signal, body, payloads).await;
+                if spool.append(signal, body, payloads).await == AppendOutcome::Failed {
+                    rolly::add_dropped_total(payloads as u64);
+                }
                 Report {
                     signal,
                     collector: Collector::Unknown,
@@ -780,7 +786,7 @@ async fn replay(
     };
     let body = Bytes::from(std::mem::take(&mut chunk.body));
     let (outcome, retry_after) = uploader.upload(url, body).await;
-    let split = chunk.record_count() > 1 && outcome.rejected_request();
+    let split = chunk.records > 1 && outcome.rejected_request();
     let settled = !split && outcome.settled();
     if outcome != Outcome::Delivered {
         let kept = if split {

@@ -61,6 +61,15 @@ pub(crate) struct Collector {
 }
 
 pub(crate) async fn collector(status_when_down: &'static str) -> Collector {
+    collector_asking_to_wait(status_when_down, 0).await
+}
+
+/// Like [`collector`], but while down it asks clients to wait `retry_after`
+/// seconds.
+pub(crate) async fn collector_asking_to_wait(
+    status_when_down: &'static str,
+    retry_after: u64,
+) -> Collector {
     use std::sync::atomic::Ordering;
     use tokio::io::AsyncWriteExt;
 
@@ -70,6 +79,11 @@ pub(crate) async fn collector(status_when_down: &'static str) -> Collector {
     let attempts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let (tx, delivered) = tokio::sync::mpsc::unbounded_channel();
     let (server_up, server_attempts) = (up.clone(), attempts.clone());
+    let down = reply(
+        status_when_down,
+        &format!("Retry-After: {retry_after}\r\n"),
+        b"",
+    );
     tokio::spawn(async move {
         loop {
             let (mut stream, _) = listener.accept().await.unwrap();
@@ -79,9 +93,7 @@ pub(crate) async fn collector(status_when_down: &'static str) -> Collector {
                 let _ = tx.send(request);
                 let _ = stream.write_all(OK).await;
             } else {
-                let _ = stream
-                    .write_all(&reply(status_when_down, "Retry-After: 0\r\n", b""))
-                    .await;
+                let _ = stream.write_all(&down).await;
             }
         }
     });

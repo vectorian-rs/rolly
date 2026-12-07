@@ -44,8 +44,10 @@ pub fn add_dropped_total(count: u64) {
 }
 
 /// Return the total number of telemetry messages dropped by exporter admission limits,
-/// including batches a disk spool deletes to stay within its limits.
-/// Does not count coalesced cumulative snapshots or failed HTTP delivery.
+/// including batches a disk spool deletes or turns away to stay within its limits, and
+/// batches held back from an unavailable endpoint that could not be written to disk.
+/// Does not count coalesced cumulative snapshots or failed HTTP delivery, even when
+/// the disk spool cannot keep a batch whose upload failed.
 pub fn telemetry_dropped_total() -> u64 {
     DROPPED_TOTAL.load(Ordering::Relaxed)
 }

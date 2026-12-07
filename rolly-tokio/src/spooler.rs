@@ -44,14 +44,23 @@ pub(crate) struct Spooler {
 impl Spooler {
     pub(crate) async fn open(config: SpoolConfig, limit: Duration) -> Option<Arc<Self>> {
         match timeout(limit, spawn_blocking(move || Spool::open(config))).await {
-            Ok(Ok(Ok(spool))) => Some(Arc::new(Self {
-                has_data: std::array::from_fn(|signal| AtomicBool::new(spool.has_data(signal))),
-                spool: Mutex::new(Some(spool)),
-                on: AtomicBool::new(true),
-                timeout: limit,
-                warned: Default::default(),
-                warned_oversized: AtomicBool::new(false),
-            })),
+            Ok(Ok(Ok(spool))) => {
+                let exposed = spool.exposed_segments();
+                if exposed > 0 {
+                    eprintln!(
+                        "rolly-tokio: disk buffer: ignoring {exposed} segment file(s) that other \
+                         users could read or change; restrict them to this user and restart to replay them"
+                    );
+                }
+                Some(Arc::new(Self {
+                    has_data: std::array::from_fn(|signal| AtomicBool::new(spool.has_data(signal))),
+                    spool: Mutex::new(Some(spool)),
+                    on: AtomicBool::new(true),
+                    timeout: limit,
+                    warned: Default::default(),
+                    warned_oversized: AtomicBool::new(false),
+                }))
+            }
             Ok(Ok(Err(error))) => {
                 eprintln!("rolly-tokio: disk buffer disabled: {error}");
                 None
@@ -69,7 +78,9 @@ impl Spooler {
         self.on.load(Ordering::Relaxed) && self.has_data[signal].load(Ordering::Relaxed)
     }
 
-    /// Append one batch, counting its payloads once if it could not be stored.
+    /// Append one batch. A batch larger than the spool's `max_bytes` counts
+    /// as dropped, once per payload. Counting a failed write is left to the
+    /// caller: after a failed upload it is a failed delivery, not a drop.
     pub(crate) async fn append(
         self: &Arc<Self>,
         signal: usize,
@@ -92,12 +103,13 @@ impl Spooler {
             .await
             .unwrap_or(AppendOutcome::Failed);
 
-        if outcome != AppendOutcome::Stored {
+        if outcome == AppendOutcome::Oversized {
             rolly::add_dropped_total(payloads as u64);
-            if outcome == AppendOutcome::Oversized
-                && !self.warned_oversized.swap(true, Ordering::Relaxed)
-            {
-                eprintln!("rolly-tokio: a batch is larger than the disk buffer's max_bytes; dropping it (counted by telemetry_dropped_total)");
+            if !self.warned_oversized.swap(true, Ordering::Relaxed) {
+                eprintln!(
+                    "rolly-tokio: a batch is larger than the disk buffer's max_bytes; \
+                     dropping it (counted by telemetry_dropped_total)"
+                );
             }
         }
         outcome
