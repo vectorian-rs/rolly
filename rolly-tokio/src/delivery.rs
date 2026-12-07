@@ -14,6 +14,8 @@ const BACKOFF: [Duration; 3] = [
     Duration::from_millis(1600),
 ];
 const MAX_RESPONSE_BYTES: usize = 64 * 1024;
+/// Longest server-requested wait honored before trying again.
+const RETRY_AFTER_MAX: Duration = Duration::from_secs(60 * 60);
 
 /// Result of one export, after any retries. Every variant has a stable
 /// description that never includes the URL or collector-provided text.
@@ -56,6 +58,47 @@ impl Outcome {
             _ => false,
         }
     }
+
+    /// What this outcome says about the collector and the data.
+    pub(crate) fn verdict(&self) -> Verdict {
+        match self {
+            Self::Delivered | Self::Warning | Self::PartialRejection(_) | Self::Unconfirmed => {
+                Verdict::Taken
+            }
+            Self::Http(status) if matches!(status.as_u16(), 400 | 413) => Verdict::Refused,
+            Self::Deadline | Self::Disconnected => Verdict::Unanswered,
+            Self::ConnectFailed => Verdict::Down,
+            outcome if outcome.retryable() => Verdict::Down,
+            _ => Verdict::Failed,
+        }
+    }
+}
+
+/// What an [`Outcome`] says about the collector and the data.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Verdict {
+    /// The collector took the data, or refused part of it for good.
+    Taken,
+    /// The request was rejected as invalid or too large (HTTP 400 or 413).
+    /// For a merged replay this says nothing about each original batch.
+    Refused,
+    /// No answer came: the deadline passed, or the connection closed after
+    /// the request was sent. The collector may have the data, and a smaller
+    /// request may get through.
+    Unanswered,
+    /// The collector looked unavailable: HTTP 429, 502, 503 or 504, or no
+    /// connection, including a failed DNS lookup.
+    Down,
+    /// Any other failure, such as an authentication, TLS or server error.
+    /// It says nothing about the data, and the collector is not down.
+    Failed,
+}
+
+impl Verdict {
+    /// Worth keeping on disk to try again later.
+    pub(crate) fn spillable(self) -> bool {
+        matches!(self, Self::Unanswered | Self::Down)
+    }
 }
 
 impl From<Ack> for Outcome {
@@ -77,15 +120,19 @@ pub(crate) fn client() -> Result<reqwest::Client, reqwest::Error> {
         .map_err(reqwest::Error::without_url)
 }
 
+/// Send one export, retrying transient failures within `deadline`. Also
+/// returns the time before which the server asked not to try again, from
+/// its last failed response, if it asked, at most an hour after it.
 pub(crate) async fn upload(
     client: &reqwest::Client,
     url: &str,
     data: Bytes,
     deadline: Duration,
-) -> Outcome {
+) -> (Outcome, Option<Instant>) {
     let start = Instant::now();
     // After a 200, running out of time leaves delivery unconfirmed.
     let mut answered = false;
+    let mut retry_at = None;
     let result = timeout(deadline, async {
         let mut backoffs = BACKOFF.into_iter();
         loop {
@@ -104,6 +151,8 @@ pub(crate) async fn upload(
                 Ok(response) => (Outcome::Http(response.status()), retry_after(&response)),
                 Err(error) => (transport_failure(&error), None),
             };
+            // Bounded first: a huge Retry-After would overflow the Instant.
+            retry_at = retry_after.map(|delay| Instant::now() + delay.min(RETRY_AFTER_MAX));
             let Some(backoff) = backoffs.next().filter(|_| failure.retryable()) else {
                 return failure;
             };
@@ -120,11 +169,12 @@ pub(crate) async fn upload(
         }
     })
     .await;
-    result.unwrap_or(if answered {
+    let outcome = result.unwrap_or(if answered {
         Outcome::Unconfirmed
     } else {
         Outcome::Deadline
-    })
+    });
+    (outcome, retry_at)
 }
 
 fn retry_after(response: &reqwest::Response) -> Option<Duration> {

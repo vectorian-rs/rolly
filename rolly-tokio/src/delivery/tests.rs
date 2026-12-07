@@ -1,5 +1,5 @@
 use super::*;
-use crate::test_http::{read_request, OK};
+use crate::test_http::{read_request, reply, OK};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use tokio::{io::AsyncWriteExt, net::TcpListener};
@@ -8,7 +8,7 @@ use tokio::{io::AsyncWriteExt, net::TcpListener};
 async fn scripted(
     responses: Vec<Vec<u8>>,
     deadline: Duration,
-) -> (Outcome, Vec<(String, Vec<u8>, Instant)>) {
+) -> ((Outcome, Option<Instant>), Vec<(String, Vec<u8>, Instant)>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}/v1/metrics", listener.local_addr().unwrap());
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
@@ -36,18 +36,9 @@ async fn scripted(
     (result, requests)
 }
 
-fn reply(status: &str, headers: &str, body: &[u8]) -> Vec<u8> {
-    let mut response = format!(
-            "HTTP/1.1 {status}\r\nContent-Type: application/x-protobuf\r\nContent-Length: {}\r\nConnection: close\r\n{headers}\r\n",
-            body.len(),
-        ).into_bytes();
-    response.extend_from_slice(body);
-    response
-}
-
 #[tokio::test]
 async fn retries_otlp_statuses_and_honors_retry_after() {
-    let (outcome, requests) = scripted(
+    let ((outcome, _), requests) = scripted(
         vec![
             reply("429 Too Many Requests", "Retry-After: 1\r\n", b""),
             reply("502 Bad Gateway", "Retry-After: 0\r\n", b""),
@@ -68,7 +59,7 @@ async fn retries_otlp_statuses_and_honors_retry_after() {
 #[tokio::test]
 async fn stops_after_bounded_retries() {
     let unavailable = reply("504 Gateway Timeout", "Retry-After: 0\r\n", b"");
-    let (outcome, requests) = scripted(vec![unavailable; 5], Duration::from_secs(5)).await;
+    let ((outcome, _), requests) = scripted(vec![unavailable; 5], Duration::from_secs(5)).await;
     assert_eq!(outcome, Outcome::Http(StatusCode::GATEWAY_TIMEOUT));
     assert_eq!(requests.len(), 1 + BACKOFF.len());
 }
@@ -97,7 +88,7 @@ async fn never_follows_redirects_or_retries_permanent_errors() {
         ),
         ("204 No Content", "", StatusCode::NO_CONTENT),
     ] {
-        let (outcome, requests) = scripted(
+        let ((outcome, _), requests) = scripted(
             vec![reply(status, headers, b""), OK.to_vec()],
             Duration::from_secs(2),
         )
@@ -148,7 +139,8 @@ async fn sends_once_whatever_the_acknowledgment_says() {
         ),
         ("truncated", truncated.to_vec(), Outcome::Unconfirmed),
     ] {
-        let (outcome, requests) = scripted(vec![first, OK.to_vec()], Duration::from_secs(2)).await;
+        let ((outcome, _), requests) =
+            scripted(vec![first, OK.to_vec()], Duration::from_secs(2)).await;
         assert_eq!(outcome, expected, "{name}");
         assert_eq!(requests.len(), 1, "{name}");
     }
@@ -156,11 +148,12 @@ async fn sends_once_whatever_the_acknowledgment_says() {
 
 #[tokio::test]
 async fn retries_a_disconnect_but_not_a_malformed_response() {
-    let (outcome, requests) = scripted(vec![Vec::new(), OK.to_vec()], Duration::from_secs(2)).await;
+    let ((outcome, _), requests) =
+        scripted(vec![Vec::new(), OK.to_vec()], Duration::from_secs(2)).await;
     assert_eq!(outcome, Outcome::Delivered);
     assert_eq!(requests.len(), 2);
 
-    let (outcome, requests) = scripted(
+    let ((outcome, _), requests) = scripted(
         vec![b"NOT HTTP\r\n\r\n".to_vec(), OK.to_vec()],
         Duration::from_secs(2),
     )
@@ -171,7 +164,7 @@ async fn retries_a_disconnect_but_not_a_malformed_response() {
 
 #[tokio::test]
 async fn will_not_retry_before_retry_after_even_to_fit_deadline() {
-    let (outcome, requests) = scripted(
+    let ((outcome, retry_at), requests) = scripted(
         vec![
             reply("504 Gateway Timeout", "Retry-After: 10\r\n", b""),
             OK.to_vec(),
@@ -180,7 +173,60 @@ async fn will_not_retry_before_retry_after_even_to_fit_deadline() {
     )
     .await;
     assert_eq!(outcome, Outcome::Http(StatusCode::GATEWAY_TIMEOUT));
+    // Counted from the response, not from when the caller looks at it.
+    let wait = retry_at.unwrap() - Instant::now();
+    assert!(wait > Duration::from_secs(9) && wait <= Duration::from_secs(10));
     assert_eq!(requests.len(), 1);
+}
+
+#[tokio::test]
+async fn huge_retry_after_values_are_capped_not_overflowed() {
+    for value in ["18446744073709551615", "Fri, 31 Dec 9999 23:59:59 GMT"] {
+        let ((outcome, retry_at), requests) = scripted(
+            vec![reply(
+                "503 Service Unavailable",
+                &format!("Retry-After: {value}\r\n"),
+                b"",
+            )],
+            Duration::from_secs(2),
+        )
+        .await;
+        assert_eq!(
+            outcome,
+            Outcome::Http(StatusCode::SERVICE_UNAVAILABLE),
+            "{value}"
+        );
+        let wait = retry_at.unwrap() - Instant::now();
+        assert!(wait > RETRY_AFTER_MAX - Duration::from_secs(60), "{value}");
+        assert!(wait <= RETRY_AFTER_MAX, "{value}");
+        assert_eq!(requests.len(), 1, "{value}");
+    }
+}
+
+#[test]
+fn verdicts_separate_answers_outages_and_other_failures() {
+    use Verdict::*;
+    let http = |code| Outcome::Http(StatusCode::from_u16(code).unwrap());
+    for (outcome, verdict) in [
+        (Outcome::Delivered, Taken),
+        (Outcome::PartialRejection(1), Taken),
+        (Outcome::Unconfirmed, Taken),
+        (http(400), Refused),
+        (http(413), Refused),
+        (Outcome::Deadline, Unanswered),
+        (Outcome::Disconnected, Unanswered),
+        (http(429), Down),
+        (http(503), Down),
+        (Outcome::Unreachable, Down),
+        (Outcome::ConnectFailed, Down),
+        (http(401), Failed),
+        (http(500), Failed),
+        (Outcome::Tls, Failed),
+        (Outcome::InvalidRequest, Failed),
+        (Outcome::Transport, Failed),
+    ] {
+        assert_eq!(outcome.verdict(), verdict, "{outcome}");
+    }
 }
 
 #[tokio::test]
@@ -192,7 +238,8 @@ async fn invalid_urls_and_tls_failures_are_not_retried() {
         Bytes::new(),
         Duration::from_secs(2),
     )
-    .await;
+    .await
+    .0;
     assert_eq!(outcome, Outcome::InvalidRequest);
 
     // A plain HTTP server cannot complete a TLS handshake.
@@ -213,7 +260,8 @@ async fn invalid_urls_and_tls_failures_are_not_retried() {
         Bytes::new(),
         Duration::from_secs(2),
     )
-    .await;
+    .await
+    .0;
     server.abort();
     assert_eq!(outcome, Outcome::Tls);
     assert_eq!(connections.load(Ordering::SeqCst), 1);
@@ -232,7 +280,8 @@ async fn refused_connections_are_retried_within_the_deadline() {
         Bytes::new(),
         Duration::from_millis(400),
     )
-    .await;
+    .await
+    .0;
     assert_eq!(outcome, Outcome::Unreachable);
     // One retry after 100-150 ms fits; the next 400-600 ms delay does not.
     assert!(start.elapsed() >= BACKOFF[0]);
@@ -254,7 +303,8 @@ async fn silent_collector_hits_the_deadline() {
         Bytes::new(),
         Duration::from_millis(300),
     )
-    .await;
+    .await
+    .0;
     server.abort();
     assert_eq!(outcome, Outcome::Deadline);
 }
@@ -288,7 +338,8 @@ async fn stalled_acknowledgment_after_a_retry_is_unconfirmed() {
         ),
     )
     .await
-    .unwrap();
+    .unwrap()
+    .0;
     server.abort();
     assert_eq!(outcome, Outcome::Unconfirmed);
 }

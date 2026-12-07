@@ -46,6 +46,8 @@ struct Entry {
 /// Payloads taken for one upload, concatenated into one request body.
 pub(crate) struct Batch {
     pub(crate) body: Bytes,
+    /// Payloads in `body`.
+    pub(crate) payloads: usize,
     /// Payloads still queued for the same signal.
     pub(crate) remaining: usize,
     pub(crate) reservation: Reservation,
@@ -156,6 +158,7 @@ impl Buffer {
             buffer: self.clone(),
             cost: batch_cost,
         };
+        let count = payloads.len();
         // A single payload is sent as is; a batch is copied into one body.
         let body = match <[Bytes; 1]>::try_from(payloads) {
             Ok([body]) => body,
@@ -163,6 +166,7 @@ impl Buffer {
         };
         Some(Batch {
             body,
+            payloads: count,
             remaining,
             reservation,
         })

@@ -5,6 +5,11 @@ pub(crate) mod otlp_log;
 pub(crate) mod otlp_metrics;
 pub(crate) mod otlp_trace;
 pub(crate) mod proto;
+/// On-disk spool that keeps telemetry while the OTLP collector is unreachable.
+///
+/// A low-level building block for the runtime crates (`rolly-tokio`,
+/// `rolly-monoio`); applications do not use it directly.
+pub mod spool;
 pub mod trace_id;
 pub(crate) mod use_metrics;
 
@@ -30,11 +35,20 @@ static DROPPED_TOTAL: AtomicU64 = AtomicU64::new(0);
 /// Called by exporter implementations when a message is dropped
 /// due to backpressure.
 pub fn increment_dropped_total() {
-    DROPPED_TOTAL.fetch_add(1, Ordering::Relaxed);
+    add_dropped_total(1);
 }
 
-/// Return the total number of telemetry messages dropped by exporter admission limits.
-/// Does not count coalesced cumulative snapshots or failed HTTP delivery.
+/// Add `count` to the global telemetry drop counter.
+pub fn add_dropped_total(count: u64) {
+    DROPPED_TOTAL.fetch_add(count, Ordering::Relaxed);
+}
+
+/// Return the total number of telemetry messages dropped by exporter admission limits:
+/// the memory budget, and a disk spool's limits (data it deletes when full or expired,
+/// and batches larger than its `max_bytes`). Batches held back from an unavailable
+/// endpoint that cannot be written to disk count too.
+/// Does not count coalesced cumulative snapshots or failed HTTP delivery, including a
+/// batch whose upload failed and whose disk write then failed.
 pub fn telemetry_dropped_total() -> u64 {
     DROPPED_TOTAL.load(Ordering::Relaxed)
 }

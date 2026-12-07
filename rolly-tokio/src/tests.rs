@@ -75,3 +75,27 @@ async fn huge_intervals_and_poisoned_locks_do_not_panic() {
         .await
         .unwrap();
 }
+
+#[tokio::test]
+async fn standalone_metrics_leaves_the_disk_spool_alone() {
+    use crate::test_http::TempDir;
+
+    let dir = TempDir::new("metrics-spool");
+    let guard = start_metrics(
+        "http://127.0.0.1:1/v1/metrics",
+        Arc::new(MetricsRegistry::new()),
+        MetricsConfig {
+            limits: ExporterLimits {
+                export_timeout: Duration::from_millis(100),
+                disk: Some(rolly::spool::SpoolConfig::new(dir.0.clone())),
+                ..ExporterLimits::default()
+            },
+            ..MetricsConfig::default()
+        },
+    )
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), guard.shutdown())
+        .await
+        .unwrap();
+    assert!(!dir.0.exists());
+}

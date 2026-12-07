@@ -57,7 +57,7 @@ fn uploads_in_flight_use_at_most_half_and_are_never_dropped() {
     }
     let batch = buffer.take(0, None, true).unwrap();
     assert_eq!(batch.body.len(), 3 * PAYLOAD);
-    assert_eq!(batch.remaining, 3);
+    assert_eq!((batch.payloads, batch.remaining), (3, 3));
     assert_eq!(queued(&buffer), ([3 * COST, 0, 0], 3 * COST));
     // No room for another upload until this one finishes.
     assert!(buffer.take(0, None, true).is_none());
