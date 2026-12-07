@@ -10,9 +10,8 @@ Lightweight Rust observability. Hand-rolled OTLP protobuf over HTTP, built on [t
 |-------|-------------|
 | [`rolly`](https://crates.io/crates/rolly) | Runtime-agnostic core. Encoding, metrics, tracing layer. Zero runtime deps. |
 | [`rolly-tokio`](https://crates.io/crates/rolly-tokio) | Tokio transport. Batching HTTP exporter via reqwest. |
-| [`rolly-monoio`](https://crates.io/crates/rolly-monoio) | Monoio transport. HTTP exporter via ureq on OS threads. |
 
-All three share a workspace version. Add the runtime crate that matches your async runtime — it re-exports everything from `rolly` core.
+Both share a workspace version. Add the runtime crate that matches your async runtime — it re-exports everything from `rolly` core.
 
 ## Quick Start (tokio)
 
@@ -47,32 +46,6 @@ tracing::info_span!("process_job", job_id = 42).in_scope(|| {
 ```
 
 Set any endpoint to `None` to disable that signal. Hold the guard until shutdown — it flushes pending telemetry on drop. For deterministic drain, call `guard.shutdown().await` instead.
-
-## Quick Start (monoio)
-
-```toml
-[dependencies]
-rolly-monoio = "0.16"
-```
-
-```rust
-use rolly_monoio::{init_global_once, TelemetryConfig, BackpressureStrategy};
-
-let _guard = init_global_once(TelemetryConfig {
-    service_name: "my-service".into(),
-    service_version: env!("CARGO_PKG_VERSION").into(),
-    environment: "prod".into(),
-    otlp_traces_endpoint: Some("http://collector:4318".into()),
-    otlp_logs_endpoint: None,
-    otlp_metrics_endpoint: None,
-    log_to_stderr: true,
-    use_metrics_interval: None,
-    metrics_flush_interval: None,
-    sampling_rate: None,
-    backpressure_strategy: BackpressureStrategy::Drop,
-    resource_attributes: vec![],
-});
-```
 
 ## Composable Setup (no global subscriber)
 

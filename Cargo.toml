@@ -1,5 +1,7 @@
 [workspace]
-members = ["rolly", "rolly-tokio", "rolly-monoio"]
+members = ["rolly", "rolly-tokio"]
+# Parked crates, not built or checked; see rnd/README.md.
+exclude = ["rnd"]
 resolver = "2"
 
 [workspace.package]
