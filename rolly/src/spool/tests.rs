@@ -1,3 +1,10 @@
+use std::ffi::OsStr;
+use std::fs;
+use std::io::Write;
+use std::path::Path;
+
+use super::fs::LOCK_FILE;
+use super::record::{crc32c, COUNT_BUFFER};
 use super::*;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
