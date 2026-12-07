@@ -21,13 +21,6 @@ use crate::buffer::lock;
 /// up to this size.
 const REPLAY_BYTES: usize = 1024 * 1024;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum AppendOutcome {
-    Stored,
-    Oversized,
-    Failed,
-}
-
 pub(crate) struct Spooler {
     /// `None` once an I/O error has turned the spool off.
     spool: Mutex<Option<Spool>>,
@@ -78,41 +71,44 @@ impl Spooler {
         self.on.load(Ordering::Relaxed) && self.has_data[signal].load(Ordering::Relaxed)
     }
 
-    /// Append one batch. A batch larger than the spool's `max_bytes` counts
-    /// as dropped, once per payload. Counting a failed write is left to the
-    /// caller: after a failed upload it is a failed delivery, not a drop.
+    /// Append one batch of `payloads` payloads whose upload failed, or was
+    /// not tried. Returns whether it was stored.
+    ///
+    /// A batch larger than the spool's `max_bytes` counts as dropped, once
+    /// per payload. So does a failed write of a batch that was never sent;
+    /// after a failed upload, a failed write is a failed delivery instead.
     pub(crate) async fn append(
         self: &Arc<Self>,
         signal: usize,
         body: Bytes,
         payloads: usize,
-    ) -> AppendOutcome {
+        upload_failed: bool,
+    ) -> bool {
         let items = u32::try_from(payloads).unwrap_or(u32::MAX);
-        let outcome = self
+        let oversized = self
             .blocking(move |spool| {
                 let mut discards = spool.append(signal, &body, items)?;
-                // Account for the incoming batch below, not in the blocking task.
-                // That task may finish later even after we have timed out.
-                let outcome = if std::mem::take(&mut discards.oversized) > 0 {
-                    AppendOutcome::Oversized
-                } else {
-                    AppendOutcome::Stored
-                };
-                Ok((outcome, discards))
+                // Count the incoming batch below, not in the blocking task,
+                // which may still finish after a timeout.
+                Ok((std::mem::take(&mut discards.oversized) > 0, discards))
             })
-            .await
-            .unwrap_or(AppendOutcome::Failed);
-
-        if outcome == AppendOutcome::Oversized {
-            rolly::add_dropped_total(payloads as u64);
-            if !self.warned_oversized.swap(true, Ordering::Relaxed) {
-                eprintln!(
-                    "rolly-tokio: a batch is larger than the disk buffer's max_bytes; \
-                     dropping it (counted by telemetry_dropped_total)"
-                );
+            .await;
+        match oversized {
+            Some(false) => return true,
+            Some(true) => {
+                if !self.warned_oversized.swap(true, Ordering::Relaxed) {
+                    eprintln!(
+                        "rolly-tokio: a batch is larger than the disk buffer's max_bytes; \
+                         dropping it (counted by telemetry_dropped_total)"
+                    );
+                }
             }
+            // The write failed or the spool is off.
+            None if upload_failed => return false,
+            None => {}
         }
-        outcome
+        rolly::add_dropped_total(payloads as u64);
+        false
     }
 
     /// The oldest spooled batches of `signal` within the age limit, if any.

@@ -10,7 +10,7 @@ use tokio::time::Instant;
 
 use crate::buffer::{lock, Buffer, Reservation, PAYLOAD_OVERHEAD};
 use crate::delivery::{self, Outcome};
-use crate::spooler::{AppendOutcome, Spooler};
+use crate::spooler::Spooler;
 pub use rolly::BackpressureStrategy;
 
 /// Messages exposed by the test/benchmark exporter.
@@ -205,7 +205,7 @@ impl Exporter {
             warned_full: false,
             spool: None,
             replays: [None; 3],
-            replay_one_at_a_time: [false; 3],
+            split_records: [0; 3],
             probes: [None; 3],
         };
         tokio::spawn(worker.run(rx, config.flush_interval, limits.disk));
@@ -432,9 +432,9 @@ struct Worker {
     /// Per signal: the job replaying its spooled data, if one is running.
     /// Replay jobs do not count against `concurrency`.
     replays: [Option<Id>; 3],
-    /// Per signal: replay one original batch per request after the endpoint
-    /// rejected a merged one, until the signal's spooled data is gone.
-    replay_one_at_a_time: [bool; 3],
+    /// Per signal: how many of the oldest spooled batches still go one per
+    /// request, after the endpoint rejected them merged.
+    split_records: [usize; 3],
     /// Per signal: set while its endpoint looks unavailable. New batches are
     /// then spooled without trying it, and replay waits for the probe time.
     probes: [Option<Probe>; 3],
@@ -485,8 +485,9 @@ enum Collector {
     Unknown,
     /// It took the data or refused it for good.
     Answered,
-    /// A merged replay was rejected; keep its records and send them individually.
-    SplitReplay,
+    /// It rejected a merged replay of this many batches; send them one per
+    /// request.
+    SplitReplay(usize),
     /// It looked unavailable, and asked to wait at least this long.
     Unavailable(Duration),
 }
@@ -585,9 +586,15 @@ impl Worker {
         }
         let probe = &mut self.probes[report.signal];
         match report.collector {
-            Collector::Answered => *probe = None,
-            Collector::SplitReplay => {
-                self.replay_one_at_a_time[report.signal] = true;
+            Collector::Answered => {
+                *probe = None;
+                if replayed.is_some() {
+                    let split = &mut self.split_records[report.signal];
+                    *split = split.saturating_sub(1);
+                }
+            }
+            Collector::SplitReplay(records) => {
+                self.split_records[report.signal] = records;
                 *probe = None;
             }
             Collector::Unavailable(retry_after) => {
@@ -611,8 +618,7 @@ impl Worker {
             }
             Collector::Unknown => {}
         }
-        // Without spooled data there is nothing to probe with, and the next
-        // backlog may merge again.
+        // Without spooled data there is nothing to probe with or split.
         for signal in 0..SIGNALS.len() {
             if !self
                 .spool
@@ -620,7 +626,7 @@ impl Worker {
                 .is_some_and(|spool| spool.has_data(signal))
             {
                 self.probes[signal] = None;
-                self.replay_one_at_a_time[signal] = false;
+                self.split_records[signal] = 0;
             }
         }
     }
@@ -683,13 +689,10 @@ impl Worker {
         let spool = self.spool.clone().filter(|_| signal != SNAPSHOT);
 
         if let Some(spool) = spool.clone().filter(|_| self.probes[endpoint].is_some()) {
-            // The endpoint looks unavailable: spool without trying it. Data
-            // lost here was never sent, so it counts as dropped.
+            // The endpoint looks unavailable: spool without trying it.
             self.jobs.spawn(async move {
                 let _reservation = reservation;
-                if spool.append(signal, body, payloads).await == AppendOutcome::Failed {
-                    rolly::add_dropped_total(payloads as u64);
-                }
+                spool.append(signal, body, payloads, false).await;
                 Report {
                     signal,
                     collector: Collector::Unknown,
@@ -706,7 +709,7 @@ impl Worker {
             let (outcome, retry_after) = uploader.upload(url, body.clone()).await;
             let kept = match spool {
                 Some(spool) if outcome.spillable() => {
-                    spool.append(signal, body, payloads).await == AppendOutcome::Stored
+                    spool.append(signal, body, payloads, true).await
                 }
                 _ => false,
             };
@@ -756,7 +759,7 @@ impl Worker {
                         spool.clone(),
                         self.uploader.clone(),
                         signal,
-                        self.replay_one_at_a_time[signal],
+                        self.split_records[signal] > 0,
                     );
                     self.replays[signal] = Some(self.jobs.spawn(job).id());
                 }
@@ -802,7 +805,7 @@ async fn replay(
         );
     }
     report.collector = if split {
-        Collector::SplitReplay
+        Collector::SplitReplay(chunk.records)
     } else if settled {
         spool.consume(chunk).await;
         Collector::Answered

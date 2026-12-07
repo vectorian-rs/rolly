@@ -574,10 +574,7 @@ fn retargeting_the_configured_symlink_does_not_redirect_spool_io() {
     let chunk = spool.read(TRACES, usize::MAX).unwrap().0.unwrap();
     assert_eq!(chunk.body, b"first");
     spool.consume(&chunk).unwrap();
-    assert!(!first
-        .join("traces")
-        .join("00000000000000000000.seg")
-        .exists());
+    assert!(!segment_path(&first, TRACES, 0, CLOSED).exists());
     assert!(Spool::open(SpoolConfig::new(&second))
         .unwrap()
         .has_data(TRACES));

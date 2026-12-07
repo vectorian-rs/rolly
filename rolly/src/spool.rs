@@ -230,16 +230,18 @@ impl Spool {
 
         // (seq, active, signal) of every segment file; anything else is ignored.
         let mut found = Vec::new();
-        // Seqs of segment files others could have read or changed. They are
-        // never read, and new segments must not reuse their names.
-        let mut exposed = Vec::new();
+        // Segment files others could have read or changed are never read.
+        let mut exposed = 0;
+        // Highest seq of any segment file, so new segments never reuse a name.
+        let mut last_seq = None;
         for (signal, name) in SIGNALS.iter().enumerate() {
             let dir = config.dir.join(name);
             ensure_private_dir(&dir)?;
             for entry in fs::read_dir(&dir)?.flatten() {
                 if let Some((seq, active)) = parse_segment_name(&entry.file_name()) {
-                    if is_exposed(&entry.path())? {
-                        exposed.push(seq);
+                    last_seq = last_seq.max(Some(seq));
+                    if is_exposed(&entry.metadata()?) {
+                        exposed += 1;
                     } else {
                         found.push((seq, active, signal));
                     }
@@ -250,11 +252,6 @@ impl Spool {
         // seq (false < true), so a duplicate seq, which only foreign files
         // can cause, never makes `recover` rename over a closed segment.
         found.sort_unstable();
-        let last_seq = found
-            .iter()
-            .map(|&(seq, _, _)| seq)
-            .chain(exposed.iter().copied())
-            .max();
         let next_seq = match last_seq {
             None => 0,
             Some(max) => max.checked_add(1).ok_or_else(seq_exhausted)?,
@@ -269,7 +266,7 @@ impl Spool {
             next_seq,
             segment_bytes: SEGMENT_BYTES,
             segment_age: SEGMENT_AGE,
-            exposed: exposed.len(),
+            exposed,
         };
         for (seq, active, signal) in found {
             if !spool.segments.contains_key(&seq) {
@@ -587,6 +584,9 @@ const SHARED_WRITE: u32 = 0o022;
 /// Group and other permission bits signal directories and segments must not have.
 #[cfg(unix)]
 const SHARED_ANY: u32 = 0o077;
+/// Only an entry's owner may rename or delete it in a sticky directory.
+#[cfg(unix)]
+const STICKY: u32 = 0o1000;
 
 /// Create the spool directory if missing, then resolve and validate the
 /// target. The configured name is not used again after this.
@@ -601,7 +601,7 @@ fn resolve_spool_dir(path: &Path) -> io::Result<PathBuf> {
         let ancestors: Vec<_> = path.ancestors().skip(1).collect();
         for ancestor in ancestors.into_iter().rev() {
             let meta = fs::symlink_metadata(ancestor)?;
-            let forbidden = if meta.mode() & 0o1000 != 0 {
+            let forbidden = if meta.mode() & STICKY != 0 {
                 0
             } else {
                 SHARED_WRITE
@@ -644,17 +644,17 @@ fn create_dir(path: &Path) -> io::Result<()> {
     builder.create(path)
 }
 
-/// Whether a segment file breaks the rules on [`SpoolConfig::dir`].
-/// Directories named like segments are left to `recover`.
+/// Whether a segment file breaks the rules on [`SpoolConfig::dir`], from
+/// metadata that does not follow symlinks. Directories named like segments
+/// are left to `recover`.
 #[cfg(unix)]
-fn is_exposed(path: &Path) -> io::Result<bool> {
-    let meta = fs::symlink_metadata(path)?;
-    Ok(!meta.is_dir() && !is_safe(&meta, SHARED_ANY))
+fn is_exposed(meta: &fs::Metadata) -> bool {
+    !meta.is_dir() && !is_safe(meta, SHARED_ANY)
 }
 
 #[cfg(not(unix))]
-fn is_exposed(_path: &Path) -> io::Result<bool> {
-    Ok(false)
+fn is_exposed(_meta: &fs::Metadata) -> bool {
+    false
 }
 
 #[cfg(unix)]

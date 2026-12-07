@@ -189,12 +189,14 @@ fn in_child_process(test: &str) -> bool {
         .env(CHILD, "1")
         .output()
         .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(
         output.status.success(),
-        "{}{}",
-        String::from_utf8_lossy(&output.stdout),
+        "{stdout}{}",
         String::from_utf8_lossy(&output.stderr)
     );
+    // `--exact` with a stale name runs nothing and still succeeds.
+    assert!(stdout.contains("1 passed"), "no test named {test} ran");
     false
 }
 
@@ -531,52 +533,6 @@ async fn replay_keeps_spooled_data_the_collector_did_not_take() {
 }
 
 #[tokio::test]
-async fn merged_replay_resumes_once_split_batches_are_drained() {
-    use crate::test_http::{accept_request, reply, TempDir, OK};
-    use tokio::io::AsyncWriteExt;
-
-    let dir = TempDir::new("split-reset");
-    let mut spool = rolly::spool::Spool::open(SpoolConfig::new(dir.0.clone())).unwrap();
-    spool.append(TRACES, &[1; 4], 1).unwrap();
-    spool.append(TRACES, &[2; 4], 1).unwrap();
-    drop(spool);
-
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let base = format!("http://{}", listener.local_addr().unwrap());
-    let (config, limits) = spooling_exporter(&base, &dir.0);
-    let exporter = Exporter::start_with_limits(config, limits).unwrap();
-    let too_large = reply("413 Payload Too Large", "", b"");
-    for (expected, answer) in [
-        ([[1; 4], [2; 4]].concat(), too_large.as_slice()),
-        (vec![1; 4], OK),
-        (vec![2; 4], OK),
-    ] {
-        let (mut socket, (_, body)) = accept_request(&listener).await;
-        assert_eq!(body, expected);
-        socket.write_all(answer).await.unwrap();
-    }
-    // Wait for the last replay to finish.
-    exporter.flush().await;
-
-    // A new outage spools two more batches...
-    exporter.send_traces(vec![3; 4]);
-    let (mut socket, (_, body)) = accept_request(&listener).await;
-    assert_eq!(body, vec![3; 4]);
-    let unavailable = reply("503 Service Unavailable", "Retry-After: 1\r\n", b"");
-    socket.write_all(&unavailable).await.unwrap();
-    exporter.flush().await;
-    exporter.send_traces(vec![4; 4]);
-    exporter.flush().await;
-
-    // ...and the probe replays them merged again.
-    let (mut socket, (_, body)) = accept_request(&listener).await;
-    assert_eq!(body, [[3; 4], [4; 4]].concat());
-    socket.write_all(OK).await.unwrap();
-    exporter.shutdown().await;
-    assert!(spool_is_empty(&dir.0));
-}
-
-#[tokio::test]
 async fn rejected_merged_replay_falls_back_to_original_batches() {
     use crate::test_http::{accept_request, TempDir, OK};
     use tokio::io::AsyncWriteExt;
@@ -587,20 +543,25 @@ async fn rejected_merged_replay_falls_back_to_original_batches() {
         b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
     for (combined_reply, first_reply) in [(TOO_LARGE, OK), (INVALID, INVALID)] {
         let dir = TempDir::new("split-replay");
-        let mut spool = rolly::spool::Spool::open(SpoolConfig::new(dir.0.clone())).unwrap();
-        spool.append(TRACES, &[1; 4], 1).unwrap();
-        spool.append(TRACES, &[2; 4], 1).unwrap();
-        drop(spool);
+        // Two segments: [1] and [2] in one, [3] and [4] in the next.
+        for records in [[[1; 4], [2; 4]], [[3; 4], [4; 4]]] {
+            let mut spool = rolly::spool::Spool::open(SpoolConfig::new(dir.0.clone())).unwrap();
+            for record in records {
+                spool.append(TRACES, &record, 1).unwrap();
+            }
+        }
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         let (config, limits) = spooling_exporter(&base, &dir.0);
         let exporter = Exporter::start_with_limits(config, limits).unwrap();
 
+        // Only the rejected batches go one per request.
         for (expected, reply) in [
             ([[1; 4], [2; 4]].concat(), combined_reply),
             (vec![1; 4], first_reply),
             (vec![2; 4], OK),
+            ([[3; 4], [4; 4]].concat(), OK),
         ] {
             let (mut socket, (path, body)) = accept_request(&listener).await;
             assert_eq!(path, "/v1/traces");
