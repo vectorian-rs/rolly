@@ -39,6 +39,8 @@ use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
 use std::ops::AddAssign;
+#[cfg(unix)]
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -71,7 +73,8 @@ const ACTIVE: &str = "tmp";
 /// Where the spool lives and how much it may keep.
 #[derive(Debug, Clone)]
 pub struct SpoolConfig {
-    /// Spool directory. Created if missing.
+    /// Spool directory. Created if missing. On Unix, spool directories and
+    /// segment files must not be accessible to group or other users.
     pub dir: PathBuf,
     /// Upper bound for the sum of segment file sizes. When an append would
     /// exceed it, the oldest segments are deleted to make room.
@@ -211,17 +214,26 @@ impl Spool {
     /// Fails if another `Spool`, in this or another process, has the
     /// directory open. Active segments left by a crash are closed and kept,
     /// empty segments are deleted, and unknown files are ignored.
+    /// On Unix, opening a spool with exposed directories or segments fails
+    /// with `PermissionDenied`; existing permissions are never changed.
     pub fn open(config: SpoolConfig) -> io::Result<Spool> {
-        fs::create_dir_all(&config.dir)?;
+        ensure_private_dir(&config.dir)?;
         let lock = lock_dir(&config.dir)?;
 
         // (seq, active, signal) of every segment file; anything else is ignored.
         let mut found = Vec::new();
         for (signal, name) in SIGNALS.iter().enumerate() {
             let dir = config.dir.join(name);
-            fs::create_dir_all(&dir)?;
+            ensure_private_dir(&dir)?;
             for entry in fs::read_dir(&dir)?.flatten() {
                 if let Some((seq, active)) = parse_segment_name(&entry.file_name()) {
+                    #[cfg(unix)]
+                    {
+                        let meta = fs::symlink_metadata(entry.path())?;
+                        if !meta.is_dir() {
+                            require_private(&entry.path(), &meta)?;
+                        }
+                    }
                     found.push((seq, active, signal));
                 }
             }
@@ -448,10 +460,10 @@ impl Spool {
         let path = segment_path(&self.config.dir, signal, seq, ACTIVE);
         // Recreate the signal directory in case something cleaned it up.
         if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
+            ensure_private_dir(parent)?;
         }
         // `create_new`: never append to a file this spool did not create.
-        let file = OpenOptions::new()
+        let file = private_file_options()
             .append(true)
             .create_new(true)
             .open(&path)?;
@@ -547,8 +559,51 @@ impl Spool {
 
 // ── Files ───────────────────────────────────────────────────────────────
 
+fn ensure_private_dir(path: &Path) -> io::Result<()> {
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    builder.mode(0o700);
+    builder.create(path)?;
+    #[cfg(unix)]
+    require_private(path, &fs::symlink_metadata(path)?)?;
+    Ok(())
+}
+
+#[cfg(unix)]
+fn require_private(path: &Path, meta: &fs::Metadata) -> io::Result<()> {
+    if meta.file_type().is_symlink() || meta.permissions().mode() & 0o077 != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "spool path {} must not be a symlink or accessible to group/other users",
+                path.display()
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn private_file_options() -> OpenOptions {
+    let options = OpenOptions::new();
+    #[cfg(unix)]
+    let options = {
+        let mut options = options;
+        options.mode(0o600);
+        options
+    };
+    options
+}
+
 fn lock_dir(dir: &Path) -> io::Result<File> {
-    let file = OpenOptions::new()
+    #[cfg(unix)]
+    if fs::symlink_metadata(dir.join(LOCK_FILE)).is_ok_and(|meta| meta.file_type().is_symlink()) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "spool lock must not be a symlink",
+        ));
+    }
+    let file = private_file_options()
         .read(true)
         .write(true)
         .create(true)
@@ -1139,6 +1194,50 @@ mod tests {
         assert_eq!(discards.corrupt, 1);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn new_spool_directories_and_files_are_private() {
+        let dir = TestDir::new("private");
+        let mut spool = Spool::open(dir.config()).unwrap();
+        spool.append(TRACES, b"private telemetry", 1).unwrap();
+        for path in [
+            dir.0.clone(),
+            dir.0.join(SIGNALS[TRACES]),
+            dir.0.join(LOCK_FILE),
+            dir.files(TRACES).remove(0),
+        ] {
+            let mode = fs::metadata(path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o077, 0);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn refuses_exposed_existing_spool_directories_and_segments() {
+        let dir = TestDir::new("exposed");
+        let mut spool = Spool::open(dir.config()).unwrap();
+        spool.append(TRACES, b"private telemetry", 1).unwrap();
+        drop(spool);
+
+        for (path, exposed, private) in [
+            (dir.0.clone(), 0o755, 0o700),
+            (dir.0.join(SIGNALS[TRACES]), 0o750, 0o700),
+            (dir.files(TRACES).remove(0), 0o644, 0o600),
+        ] {
+            fs::set_permissions(&path, fs::Permissions::from_mode(exposed)).unwrap();
+            assert_eq!(
+                Spool::open(dir.config()).unwrap_err().kind(),
+                io::ErrorKind::PermissionDenied
+            );
+            assert_eq!(
+                fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                exposed
+            );
+            fs::set_permissions(path, fs::Permissions::from_mode(private)).unwrap();
+        }
+        assert!(Spool::open(dir.config()).unwrap().has_data(TRACES));
+    }
+
     #[test]
     fn lock_allows_one_spool_per_directory() {
         let dir = TestDir::new("lock");
@@ -1195,7 +1294,7 @@ mod tests {
     fn open_skips_foreign_files_and_deletes_empty_segments() {
         let dir = TestDir::new("foreign");
         let traces = dir.0.join(SIGNALS[TRACES]);
-        fs::create_dir_all(traces.join("00000000000000000005.seg")).unwrap();
+        ensure_private_dir(&traces.join("00000000000000000005.seg")).unwrap();
         for name in [
             "notes.txt",
             "123.seg",
@@ -1205,7 +1304,11 @@ mod tests {
         ] {
             fs::write(traces.join(name), b"junk").unwrap();
         }
-        fs::write(traces.join("00000000000000000007.seg"), b"").unwrap();
+        private_file_options()
+            .write(true)
+            .create_new(true)
+            .open(traces.join("00000000000000000007.seg"))
+            .unwrap();
 
         let mut spool = Spool::open(dir.config()).unwrap();
         assert!(spool.segments.is_empty());
