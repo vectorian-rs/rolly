@@ -64,6 +64,9 @@ const DEFAULT_MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 /// Framing before each payload: u32 length, u32 items, u32 CRC-32C.
 const HEADER_LEN: usize = 12;
 const LOCK_FILE: &str = ".lock";
+/// How often, and how far apart, `open` tries a lock that looks held.
+const LOCK_RETRIES: u32 = 20;
+const LOCK_RETRY_DELAY: Duration = Duration::from_millis(5);
 /// File extensions of closed and active segments.
 const CLOSED: &str = "seg";
 const ACTIVE: &str = "tmp";
@@ -75,13 +78,17 @@ const ACTIVE: &str = "tmp";
 pub struct SpoolConfig {
     /// Spool directory. Created if missing, as are its signal directories.
     ///
-    /// On Unix, every spool path must belong to the effective user or root.
-    /// The spool directory may be a symlink (resolved once when opening) and
-    /// may be listed by others, but not written by group or other users.
-    /// Ancestor directories of the resolved path must belong to the effective
-    /// user or root and must not be group/other-writable unless sticky.
-    /// Signal directories and segment files are created owner-only (0700 and
-    /// 0600) and must stay that way.
+    /// On Unix:
+    /// - The spool directory must belong to the effective user or root, and
+    ///   must not be writable by group or other users; others may list it.
+    ///   It may be reached through symlinks owned by the effective user or
+    ///   root, resolved once when opening.
+    /// - Directories above the resolved path must belong to the effective
+    ///   user or root, and must not be writable by group or other users
+    ///   unless sticky.
+    /// - Signal directories, segment files and the lock file are created
+    ///   owner-only (0700 and 0600), and must stay owned by the effective
+    ///   user and closed to everyone else.
     pub dir: PathBuf,
     /// Upper bound for the sum of segment file sizes. When an append would
     /// exceed it, the oldest segments are deleted to make room.
@@ -578,38 +585,39 @@ impl Spool {
 
 // ── Files ───────────────────────────────────────────────────────────────
 
-/// Group and other permission bits a spool directory must not have.
-#[cfg(unix)]
-const SHARED_WRITE: u32 = 0o022;
-/// Group and other permission bits signal directories and segments must not have.
-#[cfg(unix)]
-const SHARED_ANY: u32 = 0o077;
-/// Only an entry's owner may rename or delete it in a sticky directory.
-#[cfg(unix)]
-const STICKY: u32 = 0o1000;
-
 /// Create the spool directory if missing, then resolve and validate the
 /// target. The configured name is not used again after this.
 fn resolve_spool_dir(path: &Path) -> io::Result<PathBuf> {
     create_dir(path)?;
-    let path = fs::canonicalize(path)?;
+    #[cfg(not(unix))]
+    let path = path.to_path_buf();
     #[cfg(unix)]
-    {
+    let path = {
+        // Symlinks on the way decide where the spool lives.
+        for link in std::path::absolute(path)?.ancestors() {
+            if let Ok(meta) = fs::symlink_metadata(link) {
+                if meta.file_type().is_symlink() && !owned_by_user_or_root(&meta) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        format!(
+                            "spool path {} is a symlink owned by another user",
+                            link.display()
+                        ),
+                    ));
+                }
+            }
+        }
+        let path = fs::canonicalize(path)?;
         // Validate top-down so an untrusted ancestor cannot replace one
         // of the entries we already checked. A trusted sticky directory
         // (e.g. /tmp) protects the next entry, whose owner we also verify.
         let ancestors: Vec<_> = path.ancestors().skip(1).collect();
         for ancestor in ancestors.into_iter().rev() {
-            let meta = fs::symlink_metadata(ancestor)?;
-            let forbidden = if meta.mode() & STICKY != 0 {
-                0
-            } else {
-                SHARED_WRITE
-            };
-            require_safe(ancestor, &meta, forbidden)?;
+            require_safe(ancestor, &fs::symlink_metadata(ancestor)?, Rule::Ancestor)?;
         }
-        require_safe(&path, &fs::symlink_metadata(&path)?, SHARED_WRITE)?;
-    }
+        require_safe(&path, &fs::symlink_metadata(&path)?, Rule::Listed)?;
+        path
+    };
     Ok(path)
 }
 
@@ -632,7 +640,7 @@ fn close_segment(from: &Path, to: &Path) -> io::Result<()> {
 fn ensure_private_dir(path: &Path) -> io::Result<()> {
     create_dir(path)?;
     #[cfg(unix)]
-    require_safe(path, &fs::symlink_metadata(path)?, SHARED_ANY)?;
+    require_safe(path, &fs::symlink_metadata(path)?, Rule::Private)?;
     Ok(())
 }
 
@@ -649,7 +657,7 @@ fn create_dir(path: &Path) -> io::Result<()> {
 /// are left to `recover`.
 #[cfg(unix)]
 fn is_exposed(meta: &fs::Metadata) -> bool {
-    !meta.is_dir() && !is_safe(meta, SHARED_ANY)
+    !meta.is_dir() && !is_safe(meta, Rule::Private)
 }
 
 #[cfg(not(unix))]
@@ -657,34 +665,64 @@ fn is_exposed(_meta: &fs::Metadata) -> bool {
     false
 }
 
+/// What a spool path must satisfy on Unix. None may be a symlink.
 #[cfg(unix)]
-fn require_safe(path: &Path, meta: &fs::Metadata, forbidden: u32) -> io::Result<()> {
-    if is_safe(meta, forbidden) {
+#[derive(Clone, Copy)]
+enum Rule {
+    /// Signal directories, segment files and the lock file: owned by the
+    /// effective user, no access for group or other users.
+    Private,
+    /// The spool directory: owned by the effective user or root, not
+    /// writable by group or other users.
+    Listed,
+    /// A directory above the spool directory: as `Listed`, or sticky.
+    Ancestor,
+}
+
+#[cfg(unix)]
+fn require_safe(path: &Path, meta: &fs::Metadata, rule: Rule) -> io::Result<()> {
+    if is_safe(meta, rule) {
         return Ok(());
     }
-    let access = match forbidden {
-        SHARED_WRITE => ", and must not be writable by group or other users",
-        SHARED_ANY => ", and must not be accessible to group or other users",
-        _ => "",
+    let requirement = match rule {
+        Rule::Private => "be owned by this user and not be accessible to group or other users",
+        Rule::Listed => "belong to this user or root and not be writable by group or other users",
+        Rule::Ancestor => {
+            "belong to this user or root and not be writable by group or other users \
+             unless sticky"
+        }
     };
     Err(io::Error::new(
         io::ErrorKind::PermissionDenied,
         format!(
-            "spool path {} must belong to this user or root and must not be a symlink{access}",
+            "spool path {} must not be a symlink, and must {requirement}",
             path.display()
         ),
     ))
 }
 
-/// Not a symlink, owned by the effective user or root, and without any of
-/// the `forbidden` permission bits.
 #[cfg(unix)]
-fn is_safe(meta: &fs::Metadata, forbidden: u32) -> bool {
+fn is_safe(meta: &fs::Metadata, rule: Rule) -> bool {
+    const STICKY: u32 = 0o1000;
+    let mode = meta.mode();
+    let shared_write = mode & 0o022 != 0;
+    let allowed = match rule {
+        Rule::Private => is_user(meta) && mode & 0o077 == 0,
+        Rule::Listed => owned_by_user_or_root(meta) && !shared_write,
+        Rule::Ancestor => owned_by_user_or_root(meta) && (!shared_write || mode & STICKY != 0),
+    };
+    allowed && !meta.file_type().is_symlink()
+}
+
+#[cfg(unix)]
+fn is_user(meta: &fs::Metadata) -> bool {
     // SAFETY: geteuid has no preconditions and cannot fail.
-    let user = unsafe { libc::geteuid() };
-    !meta.file_type().is_symlink()
-        && (meta.uid() == user || meta.uid() == 0)
-        && meta.mode() & forbidden == 0
+    meta.uid() == unsafe { libc::geteuid() }
+}
+
+#[cfg(unix)]
+fn owned_by_user_or_root(meta: &fs::Metadata) -> bool {
+    meta.uid() == 0 || is_user(meta)
 }
 
 fn private_file_options() -> OpenOptions {
@@ -716,19 +754,26 @@ fn lock_dir(dir: &Path) -> io::Result<File> {
             "spool lock must be a regular file",
         ));
     }
+    // Anyone who can open the lock could hold it and keep the spool closed.
     #[cfg(unix)]
-    require_safe(&path, &meta, SHARED_WRITE)?;
-    match file.try_lock() {
-        Ok(()) => Ok(file),
-        Err(TryLockError::WouldBlock) => Err(io::Error::new(
-            io::ErrorKind::ResourceBusy,
-            format!(
-                "spool directory {} is in use by another Spool",
-                dir.display()
-            ),
-        )),
-        Err(TryLockError::Error(err)) => Err(err),
+    require_safe(&path, &meta, Rule::Private)?;
+    // A child process being spawned shares the lock until it starts its
+    // program, so a lock just released (by a Spool that was dropped) can
+    // look held for a moment. Retry briefly before giving up.
+    for _ in 0..LOCK_RETRIES {
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            Err(TryLockError::WouldBlock) => std::thread::sleep(LOCK_RETRY_DELAY),
+            Err(TryLockError::Error(err)) => return Err(err),
+        }
     }
+    Err(io::Error::new(
+        io::ErrorKind::ResourceBusy,
+        format!(
+            "spool directory {} is in use by another Spool",
+            dir.display()
+        ),
+    ))
 }
 
 fn seq_exhausted() -> io::Error {

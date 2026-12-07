@@ -17,9 +17,15 @@ use tokio::time::timeout;
 
 use crate::buffer::lock;
 
-/// Replay merges consecutive spooled batches of one signal into requests of
-/// up to this size.
-const REPLAY_BYTES: usize = 1024 * 1024;
+/// Why a batch goes to the spool.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Spill {
+    /// Its upload failed. Losing it now is a failed delivery, not a drop.
+    UploadFailed,
+    /// Held back from an unavailable endpoint and never sent. Losing it is a
+    /// drop.
+    HeldBack,
+}
 
 pub(crate) struct Spooler {
     /// `None` once an I/O error has turned the spool off.
@@ -41,8 +47,9 @@ impl Spooler {
                 let exposed = spool.exposed_segments();
                 if exposed > 0 {
                     eprintln!(
-                        "rolly-tokio: disk buffer: ignoring {exposed} segment file(s) that other \
-                         users could read or change; restrict them to this user and restart to replay them"
+                        "rolly-tokio: disk buffer: ignoring {exposed} segment file(s) that are not \
+                         regular files owned by this user with mode 0600; fix them and restart to \
+                         replay them"
                     );
                 }
                 Some(Arc::new(Self {
@@ -82,7 +89,7 @@ impl Spooler {
         signal: usize,
         body: Bytes,
         payloads: usize,
-        upload_failed: bool,
+        spill: Spill,
     ) -> bool {
         let items = u32::try_from(payloads).unwrap_or(u32::MAX);
         let oversized = self
@@ -104,21 +111,17 @@ impl Spooler {
                 }
             }
             // The write failed or the spool is off.
-            None if upload_failed => return false,
+            None if spill == Spill::UploadFailed => return false,
             None => {}
         }
         rolly::add_dropped_total(payloads as u64);
         false
     }
 
-    /// The oldest spooled batches of `signal` within the age limit, if any.
-    pub(crate) async fn read(
-        self: &Arc<Self>,
-        signal: usize,
-        one_at_a_time: bool,
-    ) -> Option<Chunk> {
-        let limit = if one_at_a_time { 0 } else { REPLAY_BYTES };
-        self.blocking(move |spool| spool.read(signal, limit))
+    /// The oldest spooled batches of `signal` within the age limit, merged
+    /// up to `max_bytes` (zero: exactly one), if any.
+    pub(crate) async fn read(self: &Arc<Self>, signal: usize, max_bytes: usize) -> Option<Chunk> {
+        self.blocking(move |spool| spool.read(signal, max_bytes))
             .await
             .flatten()
     }

@@ -508,6 +508,23 @@ fn refuses_exposed_signal_directories() {
 
 #[cfg(unix)]
 #[test]
+fn refuses_a_lock_file_others_can_open() {
+    let dir = TestDir::new("exposed-lock");
+    drop(Spool::open(dir.config()).unwrap());
+    // Others may list the spool directory, so a readable lock is one they
+    // could open and hold.
+    set_mode(&dir.0, 0o755);
+    let lock = dir.0.join(LOCK_FILE);
+    set_mode(&lock, 0o644);
+    assert_eq!(
+        Spool::open(dir.config()).unwrap_err().kind(),
+        io::ErrorKind::PermissionDenied
+    );
+    assert_eq!(mode(&lock), 0o644);
+}
+
+#[cfg(unix)]
+#[test]
 fn exposed_segments_are_left_unread_and_their_names_unused() {
     let dir = TestDir::new("exposed-segment");
     let mut spool = Spool::open(dir.config()).unwrap();
@@ -663,6 +680,21 @@ fn lock_allows_one_spool_per_directory() {
 
     drop(first);
     Spool::open(dir.config()).unwrap();
+}
+
+#[test]
+fn open_waits_briefly_for_a_lock_being_released() {
+    let dir = TestDir::new("lock-release");
+    drop(Spool::open(dir.config()).unwrap());
+    // Stands in for a child process that shares the lock while it starts.
+    let holder = File::open(dir.0.join(LOCK_FILE)).unwrap();
+    holder.try_lock().unwrap();
+    let release = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(20));
+        drop(holder);
+    });
+    Spool::open(dir.config()).unwrap();
+    release.join().unwrap();
 }
 
 #[test]

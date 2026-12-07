@@ -418,6 +418,8 @@ async fn oversized_degraded_batches_count_each_payload_once() {
     exporter.shutdown().await;
 }
 
+// Breaks a disk write by replacing a directory the spool has a file open in.
+#[cfg(unix)]
 #[tokio::test]
 async fn failed_disk_writes_count_as_drops_only_for_batches_never_sent() {
     use crate::test_http::{collector_asking_to_wait, TempDir};
@@ -533,41 +535,60 @@ async fn replay_keeps_spooled_data_the_collector_did_not_take() {
 }
 
 #[tokio::test]
-async fn rejected_merged_replay_falls_back_to_original_batches() {
-    use crate::test_http::{accept_request, TempDir, OK};
+async fn rejected_merged_replays_shrink_until_drained() {
+    use crate::test_http::{accept_request, reply, TempDir, OK};
     use tokio::io::AsyncWriteExt;
 
-    const TOO_LARGE: &[u8] =
-        b"HTTP/1.1 413 Payload Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-    const INVALID: &[u8] =
-        b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-    for (combined_reply, first_reply) in [(TOO_LARGE, OK), (INVALID, INVALID)] {
+    let too_large = reply("413 Payload Too Large", "", b"");
+    let invalid = reply("400 Bad Request", "", b"");
+    let unavailable = reply("503 Service Unavailable", "Retry-After: 1\r\n", b"");
+    let batches = |ids: &[u8]| -> Vec<u8> { ids.iter().flat_map(|&id| [id; 4]).collect() };
+    let scenarios: [&[(&[u8], &[u8])]; 2] = [
+        // The collector takes at most two batches per request.
+        &[(&[1, 2, 3, 4], &too_large), (&[1, 2], OK), (&[3, 4], OK)],
+        // Batch 1 is invalid: only it is deleted.
+        &[
+            (&[1, 2, 3, 4], &invalid),
+            (&[1, 2], &invalid),
+            (&[1], &invalid),
+            (&[2], OK),
+            (&[3], OK),
+            (&[4], OK),
+        ],
+    ];
+    for steps in scenarios {
         let dir = TempDir::new("split-replay");
-        // Two segments: [1] and [2] in one, [3] and [4] in the next.
-        for records in [[[1; 4], [2; 4]], [[3; 4], [4; 4]]] {
-            let mut spool = rolly::spool::Spool::open(SpoolConfig::new(dir.0.clone())).unwrap();
-            for record in records {
-                spool.append(TRACES, &record, 1).unwrap();
-            }
+        let mut spool = rolly::spool::Spool::open(SpoolConfig::new(dir.0.clone())).unwrap();
+        for id in 1..=4 {
+            spool.append(TRACES, &[id; 4], 1).unwrap();
         }
+        drop(spool);
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         let (config, limits) = spooling_exporter(&base, &dir.0);
         let exporter = Exporter::start_with_limits(config, limits).unwrap();
-
-        // Only the rejected batches go one per request.
-        for (expected, reply) in [
-            ([[1; 4], [2; 4]].concat(), combined_reply),
-            (vec![1; 4], first_reply),
-            (vec![2; 4], OK),
-            ([[3; 4], [4; 4]].concat(), OK),
-        ] {
+        for &(ids, answer) in steps {
             let (mut socket, (path, body)) = accept_request(&listener).await;
             assert_eq!(path, "/v1/traces");
-            assert_eq!(body, expected);
-            socket.write_all(reply).await.unwrap();
+            assert_eq!(body, batches(ids));
+            socket.write_all(answer).await.unwrap();
         }
+        // Wait for the last replay to finish.
+        exporter.flush().await;
+
+        // The next outage spools two batches...
+        exporter.send_traces(vec![5; 4]);
+        let (mut socket, (_, body)) = accept_request(&listener).await;
+        assert_eq!(body, batches(&[5]));
+        socket.write_all(&unavailable).await.unwrap();
+        exporter.flush().await;
+        exporter.send_traces(vec![6; 4]);
+        exporter.flush().await;
+        // ...which replay merged again, at the full size.
+        let (mut socket, (_, body)) = accept_request(&listener).await;
+        assert_eq!(body, batches(&[5, 6]));
+        socket.write_all(OK).await.unwrap();
         exporter.shutdown().await;
         assert!(spool_is_empty(&dir.0));
     }
