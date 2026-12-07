@@ -1,307 +1,79 @@
-# PRD: rolly v3 — Current State and Path to 1.0
+# rolly — Current State and Path to 1.0
 
-**Version:** 3.1
-**Date:** 2026-04-11
-**Status:** Active
-**Predecessor:** [prd-rolly-v2.md](prd-rolly-v2.md)
-**Repository:** [github.com/vectorian-rs/rolly](https://github.com/vectorian-rs/rolly)
-**License:** MIT
-**Current workspace version:** 0.16.0
+**Status:** Active direction; supersedes the release scope in the [v2 PRD](prd-rolly-v2.md).
+**Workspace version:** 0.16.0, with further changes under Unreleased in the [changelog](../../CHANGELOG.md).
+**License:** MIT.
 
----
+## Supported scope
 
-## 1. What rolly Is
+rolly is lightweight Rust observability built on `tracing`, with hand-written OTLP protobuf over HTTP. The workspace ships two crates at a shared version:
 
-rolly is a lightweight Rust observability library. Hand-rolled OTLP protobuf encoding over HTTP, built on `tracing`. 7 direct dependencies vs ~120 for the official OTel SDK, with 3x faster metrics hot path. Three crates in a workspace:
+| Crate | Responsibility |
+|-------|----------------|
+| `rolly` | Synchronous, runtime-agnostic core: protobuf encoding, tracing layer, metrics registry, trace IDs, USE collection, and the disk segment store. No async runtime or HTTP-client dependency. |
+| `rolly-tokio` | Tokio HTTP exporter, batching and delivery policy, periodic metrics, opt-in disk replay, initialization helpers, and lifecycle guards. Re-exports the core API. |
 
-- **`rolly`** — runtime-agnostic core. Encoding, metrics registry, tracing layer, trace ID generation. Zero runtime dependencies.
-- **`rolly-tokio`** — tokio transport. Batching HTTP exporter via reqwest, `TelemetryGuard`, convenience init functions.
-- **`rolly-monoio`** — monoio transport. Batching HTTP exporter via ureq on OS threads, cooperative shutdown.
+`rolly-monoio` is parked at 0.16 in [`rnd/rolly-monoio`](../../rnd/README.md). It is outside workspace builds, tests, dependency checks, and releases. Its existing crates.io publication remains available. Restoring it requires separate implementation and CI work; it does not block 1.0.
 
-All three share a single workspace version via `[workspace.dependencies]`.
+Runtime independence is a core boundary, not a promise to ship multiple runtime adapters. Framework middleware, request instrumentation, and trace-context propagation belong to applications/frameworks, not this workspace.
 
-## 2. Current State (0.15.0 released)
+## Architecture and ownership
 
-### 2.1 Release History
-
-| Version | Date | What shipped |
-|---------|------|-------------|
-| 0.11.0 | 2026-04-10 | `TelemetrySink` trait, `build_layer()`, tower removed |
-| 0.12.0 | 2026-04-10 | `rolly-tokio` created, exporter moved, core runtime-agnostic |
-| 0.13.0 | 2026-04-10 | `rolly-monoio` created, crossbeam channels, raw TCP |
-| 0.14.0 | 2026-04-10 | Monoio ureq transport, TLS support |
-| 0.15.0 | 2026-04-11 | OTel semantic fields, correctness hardening, CI pipeline |
-
-Earlier work (pre-0.11): formal verification (Kani 19 proofs, TLA+ 2 specs), fuzzing (3 targets), property-based testing (9 proptests), HashDoS fix, mutex contention fix.
-
-### 2.2 What 0.15.0 Delivered
-
-**Features:**
-- OTel semantic span fields: `otel.kind`, `otel.status_code`, `otel.status_message`
-- Auto-generated trace IDs for root spans (UUID v4 fallback)
-- `TelemetryGuard::shutdown()` async method for deterministic drain
-- `init_global_once` graceful handling of subscriber-already-set
-- Monoio: separate data/control channels, drain quota, `BatchState`/`BatchConfig`
-- Monoio: `max_pending_batches` config (bounded memory under slow collector)
-- Monoio: `max_concurrent_exports` config
-- Monoio: cooperative shutdown for background loops
-- Final metrics flush on shutdown (last interval no longer lost)
-- GitHub Actions CI pipeline (check, fmt, clippy, test)
-- E2E exemplar propagation test
-- Monoio init-time URL validation
-
-**Correctness fixes:**
-- Tokio `shutdown()` now waits for exporter loop (was fire-and-forget)
-- Tokio exporter: semaphore acquired before spawning (was unbounded JoinSet)
-- Tokio exporter: `BatchState`/`BatchConfig` refactor (parity with monoio)
-- Monoio flush/shutdown no longer starves under sustained load
-- `InFlightGuard` panic safety on monoio worker threads
-- Lock poisoning in metrics registry recovers instead of cascading panics
-- Non-finite histogram boundaries filtered; non-finite observations rejected
-- Counter u64→i64 clamped with `saturating_add`
-- Hash collision detection in metrics (attrs equality check)
-- Event parent context: uses `event.parent()` then `ctx.lookup_current()`
-- `otel.*` fields work via `record_debug` path (`%value`)
-- `scope_name` changed from `"pz-o11y"` to `"rolly"`
-- `eprintln!` prefix `"pz-o11y"` → `"rolly-tokio"` in tokio exporter
-- `max_concurrent_exports` clamped to >= 1 (both runtimes)
-
-## 3. Architecture
-
-### 3.1 Crate Structure
-
-```
-rolly/                              # Core — runtime-agnostic, fully sync
-├── src/
-│   ├── lib.rs                      # Public API: build_layer, collect_*, TelemetrySink, NullSink
-│   ├── otlp_layer.rs               # tracing Layer impl with OTel semantic field support
-│   ├── otlp_trace.rs               # Protobuf encoding for traces
-│   ├── otlp_log.rs                 # Protobuf encoding for logs
-│   ├── otlp_metrics.rs             # Protobuf encoding for metrics
-│   ├── proto.rs                    # Low-level protobuf wire encoding
-│   ├── metrics.rs                  # MetricsRegistry, Counter, Gauge, Histogram
-│   ├── trace_id.rs                 # Trace/span ID generation (BLAKE3 + UUID v4)
-│   ├── constants.rs                # Field/metric name constants (incl. otel.* fields)
-│   └── use_metrics.rs              # Linux /proc polling + UseMetricsState
-├── verification/
-│   ├── specs/                      # TLA+ specifications (exporter, metrics_registry)
-│   └── fuzz/                       # cargo-fuzz targets (hex, trace, log encoding)
-
-rolly-tokio/                        # Tokio transport
-├── src/
-│   ├── lib.rs                      # TokioExporter, init_global_once, TelemetryGuard, spawn_metrics_loop
-│   └── exporter.rs                 # BatchState/BatchConfig, bounded semaphore export
-
-rolly-monoio/                       # Monoio transport
-├── src/
-│   ├── lib.rs                      # MonoioExporter, init_global_once, TelemetryGuard
-│   └── exporter.rs                 # BatchState/BatchConfig, data/control channels, ureq on OS threads
-
-.github/workflows/ci.yml            # GitHub Actions: check, fmt, clippy, test
+```text
+Application owns tracing subscriber and shutdown
+  ├─ rolly::build_layer() + application/framework layers
+  │    └─ Arc<dyn TelemetrySink>
+  │         └─ rolly_tokio::TokioExporter → OTLP HTTP collector
+  ├─ rolly::MetricsRegistry → collection/encoding → transport
+  └─ optional USE polling and disk buffering
 ```
 
-### 3.2 Dependency Flow
+The public `TelemetrySink` contract is synchronous and must not block producers. It provides signal submission, not a runtime or lifecycle API. `NullSink` supports core-only/no-runtime use. Custom transports can implement the trait without adding runtime dependencies to the core.
 
-```
-Application (harrow, rie-worker, CLI tool)
-    │
-    ├── rolly-tokio (or rolly-monoio)     ← runtime-specific transport
-    │       │
-    │       └── rolly                      ← core: encoding, layers, metrics, trait
-    │
-    └── tracing-subscriber                 ← app owns the subscriber
-```
+Applications can use Tokio global-init helpers for convenience. Libraries and frameworks should expose/compose layers rather than install a global subscriber. `init_global_once` tolerates an already-installed subscriber by returning a no-op guard with a warning; it does not attach an OTLP layer to the existing subscriber.
 
-### 3.3 Key Dependencies
+Use explicit async `shutdown()` for deterministic draining of pending export attempts while the runtime is alive. Guard `Drop` is best effort, not an acknowledgment or durability guarantee.
 
-**rolly (core):** blake3, rand, tracing, tracing-subscriber, uuid. Zero runtime deps. libc on Linux only.
+## Metrics
 
-**rolly-tokio:** rolly, bytes, reqwest (rustls-tls), tokio (sync, time, rt, rt-multi-thread).
+- Counters, gauges, and explicit-boundary histograms aggregate in a synchronous registry. Histogram upper bounds are inclusive.
+- Units are instrument metadata. Values and bucket boundaries are not converted.
+- Cumulative start timestamps belong to the registry; restarting export does not reset them.
+- The global registry can capture exemplars from active sampled rolly spans. App-owned registries disable capture by default; `MetricsRegistry::with_exemplars()` opts in.
+- `rolly_tokio::start_metrics` exports an app-owned registry independently of the tracing subscriber. Its default interval is 60 seconds.
+- Linux USE polling records CPU utilization and memory usage as registry-backed gauges, not metric-shaped log events. Scheduling belongs to the runtime/application.
 
-**rolly-monoio:** rolly, bytes, crossbeam-channel, monoio, ureq, tracing-subscriber.
+## Tokio delivery contract
 
-## 4. The Subscriber Ownership Problem
+The [README](../../README.md#tokio-export-limits-and-delivery) is the detailed configuration and operating guide. The design constraints are:
 
-### 4.1 The Rule
+- Non-blocking producers and byte-bounded buffering, including live uploads. Under pressure, queued payloads are evicted and counted. `ExporterLimits::max_buffered_bytes` replaces the removed `ExporterConfig::channel_capacity`.
+- Periodic cumulative metrics retain an in-flight snapshot and the newest pending snapshot rather than accumulating stale snapshots.
+- Uploads have an overall deadline. Retries are restricted to selected transient failures, with jittered backoff and bounded `Retry-After` handling. Redirects are disabled.
+- An HTTP 200 must be interpreted as an OTLP acknowledgment. Partial rejection, collector warnings, and malformed/truncated/oversized acknowledgments are not treated as ordinary full success or blindly retried.
+- Diagnostics must not expose endpoint credentials or collector-provided text.
 
-Libraries and frameworks must never set the global tracing subscriber. That is the application's responsibility. Libraries provide `Layer`s; the application composes them.
+### Optional disk buffering
 
-### 4.2 What Happened
+`ExporterLimits::disk` enables a size- and age-bounded spool. Signals are tracked independently; unavailable endpoints are probed by replay, and stored batches are replayed oldest first. Replay adapts merged request sizes when necessary. Cumulative metrics snapshots are not spooled, and the standalone metrics exporter ignores `disk`.
 
-harrow's `.o11y()` convenience method calls `rolly_tokio::init_global_once()`, which sets the global subscriber. When rie-worker initializes its own `tracing_subscriber::fmt()` before calling `.o11y()`, the second subscriber installation panics.
+This is bounded outage buffering, not lossless delivery: retention evicts old data, writes are not fsynced, disk failures can disable the spool, and uncertain delivery/restarts can duplicate batches. Delivery is at-least-once at best. Use one directory per exporter process. Symlinks/reparse points are refused; Unix ownership and permissions are checked. See the [operating guide](../../README.md#tokio-disk-buffer-opt-in) for permissions, container setup, drop accounting, and recovery details.
 
-### 4.3 Fixes Applied
+## Verification and dependencies
 
-**In rolly (0.15.0):** `init_global_once` catches `SubscriberAlreadySet` and returns a no-op guard with a warning. Safety net only — when this triggers, the rolly OTLP layer is not installed, so no traces/logs are exported.
+Keep generated OpenTelemetry/prost messages as test references, not runtime encoding dependencies. Keep runtime feature selection narrow; dependency additions should justify their cost. The core's runtime independence does not mean it has no filesystem or platform-specific dependencies.
 
-**Recommended in harrow:** Split `.o11y()` into `.o11y(config)` (full setup) and `.o11y_middleware(config)` (middleware + state only). `.o11y()` calls `.o11y_middleware()` internally.
+Verification combines wire-compatibility and acknowledgment-parser tests, property tests, fuzz targets, Kani harnesses, and TLA+ models. These have different scopes: model checking proves bounded properties of a model, not end-to-end delivery guarantees for the current exporter. See [`rolly/verification`](../../rolly/verification/README.md) for proof/model commands and limitations.
 
-## 5. Design Details
+CI checks the workspace, formatting, Clippy, tests, wire compatibility, a collector round trip, Windows spool behavior, and dependency policy. Fuzzing and formal-model tooling are separate verification activities, not all continuously run by workspace CI. The declared minimum Rust version is 1.89; stable-toolchain CI alone does not verify that minimum.
 
-### 5.1 TelemetrySink Trait
+## Path to 1.0
 
-```rust
-pub trait TelemetrySink: Send + Sync + 'static {
-    fn send_traces(&self, data: Vec<u8>);
-    fn send_logs(&self, data: Vec<u8>);
-    fn send_metrics(&self, data: Vec<u8>);
-}
-```
+[#43](https://github.com/vectorian-rs/rolly/issues/43) is the release checklist; [#1](https://github.com/vectorian-rs/rolly/issues/1) tracks broader readiness. Do not equate implemented functionality with a completed release gate.
 
-Intentionally minimal. No async methods, no flush, no shutdown. Implementations must be non-blocking.
+1. Audit and stabilize the supported public API, defaults, errors, lifecycle, and delivery contract.
+2. Verify the final changes on supported platforms and the minimum Rust version, including overload, acknowledgment parsing, shutdown, spool recovery, and downstream Tokio integration.
+3. Finalize migration notes for breaking changes since 0.16 and keep examples aligned with the actual API.
+4. Set the shared version and exact internal dependency to 1.0.0, verify packages, publish `rolly` first and `rolly-tokio` second, then verify clean downstream consumption.
 
-### 5.2 OtlpLayer — OTel Semantic Fields
-
-| tracing field | OTLP field | Values | Default |
-|---------------|-----------|--------|---------|
-| `otel.kind` | `SpanKind` | server, client, producer, consumer, internal | Internal |
-| `otel.status_code` | `StatusCode` | ok, error, unset | Unset |
-| `otel.status_message` | `SpanStatus.message` | any string | None |
-
-These work via both `record_str` and `record_debug` paths (shared `record_field()` helper). They are consumed by the layer and do not appear as span attributes.
-
-### 5.3 Trace ID Resolution
-
-1. **Parent inheritance** — child spans always use parent's trace ID
-2. **Explicit `trace_id` field** — 32-char hex string on the span
-3. **Random generation** — root spans without `trace_id` get UUID v4
-
-### 5.4 Event Parent Resolution
-
-`on_event` uses `event.parent()` first (explicit parent), then falls back to `ctx.lookup_current()` (thread-local current span). This correctly handles `tracing::info!(parent: &span, ...)` cross-thread events.
-
-### 5.5 Metrics Safety
-
-- **Lock poisoning**: all `RwLock`/`Mutex` acquisitions recover via `unwrap_or_else(|p| p.into_inner())` — observability never crashes the application
-- **Hash collisions**: `attrs_match()` verifies attribute equality after hash lookup; collisions are silently dropped, not merged
-- **Counter overflow**: `u64` input clamped to `i64::MAX`, accumulator uses `saturating_add`
-- **NaN/Infinity**: non-finite histogram boundaries filtered at construction; non-finite observations rejected in `observe()`
-- **Cardinality**: per-metric limits with once-per-metric overflow warning
-
-### 5.6 TelemetryGuard
-
-Both runtime crates provide `TelemetryGuard` with:
-- **`Drop`**: best-effort flush (background tasks aborted/signaled first, final metrics collected)
-- **`async fn shutdown(self)`**: deterministic drain with ack from exporter loop
-- **Final metrics flush**: `collect_and_encode_metrics` called before exporter shutdown so the last interval is not lost
-
-### 5.7 Exporter Architecture (both runtimes)
-
-Both exporters use the same `BatchState`/`BatchConfig` pattern:
-
-```rust
-struct BatchConfig {
-    traces_url: Option<String>,
-    logs_url: Option<String>,
-    metrics_url: Option<String>,
-    batch_size: usize,
-    // monoio also has: max_pending_batches
-}
-
-struct BatchState {
-    traces: Vec<Bytes>,
-    logs: Vec<Bytes>,
-    metrics: Vec<Bytes>,
-    // tokio: JoinSet<()>
-    // monoio: VecDeque<PendingPost>
-}
-```
-
-Methods: `collect()`, `flush_all()`, `drain()` (tokio) / `drain_from()` (monoio).
-
-**Tokio**: semaphore permit acquired *before* spawning (`try_acquire_owned`) — prevents unbounded JoinSet growth. Batches left for next flush cycle when all permits busy.
-
-**Monoio**: data/control channel separation, `DRAIN_QUOTA` (1024) per iteration to prevent flush starvation, `max_pending_batches` (default 32) for memory bounding, `InFlightGuard` for panic-safe worker thread cleanup.
-
-### 5.8 ExporterConfig
-
-```rust
-pub struct ExporterConfig {
-    pub traces_url: Option<String>,
-    pub logs_url: Option<String>,
-    pub metrics_url: Option<String>,
-    pub channel_capacity: usize,          // default: 1024
-    pub batch_size: usize,                // default: 512
-    pub flush_interval: Duration,         // default: 1s
-    pub max_concurrent_exports: usize,    // default: 4 (clamped >= 1)
-    pub max_pending_batches: usize,       // default: 32 (monoio only)
-    pub backpressure_strategy: BackpressureStrategy,
-}
-```
-
-### 5.9 Error Types
-
-**rolly-tokio `InitError`**: `SubscriberAlreadySet` | `Exporter(StartError)` — tokio's `Exporter::start()` returns `Result`.
-
-**rolly-monoio `InitError`**: `SubscriberAlreadySet` only — monoio's `Exporter::start()` is infallible (URL validation deferred to POST time with init-time warning). Both are `#[non_exhaustive]`.
-
-## 6. What's Preserved from v1
-
-- **Hand-rolled protobuf** — zero code generation, proven wire-compatible (19 Kani proofs + prost/opentelemetry-proto roundtrip tests)
-- **Metrics registry** — std::sync only, cardinality limits, exemplar capture, collision-safe
-- **Deterministic trace IDs** — BLAKE3 from request ID when provided, UUID v4 fallback
-- **Sampling** — deterministic, trace-ID-based, inherited from parent spans
-- **Backpressure** — drop-newest, non-blocking `try_send` with bounded export queues
-- **Batching** — 512-item batches, 1s flush, 4 concurrent workers
-
-## 7. What Remains Before 1.0
-
-### 7.1 Done (0.15.0–0.16.0)
-
-- [x] `trace_id` attribute duplication — removed, matches OTel SDK behavior
-- [x] Scope name/version configurable via `OtlpLayerConfig` and `LayerConfig`
-- [x] Span events — events inside spans appear in OTLP span timeline + standalone log records
-- [x] Span links — declared non-goal for 1.0
-- [x] README — rewritten with all three crates, OTel field semantics
-- [x] API audit — Debug/Clone derives, Default impls, config validation, histogram OTel semantics
-- [x] USE metrics — converted from tracing events to registry-backed Gauges
-- [x] Histogram boundary semantics — fixed to OTel inclusive upper bound
-- [x] Root event parenting — `event.is_root()` respected
-- [x] Config validation — zero intervals/capacities rejected or clamped (both runtimes)
-
-### 7.2 Pre-1.0 Gate
-
-- [ ] **Block backpressure strategy** — `BackpressureStrategy::Block` with configurable timeout (or declare non-goal)
-- [ ] **Downstream verification** — verify harrow + rie-worker + harrow-monoio work with final API
-- [ ] **Publish 0.15.0 + 0.16.0 to crates.io**
-
-### 7.3 Non-Goals for 1.0
-
-- gRPC transport (HTTP POST is simpler and sufficient)
-- Multi-runtime within a single process
-- Span links
-- Changing the protobuf encoding
-- Changing the metrics registry internals
-
-## 8. Version Strategy
-
-All crates share a single workspace version via `[workspace.dependencies]`.
-
-| Version | What ships |
-|---------|-----------|
-| 0.15.0 | **Shipped.** OTel semantic fields, correctness hardening, CI pipeline, span events, README rewrite |
-| 0.16.0 | **Shipped.** USE metrics as real gauges, OTel histogram semantics, config validation, event parenting fix |
-| 1.0.0 | Stable API. All three crates published together. |
-
-## 9. Risks
-
-| Risk | Mitigation |
-|------|------------|
-| `init_global_once` no-op guard silently disables telemetry | Warning is logged. `build_layer()` is the recommended path for frameworks. |
-| Only `Drop` backpressure — no guaranteed delivery option | Acceptable for observability use case. Block strategy deferred. |
-| Manual protobuf correctness burden | 19 Kani proofs + wire-compat tests + 3 fuzz targets. |
-| No visible CI pipeline | **Fixed** — GitHub Actions added in 0.15.0. |
-| Monoio deferred URL validation | **Mitigated** — init-time warning added in 0.15.0. |
-
-## 10. Verification
-
-| Category | Count | Location |
-|----------|-------|----------|
-| Kani proof harnesses | 19 | `proto.rs` (11), `metrics.rs` (4), `otlp_layer.rs` (3), `trace_id.rs` (1) |
-| TLA+ specifications | 2 | `verification/specs/` (exporter, metrics_registry) |
-| cargo-fuzz targets | 3 | `verification/fuzz/` (hex, trace, log encoding) |
-| Proptests | 9 | Across core modules |
-| Unit tests | 120+ | `rolly` core |
-| Integration tests | 30+ | `rolly-tokio` (18 lib + e2e + shutdown + exemplar), `rolly-monoio` (7 e2e + 5 lib) |
-| Wire-compat tests | Yes | rolly encodes → prost/opentelemetry-proto decodes |
-| CI pipeline | Yes | `.github/workflows/ci.yml` |
+Do not publish the parked monoio crate in this release. Adding a blocking producer strategy, restoring monoio, adding gRPC, and restoring Tower middleware are not 1.0 requirements. Span links remain outside the current 1.0 scope. Internal source-layout work must preserve public import paths and stay separate from behavior changes.

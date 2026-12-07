@@ -1,5 +1,7 @@
 # How We Made rolly 3x Faster Than OpenTelemetry SDK
 
+> **Historical article (pre-0.9 work).** Measurements, snippets, file paths, dependency counts, and verification claims below describe that snapshot, not the current release. In particular, the current registry adds collision checks and app-owned exemplar opt-in beyond the illustrated hot path, the Tokio buffer is byte-bounded rather than a bounded data channel, Tower middleware was removed, and fuzz/model checks are not all run by workspace CI. See the [current direction](prds/prd-rolly-v3.md), [usage guide](../README.md), and [benchmark methodology](benchmark-methodology.md) for supported APIs and measurement commands.
+
 A chronicle of profiling, bottleneck hunting, and surgical optimization on the metrics hot path — plus how we verified correctness with formal methods before shipping v0.9.0.
 
 ## The Starting Point

@@ -2,11 +2,11 @@
 
 **Version:** 1.0
 **Date:** 2026-03-07
-**Status:** Active
+**Status:** Historical — superseded by the [current direction](prd-rolly-v3.md).
 **Target Scale:** 2 Billion+ HTTP requests / month (~770+ req/s sustained)
 **Repository:** [github.com/l1x/rolly](https://github.com/l1x/rolly)
 **crates.io:** [crates.io/crates/rolly](https://crates.io/crates/rolly)
-**License:** MIT OR Apache-2.0
+**License at time of writing:** MIT OR Apache-2.0 (the repository is now MIT).
 
 ---
 

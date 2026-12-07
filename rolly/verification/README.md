@@ -2,6 +2,8 @@
 
 Formal verification, fuzz testing, and property-based testing for rolly.
 
+Run the commands below from `rolly/` unless a section changes directory. These artifacts cover bounded properties, not all behavior of the current implementation. In particular, `specs/exporter.tla` models the earlier channel-based exporter, not the current byte-budgeted Tokio buffer or disk replay. Fuzzing, Kani, and TLA+ checks are separate from the workspace CI jobs; do not infer that every change has been checked by all three.
+
 ## Overview
 
 | Tool | What it verifies | Artifacts |
@@ -19,7 +21,7 @@ Formal models proving safety and liveness properties of rolly's concurrency prot
 
 | File | What it models | Source |
 |------|---------------|--------|
-| `specs/exporter.tla` | Bounded MPSC channel, batching, semaphore-bounded exports, flush/shutdown | `src/exporter.rs` |
+| `specs/exporter.tla` | Historical bounded MPSC channel, batching, semaphore-bounded exports, flush/shutdown | Earlier exporter design; current transport is in `../rolly-tokio/src/exporter.rs` |
 | `specs/metrics_registry.tla` | RwLock + per-instrument Mutex hierarchy, concurrent reads/writes/collect | `src/metrics.rs` |
 
 ### Properties verified

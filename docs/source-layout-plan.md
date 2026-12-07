@@ -1,6 +1,6 @@
 # Source layout refactor plan
 
-Make rolly easier to navigate for contributors and coding agents. Keep the existing crate boundaries and Rust module convention; split files by responsibility, not by line count. This document proposes changes only. Start implementation after the disk-spool stack ([#51](https://github.com/vectorian-rs/rolly/pull/51)) lands.
+Make rolly easier to navigate for contributors and coding agents. Keep the existing crate boundaries and Rust module convention; split files by responsibility, not by line count. This document proposes changes, not completed moves. The disk-spool stack ([#51](https://github.com/vectorian-rs/rolly/pull/51)) has landed; test extraction is tracked in [#56](https://github.com/vectorian-rs/rolly/pull/56).
 
 ## Conventions
 
