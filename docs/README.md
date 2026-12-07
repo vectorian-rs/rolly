@@ -1,0 +1,18 @@
+# Documentation
+
+## Current guidance
+
+- [Project README](../README.md): supported crates, setup examples, metrics, and Tokio delivery/disk-buffer semantics.
+- [Current state and path to 1.0](prds/prd-rolly-v3.md): supported scope, architecture, and release gates.
+- [Benchmark methodology](benchmark-methodology.md): benchmark targets, reproducibility, and interpreting committed results.
+- [Source layout plan](source-layout-plan.md): proposed internal refactoring, not a description of completed work.
+
+The supported workspace is `rolly` + `rolly-tokio`, sharing one version. `rolly-monoio` is [parked outside the workspace](../rnd/README.md); it is not built, tested, or released with these crates. The runtime-agnostic core does not imply a supported transport for every runtime.
+
+## Historical material
+
+- [v1 PRD](prds/prd-rolly-v1.md) and [v2 PRD](prds/prd-rolly-v2.md) preserve earlier designs. Their APIs, release plans, dependency counts, and platform assumptions are not current guidance.
+- [Optimization article](article.md) records the pre-0.9 metrics work. Code snippets and performance claims describe that snapshot, not the current release.
+- `benchmarks/` contains recorded measurements and generated profiling images. `illustration/performance.svg`, `allocation-scaling.svg`, and `verification-coverage.svg` are snapshots, not continuously regenerated guarantees. `signals-and-architecture.svg` depicts the historical 0.9 design; `architecture.svg` is an example deployment, not a required backend topology.
+
+Preserve historical measurements rather than relabeling them as current. A new performance claim needs a fresh run with the commit, toolchain, hardware, feature flags, and workload recorded.
