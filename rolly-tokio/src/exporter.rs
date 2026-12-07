@@ -10,7 +10,7 @@ use tokio::time::Instant;
 
 use crate::buffer::{lock, Buffer, Reservation, PAYLOAD_OVERHEAD};
 use crate::delivery::{self, Outcome};
-use crate::spooler::Spooler;
+use crate::spooler::{AppendOutcome, Spooler};
 pub use rolly::BackpressureStrategy;
 
 /// Messages exposed by the test/benchmark exporter.
@@ -683,9 +683,7 @@ impl Worker {
             // The endpoint looks unavailable: spool without trying it.
             self.jobs.spawn(async move {
                 let _reservation = reservation;
-                if !spool.append(signal, body, payloads).await {
-                    rolly::add_dropped_total(payloads as u64);
-                }
+                spool.append(signal, body, payloads).await;
                 Report {
                     signal,
                     collector: Collector::Unknown,
@@ -701,7 +699,9 @@ impl Worker {
             let url = uploader.urls[endpoint].as_deref().unwrap();
             let (outcome, retry_after) = uploader.upload(url, body.clone()).await;
             let kept = match spool {
-                Some(spool) if outcome.spillable() => spool.append(signal, body, payloads).await,
+                Some(spool) if outcome.spillable() => {
+                    spool.append(signal, body, payloads).await == AppendOutcome::Stored
+                }
                 _ => false,
             };
             if outcome != Outcome::Delivered {
@@ -1182,6 +1182,53 @@ mod tests {
         assert_eq!(request, ("/v1/traces".into(), [[1; 4], [2; 4]].concat()));
         exporter.shutdown().await;
         assert!(spool_is_empty(&dir.0));
+    }
+
+    #[tokio::test]
+    async fn oversized_degraded_batches_count_each_payload_once() {
+        use crate::test_http::{collector, TempDir};
+
+        // Isolate this assertion from other tests updating the global counter.
+        const CHILD: &str = "ROLLY_TOKIO_SPOOL_DROP_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "exporter::tests::oversized_degraded_batches_count_each_payload_once",
+                    "--exact",
+                ])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        let dir = TempDir::new("oversized-degraded");
+        let collector = collector("503 Service Unavailable").await;
+        let (mut config, mut limits) = spooling_exporter(&collector.base, &dir.0);
+        config.batch_size = 2;
+        limits.disk.as_mut().unwrap().max_bytes = 32;
+        let exporter = Exporter::start_with_limits(config, limits).unwrap();
+
+        // Establish an outage with a small batch that fits on disk.
+        exporter.send_traces(vec![1; 4]);
+        exporter.flush().await;
+        let attempts = collector.attempts.load(Ordering::SeqCst);
+        assert!(attempts > 0);
+        let before = rolly::telemetry_dropped_total();
+
+        // These form one batch too large to spool and are not sent over HTTP.
+        exporter.send_traces(vec![2; 32]);
+        exporter.send_traces(vec![3; 32]);
+        exporter.flush().await;
+        assert_eq!(collector.attempts.load(Ordering::SeqCst), attempts);
+        assert_eq!(rolly::telemetry_dropped_total() - before, 2);
+        exporter.shutdown().await;
     }
 
     #[tokio::test]

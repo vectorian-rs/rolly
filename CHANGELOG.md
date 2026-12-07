@@ -27,6 +27,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Breaking:** `MetricsExportConfig::start_time` is removed. Cumulative points use the registry's creation time as `start_time_unix_nano`.
 
 ### Fixed
+- Disk replay falls back to original batches if a merged request is rejected. Unix spool files are private by default, and oversized spooled batches count each dropped payload once.
 - A panicking metrics upload no longer stops metrics export for the rest of the process.
 - Metrics collection recovers from a poisoned lock instead of panicking, including in `TelemetryGuard::drop`.
 - Very large metrics or USE intervals (such as `Duration::MAX`) no longer panic.

@@ -21,6 +21,13 @@ use crate::buffer::lock;
 /// up to this size.
 const REPLAY_BYTES: usize = 1024 * 1024;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AppendOutcome {
+    Stored,
+    Oversized,
+    Failed,
+}
+
 pub(crate) struct Spooler {
     /// `None` once an I/O error has turned the spool off.
     spool: Mutex<Option<Spool>>,
@@ -30,7 +37,8 @@ pub(crate) struct Spooler {
     has_data: [AtomicBool; 3],
     /// Longest wait for one disk operation.
     timeout: Duration,
-    warned: [AtomicBool; 4],
+    warned: [AtomicBool; 3],
+    warned_oversized: AtomicBool,
 }
 
 impl Spooler {
@@ -42,6 +50,7 @@ impl Spooler {
                 on: AtomicBool::new(true),
                 timeout: limit,
                 warned: Default::default(),
+                warned_oversized: AtomicBool::new(false),
             })),
             Ok(Ok(Err(error))) => {
                 eprintln!("rolly-tokio: disk buffer disabled: {error}");
@@ -60,20 +69,38 @@ impl Spooler {
         self.on.load(Ordering::Relaxed) && self.has_data[signal].load(Ordering::Relaxed)
     }
 
-    /// Append one batch of `payloads` payloads. Returns whether it was stored.
+    /// Append one batch, counting its payloads once if it could not be stored.
     pub(crate) async fn append(
         self: &Arc<Self>,
         signal: usize,
         body: Bytes,
         payloads: usize,
-    ) -> bool {
+    ) -> AppendOutcome {
         let items = u32::try_from(payloads).unwrap_or(u32::MAX);
-        self.blocking(move |spool| {
-            let discards = spool.append(signal, &body, items)?;
-            Ok((discards.oversized == 0, discards))
-        })
-        .await
-        .unwrap_or(false)
+        let outcome = self
+            .blocking(move |spool| {
+                let mut discards = spool.append(signal, &body, items)?;
+                // Account for the incoming batch below, not in the blocking task.
+                // That task may finish later even after we have timed out.
+                let outcome = if std::mem::take(&mut discards.oversized) > 0 {
+                    AppendOutcome::Oversized
+                } else {
+                    AppendOutcome::Stored
+                };
+                Ok((outcome, discards))
+            })
+            .await
+            .unwrap_or(AppendOutcome::Failed);
+
+        if outcome != AppendOutcome::Stored {
+            rolly::add_dropped_total(payloads as u64);
+            if outcome == AppendOutcome::Oversized
+                && !self.warned_oversized.swap(true, Ordering::Relaxed)
+            {
+                eprintln!("rolly-tokio: a batch is larger than the disk buffer's max_bytes; dropping it (counted by telemetry_dropped_total)");
+            }
+        }
+        outcome
     }
 
     /// The oldest spooled batches of `signal` within the age limit, if any.
@@ -144,10 +171,6 @@ impl Spooler {
             (
                 discards.full,
                 "disk buffer full; deleting the oldest spooled telemetry",
-            ),
-            (
-                discards.oversized,
-                "a batch is larger than the disk buffer's max_bytes; dropping it",
             ),
             (
                 discards.expired,
