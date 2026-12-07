@@ -65,7 +65,7 @@ Keep generated OpenTelemetry/prost messages as test references, not runtime enco
 
 Verification combines wire-compatibility and acknowledgment-parser tests, property tests, fuzz targets, Kani harnesses, and TLA+ models. These have different scopes: model checking proves bounded properties of a model, not end-to-end delivery guarantees for the current exporter. See [`rolly/verification`](../../rolly/verification/README.md) for proof/model commands and limitations.
 
-CI checks the workspace, formatting, Clippy, tests, wire compatibility, a collector round trip, Windows spool behavior, and dependency policy. Fuzzing and formal-model tooling are separate verification activities, not all continuously run by workspace CI. The declared minimum Rust version is 1.89; stable-toolchain CI alone does not verify that minimum.
+CI checks the workspace, formatting, Clippy, tests, wire compatibility, a collector round trip, Windows spool behavior, and dependency policy. Fuzzing and formal-model tooling are separate verification activities, not all continuously run by workspace CI. The Rust baseline is **1.99.1** for the workspace minimum, development toolchain, and CI. The companion [toolchain update (#58)](https://github.com/vectorian-rs/rolly/pull/58) pins that version; do not lower the baseline to the earlier 1.89 spool requirement.
 
 ## Path to 1.0
 
