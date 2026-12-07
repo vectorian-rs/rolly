@@ -15,7 +15,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `rolly::add_dropped_total` adds to the drop counter in one step.
 
 ### Changed
-- Requires Rust 1.89 or newer (`std::fs::File::try_lock` guards the spool directory), now declared as `rust-version`.
+- Requires Rust 1.99.1 or newer, declared as the workspace `rust-version`. Development and CI use the pinned 1.99.1 toolchain.
 - `rolly-tokio` requires Tokio 1.41 or newer.
 - Tokio keeps traces, logs and caller-supplied metrics in one byte budget (default 8 MiB; each payload costs its size plus 64 bytes) covering queued payloads and uploads in flight. When full, the oldest queued payloads are dropped and the first drop prints a warning. Uploads in flight use at most half the budget. Built-in cumulative metrics keep one in-flight snapshot and only the newest pending snapshot.
 - **Breaking:** `ExporterConfig::channel_capacity` is removed; `ExporterLimits::max_buffered_bytes` is the memory limit.
