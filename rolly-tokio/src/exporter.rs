@@ -83,7 +83,7 @@ pub struct Exporter {
 
 #[derive(Clone)]
 enum Transport {
-    Http(mpsc::UnboundedSender<Command>, Arc<Shared>),
+    Http(mpsc::Sender<Command>, Arc<Shared>),
     #[cfg(any(test, feature = "_bench"))]
     Test(mpsc::Sender<ExportMessage>),
 }
@@ -123,6 +123,9 @@ impl Drop for SnapshotHold {
 }
 
 type Ack = oneshot::Sender<()>;
+
+// Control callers may wait for a slot, but no telemetry producer uses this queue.
+const CONTROL_CAPACITY: usize = 8;
 
 enum Command {
     Flush(Ack),
@@ -179,7 +182,7 @@ impl Exporter {
             wake: Notify::new(),
             full: AtomicBool::new(false),
         });
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (tx, rx) = mpsc::channel(CONTROL_CAPACITY);
         let worker = Worker {
             client,
             urls,
@@ -266,6 +269,7 @@ impl Exporter {
     /// Wait for pending uploads to finish attempting delivery.
     /// Failures and partial rejections are reported to stderr. A flush whose
     /// caller stops waiting before the exporter gets to it is skipped.
+    /// Waits for control queue capacity if other requests are pending.
     pub async fn flush(&self) {
         self.control(false).await;
     }
@@ -284,6 +288,7 @@ impl Exporter {
                 } else {
                     Command::Flush(done)
                 })
+                .await
                 .is_ok(),
             #[cfg(any(test, feature = "_bench"))]
             Transport::Test(tx) => tx
@@ -434,7 +439,7 @@ impl Drop for Worker {
 }
 
 impl Worker {
-    async fn run(mut self, mut rx: mpsc::UnboundedReceiver<Command>, flush_interval: Duration) {
+    async fn run(mut self, mut rx: mpsc::Receiver<Command>, flush_interval: Duration) {
         let shared = self.shared.clone();
         let mut interval = tokio::time::interval(flush_interval);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -840,14 +845,28 @@ mod tests {
         let (mut stalled, request) = accept_request(&listener).await;
         assert_eq!(request, ("/v1/traces".into(), vec![1; 4]));
 
-        // Flushes queued behind it give up too; draining for them would send
-        // the new payload.
+        // Start more flushes than the queue can hold while the worker is
+        // stalled. Poll each once and cancel it, as a timeout would.
+        use std::{
+            future::{poll_fn, Future},
+            task::Poll,
+        };
         exporter.send_traces(vec![2; 4]);
-        for _ in 0..3 {
-            assert!(timeout(Duration::from_millis(10), exporter.flush())
-                .await
-                .is_err());
+        let Transport::Http(tx, _) = &exporter.transport else {
+            unreachable!()
+        };
+        for n in 1..=CONTROL_CAPACITY + 4 {
+            {
+                let mut flush = std::pin::pin!(exporter.flush());
+                poll_fn(|cx| {
+                    assert!(flush.as_mut().poll(cx).is_pending());
+                    Poll::Ready(())
+                })
+                .await;
+            }
+            assert_eq!(tx.capacity(), CONTROL_CAPACITY.saturating_sub(n));
         }
+        // Draining for any of the abandoned commands would send the new payload.
         stalled.write_all(OK).await.unwrap();
         assert!(
             timeout(Duration::from_millis(300), listener.accept())
