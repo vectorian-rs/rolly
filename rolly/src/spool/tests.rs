@@ -536,7 +536,7 @@ fn exposed_segments_are_left_unread_and_their_names_unused() {
     set_mode(&exposed, 0o644);
 
     let mut spool = Spool::open(dir.config()).unwrap();
-    assert_eq!(spool.exposed_segments(), 1);
+    assert_eq!(spool.skipped_segments(), 1);
     assert!(!spool.has_data(TRACES));
     assert!(spool.has_data(LOGS));
     spool.append(TRACES, b"new", 1).unwrap();
@@ -549,7 +549,22 @@ fn exposed_segments_are_left_unread_and_their_names_unused() {
     assert_eq!(mode(&exposed), 0o644);
 }
 
-#[cfg(unix)]
+/// Point `link` at the directory `target`: a symlink on Unix, a junction
+/// on Windows, which needs no privileges.
+#[cfg(any(unix, windows))]
+fn link_dir(target: &Path, link: &Path) {
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(target, link).unwrap();
+    #[cfg(windows)]
+    assert!(std::process::Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .args([link, target])
+        .status()
+        .unwrap()
+        .success());
+}
+
+#[cfg(any(unix, windows))]
 #[test]
 fn refuses_a_symlinked_spool_directory() {
     let dir = TestDir::new("symlinked-root");
@@ -557,7 +572,7 @@ fn refuses_a_symlinked_spool_directory() {
     let target = dir.0.join("target");
     let link = dir.0.join("link");
     fs::create_dir(&target).unwrap();
-    std::os::unix::fs::symlink(&target, &link).unwrap();
+    link_dir(&target, &link);
 
     for path in [link.clone(), link.join(""), link.join(".")] {
         assert_eq!(
@@ -568,7 +583,7 @@ fn refuses_a_symlinked_spool_directory() {
     assert_eq!(fs::read_dir(&target).unwrap().count(), 0);
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[test]
 fn refuses_a_symlinked_ancestor_before_creating_directories() {
     let dir = TestDir::new("symlinked-ancestor");
@@ -576,10 +591,10 @@ fn refuses_a_symlinked_ancestor_before_creating_directories() {
     let target = dir.0.join("target");
     let link = dir.0.join("link");
     fs::create_dir(&target).unwrap();
-    std::os::unix::fs::symlink(&target, &link).unwrap();
+    link_dir(&target, &link);
 
     assert_eq!(
-        Spool::open(SpoolConfig::new(link.join("missing/spool")))
+        Spool::open(SpoolConfig::new(link.join("missing").join("spool")))
             .unwrap_err()
             .kind(),
         io::ErrorKind::PermissionDenied
@@ -617,7 +632,9 @@ fn recovery_never_overwrites_a_skipped_segment() {
     set_mode(&closed, 0o644);
 
     let mut spool = Spool::open(dir.config()).unwrap();
-    assert_eq!(spool.exposed_segments(), 1);
+    // The exposed closed segment, and the active one that cannot be
+    // closed onto it.
+    assert_eq!(spool.skipped_segments(), 2);
     assert_eq!(fs::read(&closed).unwrap(), b"leave alone");
     assert_eq!(&fs::read(&active).unwrap()[HEADER_LEN..], b"active");
     spool.append(TRACES, b"new", 1).unwrap();
@@ -625,6 +642,26 @@ fn recovery_never_overwrites_a_skipped_segment() {
         spool.read(TRACES, usize::MAX).unwrap().0.unwrap().body,
         b"new"
     );
+}
+
+#[test]
+fn a_segment_whose_seq_is_taken_is_kept_and_skipped() {
+    let dir = TestDir::new("duplicate-seq");
+    let mut spool = Spool::open(dir.config()).unwrap();
+    spool.append(TRACES, b"closed", 1).unwrap();
+    spool.read(TRACES, usize::MAX).unwrap(); // close the segment without consuming it
+    drop(spool);
+    let closed = dir.files(TRACES).remove(0);
+    let active = closed.with_extension(ACTIVE);
+    fs::copy(&closed, &active).unwrap();
+
+    let mut spool = Spool::open(dir.config()).unwrap();
+    assert_eq!(spool.skipped_segments(), 1);
+    assert_eq!(dir.files(TRACES), [closed, active]);
+    let chunk = spool.read(TRACES, usize::MAX).unwrap().0.unwrap();
+    assert_eq!(chunk.body, b"closed");
+    spool.consume(&chunk).unwrap();
+    assert!(!spool.has_data(TRACES));
 }
 
 #[cfg(unix)]
@@ -639,7 +676,7 @@ fn skips_a_symlinked_segment_without_touching_its_target() {
     std::os::unix::fs::symlink(&target, &link).unwrap();
 
     let mut spool = Spool::open(dir.config()).unwrap();
-    assert_eq!(spool.exposed_segments(), 1);
+    assert_eq!(spool.skipped_segments(), 1);
     assert!(spool.read(TRACES, usize::MAX).unwrap().0.is_none());
     assert_eq!(fs::read_link(link).unwrap(), target);
     assert_eq!(fs::read(target).unwrap(), b"leave alone");

@@ -228,9 +228,26 @@ Use a spool path with no symlink components, Windows reparse points (including j
 
 On Unix, the spool checks ownership and permissions when it opens, and never changes them:
 
-- The spool directory must belong to the service account or root. It may be readable by others, such as the 0755 of `mkdir` or systemd's `StateDirectory=`, but it must not be writable by group or other users. Ancestors must be owned by the service account or root; any group- or world-writable ancestor must have the sticky bit set. For a shared mount such as a Kubernetes `emptyDir` (0777), configure the mount as sticky (1777) or remove group/other write access, then point `dir` at a private subdirectory.
+- The spool directory must belong to the service account or root. It may be readable by others, such as the 0755 of `mkdir` or systemd's `StateDirectory=`, but it must not be writable by group or other users. Ancestors must be owned by the service account or root; any group- or world-writable ancestor must have the sticky bit set.
 - The `traces`, `logs` and `metrics` directories inside it are created 0700, and segment files and the `.lock` file 0600. They must be owned by the service account. A signal directory or lock file that others can access, that another user owns, or that is a symlink keeps the exporter from opening the spool.
-- A segment file that is not a regular 0600 file owned by the service account is left unread and outside the byte and age limits, with one warning, so the spool keeps working. Fix it and restart to replay it. Recovery never overwrites an existing segment file.
+- A segment file that is not a regular 0600 file owned by the service account, or whose sequence number another segment file already uses, is left unread and outside the byte and age limits, with one warning, so the spool keeps working. Fix or rename it and restart to replay it. Recovery never overwrites an existing segment file.
+
+In containers, a Kubernetes `emptyDir` (0777), a volume prepared with `fsGroup`, and the group-writable directories OpenShift uses for its arbitrary UIDs are writable by others without the sticky bit, so the spool refuses them, as its directory or above it. Make the mount sticky before the service starts, for example with an init container that runs as root, and point `dir` at a subdirectory, which the service creates 0700 under its own UID, arbitrary or not:
+
+```yaml
+initContainers:
+  - name: spool-permissions
+    image: busybox
+    command: ["chmod", "1777", "/var/spool/my-service"]
+    securityContext:
+      runAsUser: 0
+    volumeMounts:
+      - name: spool
+        mountPath: /var/spool/my-service
+# and in the service: SpoolConfig::new("/var/spool/my-service/telemetry")
+```
+
+Where no container may run as root, as under OpenShift's default `restricted-v2` SCC, use a directory under `/tmp` of the container filesystem instead. It outlasts collector outages but not container restarts.
 
 On platforms without Unix modes, configure equivalent permissions yourself.
 

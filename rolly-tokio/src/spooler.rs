@@ -44,11 +44,12 @@ impl Spooler {
     pub(crate) async fn open(config: SpoolConfig, limit: Duration) -> Option<Arc<Self>> {
         match timeout(limit, spawn_blocking(move || Spool::open(config))).await {
             Ok(Ok(Ok(spool))) => {
-                let exposed = spool.exposed_segments();
-                if exposed > 0 {
+                let skipped = spool.skipped_segments();
+                if skipped > 0 {
                     eprintln!(
-                        "rolly-tokio: disk buffer: ignoring {exposed} segment file(s) that are not \
-                         regular files owned by this user with mode 0600; fix them and restart to \
+                        "rolly-tokio: disk buffer: ignoring {skipped} segment file(s) that are not \
+                         regular files owned by this user with mode 0600, or whose sequence number \
+                         another segment file already uses; fix or rename them and restart to \
                          replay them"
                     );
                 }

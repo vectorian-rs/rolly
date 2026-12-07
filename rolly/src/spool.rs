@@ -217,8 +217,8 @@ pub struct Spool {
     /// `SEGMENT_BYTES` and `SEGMENT_AGE`, as fields so tests can shrink them.
     segment_bytes: u64,
     segment_age: Duration,
-    /// Segment files `open` left unread; see [`Spool::exposed_segments`].
-    exposed: usize,
+    /// Segment files `open` left unread; see [`Spool::skipped_segments`].
+    skipped: usize,
 }
 
 impl Spool {
@@ -230,8 +230,10 @@ impl Spool {
     ///
     /// Fails if the spool path, a signal directory, or the lock file is
     /// a symlink, or if it breaks the Unix permission rules on
-    /// [`SpoolConfig::dir`]. Unsafe segment entries are skipped and counted
-    /// by [`Spool::exposed_segments`]. Existing permissions are never changed.
+    /// [`SpoolConfig::dir`]. Unsafe segment entries, and segment files whose
+    /// seq another segment file already uses, are skipped and counted by
+    /// [`Spool::skipped_segments`]. Existing files and permissions are never
+    /// changed.
     pub fn open(mut config: SpoolConfig) -> io::Result<Spool> {
         // Use the same absolute path for validation, locking and later I/O.
         config.dir = prepare_spool_dir(&config.dir)?;
@@ -240,7 +242,7 @@ impl Spool {
         // (seq, active, signal) of every segment file; anything else is ignored.
         let mut found = Vec::new();
         // Segment files others could have read or changed are never read.
-        let mut exposed = 0;
+        let mut skipped = 0;
         // Highest seq of any segment file, so new segments never reuse a name.
         let mut last_seq = None;
         for (signal, name) in SIGNALS.iter().enumerate() {
@@ -250,7 +252,7 @@ impl Spool {
                 if let Some((seq, active)) = parse_segment_name(&entry.file_name()) {
                     last_seq = last_seq.max(Some(seq));
                     if is_exposed(&entry.metadata()?) {
-                        exposed += 1;
+                        skipped += 1;
                     } else {
                         found.push((seq, active, signal));
                     }
@@ -275,11 +277,12 @@ impl Spool {
             next_seq,
             segment_bytes: SEGMENT_BYTES,
             segment_age: SEGMENT_AGE,
-            exposed,
+            skipped,
         };
         for (seq, active, signal) in found {
-            if !spool.segments.contains_key(&seq) {
-                spool.recover(seq, signal, active);
+            // A seq already taken leaves both files as they are.
+            if spool.segments.contains_key(&seq) || !spool.recover(seq, signal, active) {
+                spool.skipped += 1;
             }
         }
         Ok(spool)
@@ -403,11 +406,13 @@ impl Spool {
         self.oldest(signal).is_some()
     }
 
-    /// Segment files [`Spool::open`] left unread because they break the
-    /// rules on [`SpoolConfig::dir`]. They are left untouched and do not count
-    /// toward `max_bytes`. After correcting the unsafe entries, reopen the spool.
-    pub fn exposed_segments(&self) -> usize {
-        self.exposed
+    /// Segment files [`Spool::open`] left unread: they break the rules on
+    /// [`SpoolConfig::dir`], another segment file already uses their seq, or
+    /// they could not be inspected or closed. They are left untouched and do
+    /// not count toward `max_bytes`. After fixing or renaming them, reopen
+    /// the spool.
+    pub fn skipped_segments(&self) -> usize {
+        self.skipped
     }
 
     // ── Internals ───────────────────────────────────────────────────────
@@ -435,25 +440,26 @@ impl Spool {
     }
 
     /// Index a segment found by `open`. A leftover active segment is closed
-    /// (crash recovery), an empty one is deleted, and one that cannot be
-    /// inspected or renamed is left alone and not indexed.
-    fn recover(&mut self, seq: u64, signal: usize, active: bool) {
+    /// (crash recovery) and an empty one is deleted. Returns false for one
+    /// that cannot be inspected or closed, which is left alone and not
+    /// indexed.
+    fn recover(&mut self, seq: u64, signal: usize, active: bool) -> bool {
         let ext = if active { ACTIVE } else { CLOSED };
         let mut path = segment_path(&self.config.dir, signal, seq, ext);
         let Ok(meta) = fs::metadata(&path) else {
-            return;
+            return false;
         };
         if !meta.is_file() {
-            return;
+            return false;
         }
         if meta.len() == 0 {
             let _ = fs::remove_file(&path);
-            return;
+            return true;
         }
         if active {
             let closed = segment_path(&self.config.dir, signal, seq, CLOSED);
             if close_segment(&path, &closed).is_err() {
-                return;
+                return false;
             }
             path = closed;
         }
@@ -467,6 +473,7 @@ impl Spool {
         };
         self.bytes += info.bytes;
         self.segments.insert(seq, info);
+        true
     }
 
     /// The oldest segment of `signal`.
@@ -634,9 +641,13 @@ fn ensure_dir(path: &Path, rule: Rule) -> io::Result<()> {
     let meta = match fs::symlink_metadata(path) {
         Ok(meta) => meta,
         Err(err) if err.kind() == io::ErrorKind::NotFound => {
-            let mut builder = fs::DirBuilder::new();
+            let builder = fs::DirBuilder::new();
             #[cfg(unix)]
-            builder.mode(0o700);
+            let builder = {
+                let mut builder = builder;
+                builder.mode(0o700);
+                builder
+            };
             match builder.create(path) {
                 Ok(()) => {}
                 Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
