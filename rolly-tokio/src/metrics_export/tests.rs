@@ -62,7 +62,7 @@ async fn huge_intervals_and_poisoned_locks_do_not_panic() {
         },
     )
     .unwrap();
-    let state = guard.metrics_flush.clone().unwrap();
+    let state = guard.metrics_flush().unwrap().clone();
     let poisoner = state.clone();
     let poisoned = std::thread::spawn(move || {
         let _stopped = poisoner.stopped.lock().unwrap();
