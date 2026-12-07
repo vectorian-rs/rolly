@@ -1,0 +1,41 @@
+# cargo deny check: RustSec advisories, licenses and sources.
+# https://embarkstudios.github.io/cargo-deny/
+
+[graph]
+# Check every feature, including dev-dependencies, on every target.
+all-features = true
+
+[advisories]
+version = 2
+# Vulnerabilities always fail. Also fail on unmaintained crates, unsound
+# crates and yanked versions anywhere in the dependency graph.
+unmaintained = "all"
+unsound = "all"
+yanked = "deny"
+# Accepted exceptions. Each needs the advisory ID and why it is accepted.
+ignore = []
+
+[licenses]
+version = 2
+# Licenses compatible with distributing rolly under MIT.
+allow = [
+    "Apache-2.0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "CDLA-Permissive-2.0",
+    "ISC",
+    "MIT",
+    "Unicode-3.0",
+]
+confidence-threshold = 0.93
+
+[bans]
+# Duplicate versions in the graph are not enforced.
+multiple-versions = "allow"
+
+[sources]
+# crates.io only: no other registries and no git dependencies.
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

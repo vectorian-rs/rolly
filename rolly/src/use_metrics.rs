@@ -142,13 +142,11 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn read_cpu_ticks_returns_values() {
-        let result = read_cpu_ticks();
+        // A fresh process may not have accumulated a full CPU tick yet.
         assert!(
-            result.is_some(),
-            "/proc/self/stat should be readable on Linux"
+            read_cpu_ticks().is_some(),
+            "CPU tick fields in /proc/self/stat should be readable and parseable on Linux"
         );
-        let (utime, stime) = result.unwrap();
-        assert!(utime + stime > 0);
     }
 
     #[cfg(target_os = "linux")]

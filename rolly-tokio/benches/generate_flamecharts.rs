@@ -674,7 +674,7 @@ fn verify_svg(svg: &str, path: &str) {
             Some((name, n))
         })
         .collect();
-    parsed.sort_by(|a, b| b.1.cmp(&a.1));
+    parsed.sort_by_key(|sample| std::cmp::Reverse(sample.1));
     for (name, samples) in parsed.iter().take(8) {
         eprintln!("    {:>5} samples  {}", samples, name);
     }
