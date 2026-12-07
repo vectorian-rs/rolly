@@ -22,17 +22,16 @@ _bench = []   # expose internals for benchmarks; not part of public API
 blake3 = "1"
 rand = "0.9"
 tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["json", "env-filter", "registry"] }
-uuid = { version = "1", features = ["v4"] }
+tracing-subscriber.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
 [dev-dependencies]
 criterion = { version = "0.5", features = ["html_reports"] }
-opentelemetry = { version = "0.31", features = ["metrics"] }
-opentelemetry_sdk = { version = "0.31", features = ["metrics", "experimental_metrics_custom_reader"] }
-opentelemetry-proto = { version = "0.31", features = ["gen-tonic-messages"] }
+opentelemetry.workspace = true
+opentelemetry_sdk.workspace = true
+opentelemetry-proto = { workspace = true, features = ["logs", "metrics", "trace"] }
 proptest = "1"
 prost = "0.14"
 serde = { version = "1", features = ["derive"] }

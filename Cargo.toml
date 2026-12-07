@@ -1,5 +1,7 @@
 [workspace]
-members = ["rolly", "rolly-tokio", "rolly-monoio"]
+members = ["rolly", "rolly-tokio"]
+# Parked crates, not built or checked; see rnd/README.md.
+exclude = ["rnd"]
 resolver = "2"
 
 [workspace.package]
@@ -11,3 +13,10 @@ repository = "https://github.com/vectorian-rs/rolly"
 
 [workspace.dependencies]
 rolly = { path = "rolly", version = "=0.16.0" }
+# JSON-only formatting; retain the log bridge and smallvec optimization.
+tracing-subscriber = { version = "0.3", default-features = false, features = ["env-filter", "fmt", "json", "registry", "smallvec", "tracing-log"] }
+
+# Shared test/benchmark dependencies: generated messages, not gRPC clients.
+opentelemetry = { version = "0.31", default-features = false, features = ["metrics"] }
+opentelemetry_sdk = { version = "0.31", default-features = false, features = ["experimental_metrics_custom_reader"] }
+opentelemetry-proto = { version = "0.31", default-features = false, features = ["gen-tonic-messages"] }

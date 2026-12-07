@@ -90,6 +90,8 @@ fuzz_target!(|data: &[u8]| {
             key: "fuzz".to_string(),
             value: AnyValue::Bool(true),
         }],
+        events: Vec::new(),
+        dropped_events_count: 0,
         status,
     };
 

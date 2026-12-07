@@ -17,6 +17,8 @@ fn make_payload(size: usize) -> Vec<u8> {
                 value: AnyValue::String(format!("val-{}", i)),
             })
             .collect(),
+        events: Vec::new(),
+        dropped_events_count: 0,
         status: Some(SpanStatus {
             message: String::new(),
             code: StatusCode::Ok,

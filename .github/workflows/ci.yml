@@ -49,8 +49,6 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo test -p rolly -p rolly-tokio
-      - run: cargo test -p rolly-monoio --test e2e -- --test-threads=1
-      - run: cargo test -p rolly-monoio --lib
 
   # Wire-compatibility: rolly encodes, prost/opentelemetry-proto decodes
   wire-compat:

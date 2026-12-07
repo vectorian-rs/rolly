@@ -26,6 +26,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `MetricSnapshot` variants now carry a `unit` string (empty for instruments with no unit).
 - **Breaking:** `MetricsExportConfig::start_time` is removed. Cumulative points use the registry's creation time as `start_time_unix_nano`.
 
+### Removed
+- `rolly-monoio` is no longer part of the workspace and is not released. Its source is parked in `rnd/rolly-monoio`; the published 0.16 crate stays on crates.io.
+
 ### Fixed
 - A panicking metrics upload no longer stops metrics export for the rest of the process.
 - Metrics collection recovers from a poisoned lock instead of panicking, including in `TelemetryGuard::drop`.
