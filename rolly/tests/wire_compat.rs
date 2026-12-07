@@ -21,6 +21,64 @@ use rolly::bench::{
 // Helpers
 // ---------------------------------------------------------------------------
 
+#[test]
+fn app_registry_encodes_instrument_units_and_only_captures_opt_in_exemplars() {
+    use opentelemetry_proto::tonic::metrics::v1::metric::Data;
+    use rolly::{
+        collect_and_encode_registry, LayerConfig, MetricsExportConfig, MetricsRegistry, NullSink,
+    };
+    use tracing_subscriber::layer::SubscriberExt;
+
+    let no_exemplars = MetricsRegistry::new();
+    let with_exemplars = MetricsRegistry::with_exemplars();
+    let no_exemplar_counter = no_exemplars.counter_with_unit("requests", "requests", "{request}");
+    let exemplar_counter = with_exemplars.counter_with_unit("requests", "requests", "{request}");
+    let gauge = no_exemplars.gauge_with_unit("buffer.size", "Buffer size", "By");
+    let histogram = no_exemplars.histogram_with_unit("request.time", "Request time", "s", &[0.5]);
+    let layer = rolly::build_layer(&LayerConfig::default(), Arc::new(NullSink));
+    tracing::subscriber::with_default(tracing_subscriber::registry().with(layer), || {
+        let span = tracing::info_span!("request");
+        let _entered = span.enter();
+        no_exemplar_counter.add(1, &[]);
+        exemplar_counter.add(2, &[]);
+        gauge.set(3.0, &[]);
+        histogram.observe(0.25, &[]);
+    });
+    let config = MetricsExportConfig {
+        service_name: "app".into(),
+        service_version: "test".into(),
+        environment: "test".into(),
+        resource_attributes: vec![],
+        scope_name: "test".into(),
+        scope_version: "test".into(),
+    };
+    for (registry, expected_exemplars, expected_metrics) in
+        [(&no_exemplars, 0, 3), (&with_exemplars, 1, 1)]
+    {
+        let payload = collect_and_encode_registry(registry, &config).unwrap();
+        let request = ExportMetricsServiceRequest::decode(payload.as_slice()).unwrap();
+        let metrics = &request.resource_metrics[0].scope_metrics[0].metrics;
+        assert_eq!(metrics.len(), expected_metrics);
+        for metric in metrics {
+            match metric.data.as_ref().unwrap() {
+                Data::Sum(sum) => {
+                    assert_eq!(metric.unit, "{request}");
+                    assert_eq!(sum.data_points[0].exemplars.len(), expected_exemplars);
+                }
+                Data::Gauge(gauge) => {
+                    assert_eq!(metric.unit, "By");
+                    assert!(gauge.data_points[0].exemplars.is_empty());
+                }
+                Data::Histogram(histogram) => {
+                    assert_eq!(metric.unit, "s");
+                    assert!(histogram.data_points[0].exemplars.is_empty());
+                }
+                _ => panic!("unexpected metric data"),
+            }
+        }
+    }
+}
+
 fn resource_attrs() -> Vec<KeyValue> {
     vec![
         KeyValue {
@@ -316,6 +374,7 @@ fn counter_metric_decodes_via_prost() {
     let snapshots = vec![MetricSnapshot::Counter {
         name: "http_requests_total".into(),
         description: "Total HTTP requests".into(),
+        unit: String::new(),
         data_points: vec![(
             Arc::new(vec![
                 ("method".into(), "GET".into()),
@@ -369,6 +428,7 @@ fn gauge_metric_decodes_via_prost() {
     let snapshots = vec![MetricSnapshot::Gauge {
         name: "cpu_usage".into(),
         description: "CPU usage".into(),
+        unit: String::new(),
         data_points: vec![(Arc::new(vec![("core".into(), "0".into())]), 75.5, None)],
     }];
 
@@ -407,6 +467,7 @@ fn histogram_metric_decodes_via_prost() {
     let snapshots = vec![MetricSnapshot::Histogram {
         name: "request_duration_ms".into(),
         description: "Request duration in milliseconds".into(),
+        unit: String::new(),
         boundaries: vec![10.0, 50.0, 100.0, 500.0],
         data_points: vec![HistogramDataPoint {
             attrs: Arc::new(vec![
@@ -464,6 +525,7 @@ fn histogram_multiple_data_points_decode() {
     let snapshots = vec![MetricSnapshot::Histogram {
         name: "latency".into(),
         description: String::new(),
+        unit: String::new(),
         boundaries: vec![10.0, 100.0],
         data_points: vec![
             HistogramDataPoint {
@@ -509,16 +571,19 @@ fn mixed_metrics_decode() {
         MetricSnapshot::Counter {
             name: "requests".into(),
             description: String::new(),
+            unit: String::new(),
             data_points: vec![(Arc::new(vec![]), 100, None)],
         },
         MetricSnapshot::Gauge {
             name: "temperature".into(),
             description: String::new(),
+            unit: String::new(),
             data_points: vec![(Arc::new(vec![]), 36.6, None)],
         },
         MetricSnapshot::Histogram {
             name: "latency".into(),
             description: String::new(),
+            unit: String::new(),
             boundaries: vec![10.0],
             data_points: vec![HistogramDataPoint {
                 attrs: Arc::new(vec![]),
@@ -580,6 +645,7 @@ fn counter_with_exemplar_decodes_via_prost() {
     let snapshots = vec![MetricSnapshot::Counter {
         name: "exemplar_counter".into(),
         description: String::new(),
+        unit: String::new(),
         data_points: vec![(Arc::new(vec![]), 42, exemplar)],
     }];
 
@@ -631,6 +697,7 @@ fn histogram_with_exemplar_decodes_via_prost() {
     let snapshots = vec![MetricSnapshot::Histogram {
         name: "exemplar_hist".into(),
         description: String::new(),
+        unit: String::new(),
         boundaries: vec![10.0],
         data_points: vec![HistogramDataPoint {
             attrs: Arc::new(vec![]),

@@ -482,7 +482,7 @@ fn render_svg(scenarios: &[ScenarioResults]) {
         .iter()
         .map(|(label, rolly_name, otel_name)| {
             let rolly = find(rolly_name).unwrap();
-            let otel = otel_name.and_then(&find);
+            let otel = otel_name.and_then(find);
             TableRow {
                 scenario: label,
                 rolly_allocs: rolly.allocs_per_op(),

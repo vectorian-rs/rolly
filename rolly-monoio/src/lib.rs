@@ -278,10 +278,6 @@ pub fn try_init_global(config: TelemetryConfig) -> Result<TelemetryGuard, InitEr
             resource_attributes: config.resource_attributes,
             scope_name: "rolly".to_string(),
             scope_version: env!("CARGO_PKG_VERSION").to_string(),
-            start_time: std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_nanos() as u64,
         };
         let guard_state = MetricsFlushState {
             config: metrics_config.clone(),

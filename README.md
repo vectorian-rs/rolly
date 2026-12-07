@@ -163,7 +163,48 @@ let latency = histogram(
 latency.observe(0.042, &[("method", "GET"), ("route", "/api/users")]);
 ```
 
-Attribute order does not matter. When called inside a tracing span, metrics automatically capture an **exemplar** with `trace_id` + `span_id` from the active span.
+Attribute order does not matter. Instruments in the global registry can capture an **exemplar** with `trace_id` + `span_id` from an active sampled rolly span.
+
+### Standalone metrics with Tokio
+
+Use an app-owned registry to export metrics without touching your tracing subscriber:
+
+```rust
+use std::sync::Arc;
+use rolly_tokio::{start_metrics, MetricsConfig, MetricsRegistry};
+
+let registry = Arc::new(MetricsRegistry::new());
+let latency = registry.histogram_with_unit(
+    "http.server.request.duration",
+    "Request latency",
+    "s",
+    &[0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0],
+);
+let guard = start_metrics(
+    "http://localhost:4318/v1/metrics",
+    registry,
+    MetricsConfig {
+        service_name: "my-service".into(),
+        resource_attributes: vec![("service.instance.id".into(), instance_id)],
+        ..MetricsConfig::default() // exports every 60s
+    },
+)?;
+latency.observe(0.042, &[("method", "GET")]);
+// On shutdown, collect once more and wait for pending export attempts:
+guard.shutdown().await;
+```
+
+Units are OTLP instrument metadata, not point attributes; rolly does not convert values or bucket boundaries. App-owned registries disable exemplars by default; use `MetricsRegistry::with_exemplars()` to opt in when a rolly layer provides the trace context.
+
+### Tokio export limits and delivery
+
+Traces, logs, and caller-supplied metrics share one 8 MiB memory budget covering queued payloads and uploads in flight; each payload is charged its size plus 64 bytes. When the budget is full, the oldest queued payloads are dropped, starting with whichever signal holds the most, and producers never block. The first drop prints one warning, and every drop is counted by `telemetry_dropped_total()`. Uploads in flight use at most half the budget, so new data always has room (batch assembly may briefly use one extra batch copy).
+
+Built-in periodic metrics use a separate budget: at most one snapshot in flight and the newest pending snapshot, up to 4 MiB each. Replaced snapshots can lose intermediate gauge values and exemplars, but later cumulative counts include earlier observations. An oversized snapshot is dropped with a one-time warning, without replacing a valid pending snapshot.
+
+Each upload has a 10-second deadline covering retries, server-directed delays, and the response. Only HTTP 429, 502, 503 and 504, refused connections, and connections closed before a response are retried, with jittered backoff and `Retry-After` honored; a retry that would not fit the deadline is not attempted. Other statuses (including 204, 401 and 500), redirects, TLS failures and invalid URLs are not retried. A retry after a dropped connection can duplicate data, so delivery is at-least-once at best.
+
+An HTTP 200 is read as an OTLP acknowledgment. Partial rejections and warnings are reported but not retried, and a malformed, truncated or oversized acknowledgment is reported as unconfirmed delivery rather than success. Reports go to stderr without URLs, credentials or collector-provided text. Set custom budgets or deadline via `TokioExporter::start_with_limits`, `try_init_global_with_limits`, or `MetricsConfig::limits`.
 
 ## OTel Semantic Fields
 
@@ -215,6 +256,7 @@ rolly hand-rolls the protobuf wire format. 7 direct dependencies. The wire forma
 - 3 cargo-fuzz targets for crash/panic freedom
 - 9 proptests for roundtrip encoding
 - Wire-compatibility tests: rolly encodes, prost/opentelemetry-proto decodes
+- OTLP acknowledgment parser checked against prost on valid, malformed and truncated responses
 
 ## License
 

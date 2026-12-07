@@ -46,11 +46,14 @@ fn exporter_config_default_has_correct_values() {
     assert!(config.traces_url.is_none());
     assert!(config.logs_url.is_none());
     assert!(config.metrics_url.is_none());
-    assert_eq!(config.channel_capacity, 1024);
     assert_eq!(config.batch_size, 512);
     assert_eq!(config.flush_interval, Duration::from_secs(1));
     assert_eq!(config.max_concurrent_exports, 4);
     assert_eq!(config.backpressure_strategy, BackpressureStrategy::Drop);
+    let limits = rolly_tokio::ExporterLimits::default();
+    assert_eq!(limits.max_buffered_bytes, 8 * 1024 * 1024);
+    assert_eq!(limits.max_metrics_snapshot_bytes, 4 * 1024 * 1024);
+    assert_eq!(limits.export_timeout, Duration::from_secs(10));
 }
 
 // ─── Exporter flush delivers spans ───
@@ -146,7 +149,6 @@ async fn spawn_metrics_loop_sends_metrics_through_sink() {
         resource_attributes: vec![],
         scope_name: "rolly".into(),
         scope_version: "0.0.1".into(),
-        start_time: 0,
     };
 
     let handle = rolly_tokio::spawn_metrics_loop(config, sink, Duration::from_millis(50));
