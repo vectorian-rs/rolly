@@ -12,6 +12,9 @@ categories = ["development-tools::debugging", "development-tools::profiling"]
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
 
+[lints.clippy]
+mod_module_files = "warn"
+
 [features]
 default = []
 _bench = ["rolly/_bench"]
