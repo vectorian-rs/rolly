@@ -205,6 +205,7 @@ impl Exporter {
             warned_full: false,
             spool: None,
             replays: [None; 3],
+            replay_one_at_a_time: [false; 3],
             probes: [None; 3],
         };
         tokio::spawn(worker.run(rx, config.flush_interval, limits.disk));
@@ -431,6 +432,8 @@ struct Worker {
     /// Per signal: the job replaying its spooled data, if one is running.
     /// Replay jobs do not count against `concurrency`.
     replays: [Option<Id>; 3],
+    /// Stop merging for a signal after its endpoint rejects a merged chunk.
+    replay_one_at_a_time: [bool; 3],
     /// Per signal: set while its endpoint looks unavailable. New batches are
     /// then spooled without trying it, and replay waits for the probe time.
     probes: [Option<Probe>; 3],
@@ -481,6 +484,8 @@ enum Collector {
     Unknown,
     /// It took the data or refused it for good.
     Answered,
+    /// A merged replay was rejected; keep its records and send them individually.
+    SplitReplay,
     /// It looked unavailable, and asked to wait at least this long.
     Unavailable(Duration),
 }
@@ -580,6 +585,10 @@ impl Worker {
         let probe = &mut self.probes[report.signal];
         match report.collector {
             Collector::Answered => *probe = None,
+            Collector::SplitReplay => {
+                self.replay_one_at_a_time[report.signal] = true;
+                *probe = None;
+            }
             Collector::Unavailable(retry_after) => {
                 let now = Instant::now();
                 let retry_at = now + retry_after.min(RETRY_AFTER_MAX);
@@ -737,7 +746,12 @@ impl Worker {
                     next_probe = Some(next_probe.map_or(probe.at, |at| at.min(probe.at)));
                 }
                 _ => {
-                    let job = replay(spool.clone(), self.uploader.clone(), signal);
+                    let job = replay(
+                        spool.clone(),
+                        self.uploader.clone(),
+                        signal,
+                        self.replay_one_at_a_time[signal],
+                    );
                     self.replays[signal] = Some(self.jobs.spawn(job).id());
                 }
             }
@@ -746,29 +760,44 @@ impl Worker {
     }
 }
 
-/// Send the oldest spooled batches of `signal` as one request. They are
-/// deleted only once the collector takes them or refuses them for good;
-/// any other failure keeps them and backs off.
-async fn replay(spool: Arc<Spooler>, uploader: Uploader, signal: usize) -> Report {
+/// Replay the oldest records of one signal. A merged request rejected as
+/// invalid or too large must be split before dropping any of its records.
+async fn replay(
+    spool: Arc<Spooler>,
+    uploader: Uploader,
+    signal: usize,
+    one_at_a_time: bool,
+) -> Report {
     let mut report = Report {
         signal,
         collector: Collector::Unknown,
     };
-    let (Some(url), Some(mut chunk)) = (uploader.urls[signal].as_deref(), spool.read(signal).await)
-    else {
+    let (Some(url), Some(mut chunk)) = (
+        uploader.urls[signal].as_deref(),
+        spool.read(signal, one_at_a_time).await,
+    ) else {
         return report;
     };
     let body = Bytes::from(std::mem::take(&mut chunk.body));
     let (outcome, retry_after) = uploader.upload(url, body).await;
-    let settled = outcome.settled();
+    let split = chunk.record_count() > 1 && outcome.rejected_request();
+    let settled = !split && outcome.settled();
     if outcome != Outcome::Delivered {
-        let kept = if settled { "" } else { "; kept on disk" };
+        let kept = if split {
+            "; replaying original batches individually"
+        } else if settled {
+            ""
+        } else {
+            "; kept on disk"
+        };
         eprintln!(
             "rolly-tokio: {} export from disk: {outcome}{kept}",
             SIGNALS[signal]
         );
     }
-    report.collector = if settled {
+    report.collector = if split {
+        Collector::SplitReplay
+    } else if settled {
         spool.consume(chunk).await;
         Collector::Answered
     } else {
@@ -1226,6 +1255,42 @@ mod tests {
         exporter.shutdown().await;
         assert_eq!(unauthorized.attempts.load(Ordering::SeqCst), 1);
         assert!(!spool_is_empty(&dir.0));
+    }
+
+    #[tokio::test]
+    async fn rejected_merged_replay_falls_back_to_original_batches() {
+        use crate::test_http::{accept_request, TempDir, OK};
+        use tokio::io::AsyncWriteExt;
+
+        const TOO_LARGE: &[u8] =
+            b"HTTP/1.1 413 Payload Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        const INVALID: &[u8] =
+            b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        for (combined_reply, first_reply) in [(TOO_LARGE, OK), (INVALID, INVALID)] {
+            let dir = TempDir::new("split-replay");
+            let mut spool = rolly::spool::Spool::open(SpoolConfig::new(dir.0.clone())).unwrap();
+            spool.append(TRACES, &[1; 4], 1).unwrap();
+            spool.append(TRACES, &[2; 4], 1).unwrap();
+            drop(spool);
+
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            let (config, limits) = spooling_exporter(&base, &dir.0);
+            let exporter = Exporter::start_with_limits(config, limits).unwrap();
+
+            for (expected, reply) in [
+                ([[1; 4], [2; 4]].concat(), combined_reply),
+                (vec![1; 4], first_reply),
+                (vec![2; 4], OK),
+            ] {
+                let (mut socket, (path, body)) = accept_request(&listener).await;
+                assert_eq!(path, "/v1/traces");
+                assert_eq!(body, expected);
+                socket.write_all(reply).await.unwrap();
+            }
+            exporter.shutdown().await;
+            assert!(spool_is_empty(&dir.0));
+        }
     }
 
     #[tokio::test]

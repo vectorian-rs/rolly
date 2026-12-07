@@ -69,12 +69,16 @@ impl Outcome {
     /// accept, so sending it again cannot help. Other failures, such as
     /// authentication or TLS errors, say nothing about the data.
     pub(crate) fn settled(&self) -> bool {
-        match self {
-            Self::Delivered | Self::Warning | Self::PartialRejection(_) | Self::Unconfirmed => true,
-            // OTLP answers 400 for invalid data; 413 means the body is too large.
-            Self::Http(status) => matches!(status.as_u16(), 400 | 413),
-            _ => false,
-        }
+        matches!(
+            self,
+            Self::Delivered | Self::Warning | Self::PartialRejection(_) | Self::Unconfirmed
+        ) || self.rejected_request()
+    }
+
+    /// The HTTP request was rejected as invalid or too large. For a merged
+    /// replay this says nothing about whether each original batch would fit.
+    pub(crate) fn rejected_request(&self) -> bool {
+        matches!(self, Self::Http(status) if matches!(status.as_u16(), 400 | 413))
     }
 }
 

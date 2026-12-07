@@ -126,11 +126,19 @@ pub struct Chunk {
     pub body: Vec<u8>,
     /// How many items the records hold.
     pub items: u64,
+    records: usize,
     /// Seq of the segment the records came from.
     seq: u64,
     /// Byte range of the records in the segment file.
     start: u64,
     end: u64,
+}
+
+impl Chunk {
+    /// Number of original batches combined into this chunk.
+    pub fn record_count(&self) -> usize {
+        self.records
+    }
 }
 
 // ── Spool ───────────────────────────────────────────────────────────────
@@ -288,7 +296,8 @@ impl Spool {
     /// segments. Returns `None` if nothing is left to read.
     ///
     /// The records come from one segment and fill at most `max_bytes` of
-    /// body, but at least one record is always returned. They stay
+    /// body, but at least one record is always returned. Set `max_bytes` to
+    /// zero to read exactly one record, even if it is empty. Records stay
     /// unconsumed until [`Spool::consume`], so until then this returns the
     /// same records again. Reading an active segment closes it, so later
     /// appends start a new one. A torn or corrupt record ends its segment
@@ -322,6 +331,7 @@ impl Spool {
                 signal,
                 body: Vec::new(),
                 items: 0,
+                records: 0,
                 seq,
                 start: info.offset,
                 end: info.offset,
@@ -628,7 +638,7 @@ fn read_records(
             result => result?,
         }
         let (len, items, crc) = parse_header(&header);
-        if chunk.end > chunk.start && chunk.body.len() + len as usize > max_bytes {
+        if chunk.records != 0 && (max_bytes == 0 || chunk.body.len() + len as usize > max_bytes) {
             break;
         }
         let start = chunk.body.len();
@@ -644,6 +654,7 @@ fn read_records(
             return Ok(true);
         }
         chunk.items += u64::from(items);
+        chunk.records += 1;
         chunk.end += (HEADER_LEN + len as usize) as u64;
     }
     Ok(false)
@@ -874,6 +885,19 @@ mod tests {
         spool.consume(&rest).unwrap();
         assert!(spool.segments.is_empty());
         assert!(dir.files(TRACES).is_empty());
+    }
+
+    #[test]
+    fn zero_byte_limit_reads_only_one_record_even_when_empty() {
+        let dir = TestDir::new("read_one_empty");
+        let mut spool = Spool::open(dir.config()).unwrap();
+        spool.append(TRACES, b"", 1).unwrap();
+        spool.append(TRACES, b"", 1).unwrap();
+        let chunk = spool.read(TRACES, 0).unwrap().0.unwrap();
+        assert_eq!(chunk.record_count(), 1);
+        assert_eq!(chunk.items, 1);
+        spool.consume(&chunk).unwrap();
+        assert_eq!(spool.read(TRACES, 0).unwrap().0.unwrap().items, 1);
     }
 
     #[test]

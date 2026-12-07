@@ -77,8 +77,13 @@ impl Spooler {
     }
 
     /// The oldest spooled batches of `signal` within the age limit, if any.
-    pub(crate) async fn read(self: &Arc<Self>, signal: usize) -> Option<Chunk> {
-        self.blocking(move |spool| spool.read(signal, REPLAY_BYTES))
+    pub(crate) async fn read(
+        self: &Arc<Self>,
+        signal: usize,
+        one_at_a_time: bool,
+    ) -> Option<Chunk> {
+        let limit = if one_at_a_time { 0 } else { REPLAY_BYTES };
+        self.blocking(move |spool| spool.read(signal, limit))
             .await
             .flatten()
     }
