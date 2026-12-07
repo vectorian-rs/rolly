@@ -1,3 +1,5 @@
+use rolly::spool::SIGNALS;
+
 use super::*;
 
 #[test]
