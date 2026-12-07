@@ -10,8 +10,6 @@ use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-#[cfg(unix)]
-use super::SpoolConfig;
 use super::SIGNALS;
 
 pub(super) const LOCK_FILE: &str = ".lock";
@@ -125,9 +123,9 @@ fn reject_link(path: &Path, meta: &fs::Metadata) -> io::Result<()> {
     Ok(())
 }
 
-/// Whether a segment file breaks the rules on [`SpoolConfig::dir`], from
-/// metadata that does not follow symlinks. Directories named like segments
-/// are left to `recover`.
+/// Whether a segment file breaks the rules on [`super::SpoolConfig::dir`],
+/// from metadata that does not follow symlinks. Directories named like
+/// segments are left to `recover`.
 #[cfg(unix)]
 pub(super) fn is_exposed(meta: &fs::Metadata) -> bool {
     !meta.is_dir() && !is_safe(meta, Rule::Private)
