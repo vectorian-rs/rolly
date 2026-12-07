@@ -41,6 +41,8 @@ use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
 use std::ops::AddAssign;
 #[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+#[cfg(windows)]
+use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -78,12 +80,13 @@ const ACTIVE: &str = "tmp";
 pub struct SpoolConfig {
     /// Spool directory. Created if missing, as are its signal directories.
     ///
+    /// The spool path and its ancestors must not be symlinks (or Windows
+    /// reparse points, including junctions). The path must not contain `..`.
+    ///
     /// On Unix:
     /// - The spool directory must belong to the effective user or root, and
     ///   must not be writable by group or other users; others may list it.
-    ///   It may be reached through symlinks owned by the effective user or
-    ///   root, resolved once when opening.
-    /// - Directories above the resolved path must belong to the effective
+    /// - Directories above the spool must belong to the effective
     ///   user or root, and must not be writable by group or other users
     ///   unless sticky.
     /// - Signal directories, segment files and the lock file are created
@@ -225,14 +228,13 @@ impl Spool {
     /// directory open. Active segments left by a crash are closed and kept,
     /// empty segments are deleted, and unknown files are ignored.
     ///
-    /// On Unix, fails with `PermissionDenied` if the spool or a signal
-    /// directory breaks the rules on [`SpoolConfig::dir`]. A segment file
-    /// that breaks them is left unread instead and counted by
-    /// [`Spool::exposed_segments`]. Existing permissions are never changed.
+    /// Fails if the spool path, a signal directory, or the lock file is
+    /// a symlink, or if it breaks the Unix permission rules on
+    /// [`SpoolConfig::dir`]. Unsafe segment entries are skipped and counted
+    /// by [`Spool::exposed_segments`]. Existing permissions are never changed.
     pub fn open(mut config: SpoolConfig) -> io::Result<Spool> {
-        // Use the same resolved directory for validation, locking and all
-        // later path lookups. The configured symlink can change after open.
-        config.dir = resolve_spool_dir(&config.dir)?;
+        // Use the same absolute path for validation, locking and later I/O.
+        config.dir = prepare_spool_dir(&config.dir)?;
         let lock = lock_dir(&config.dir)?;
 
         // (seq, active, signal) of every segment file; anything else is ignored.
@@ -402,9 +404,8 @@ impl Spool {
     }
 
     /// Segment files [`Spool::open`] left unread because they break the
-    /// rules on [`SpoolConfig::dir`] (Unix only). They stay on disk, outside
-    /// `max_bytes`, until an operator fixes their permissions and the spool
-    /// is opened again.
+    /// rules on [`SpoolConfig::dir`]. They are left untouched and do not count
+    /// toward `max_bytes`. After correcting the unsafe entries, reopen the spool.
     pub fn exposed_segments(&self) -> usize {
         self.exposed
     }
@@ -585,39 +586,26 @@ impl Spool {
 
 // ── Files ───────────────────────────────────────────────────────────────
 
-/// Create the spool directory if missing, then resolve and validate the
-/// target. The configured name is not used again after this.
-fn resolve_spool_dir(path: &Path) -> io::Result<PathBuf> {
-    create_dir(path)?;
-    #[cfg(not(unix))]
-    let path = path.to_path_buf();
-    #[cfg(unix)]
-    let path = {
-        // Symlinks on the way decide where the spool lives.
-        for link in std::path::absolute(path)?.ancestors() {
-            if let Ok(meta) = fs::symlink_metadata(link) {
-                if meta.file_type().is_symlink() && !owned_by_user_or_root(&meta) {
-                    return Err(io::Error::new(
-                        io::ErrorKind::PermissionDenied,
-                        format!(
-                            "spool path {} is a symlink owned by another user",
-                            link.display()
-                        ),
-                    ));
-                }
-            }
-        }
-        let path = fs::canonicalize(path)?;
-        // Validate top-down so an untrusted ancestor cannot replace one
-        // of the entries we already checked. A trusted sticky directory
-        // (e.g. /tmp) protects the next entry, whose owner we also verify.
-        let ancestors: Vec<_> = path.ancestors().skip(1).collect();
-        for ancestor in ancestors.into_iter().rev() {
-            require_safe(ancestor, &fs::symlink_metadata(ancestor)?, Rule::Ancestor)?;
-        }
-        require_safe(&path, &fs::symlink_metadata(&path)?, Rule::Listed)?;
-        path
-    };
+/// Walk from the root down so an untrusted ancestor cannot redirect checks
+/// or directory creation. Use the checked absolute path throughout.
+fn prepare_spool_dir(path: &Path) -> io::Result<PathBuf> {
+    if path
+        .components()
+        .any(|c| c == std::path::Component::ParentDir)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "spool path must not contain '..'",
+        ));
+    }
+    // Strip trailing separators and dots: metadata for `link/` or
+    // `link/.` can describe the target rather than the link itself.
+    let path: PathBuf = std::path::absolute(path)?.components().collect();
+    let ancestors: Vec<_> = path.ancestors().skip(1).collect();
+    for ancestor in ancestors.into_iter().rev() {
+        ensure_dir(ancestor, Rule::Ancestor)?;
+    }
+    ensure_dir(&path, Rule::Listed)?;
     Ok(path)
 }
 
@@ -636,20 +624,65 @@ fn close_segment(from: &Path, to: &Path) -> io::Result<()> {
     }
 }
 
-/// Create a signal directory if missing and check it is private on Unix.
 fn ensure_private_dir(path: &Path) -> io::Result<()> {
-    create_dir(path)?;
+    ensure_dir(path, Rule::Private)
+}
+
+/// Check each entry without following links. Create only this directory,
+/// never missing parents through an unchecked path.
+fn ensure_dir(path: &Path, rule: Rule) -> io::Result<()> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            let mut builder = fs::DirBuilder::new();
+            #[cfg(unix)]
+            builder.mode(0o700);
+            match builder.create(path) {
+                Ok(()) => {}
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(err) => return Err(err),
+            }
+            fs::symlink_metadata(path)?
+        }
+        Err(err) => return Err(err),
+    };
+    reject_link(path, &meta)?;
+    if !meta.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotADirectory,
+            format!("spool path {} must be a directory", path.display()),
+        ));
+    }
     #[cfg(unix)]
-    require_safe(path, &fs::symlink_metadata(path)?, Rule::Private)?;
+    require_safe(path, &meta, rule)?;
+    #[cfg(not(unix))]
+    let _ = rule;
     Ok(())
 }
 
-fn create_dir(path: &Path) -> io::Result<()> {
-    let mut builder = fs::DirBuilder::new();
-    builder.recursive(true);
-    #[cfg(unix)]
-    builder.mode(0o700);
-    builder.create(path)
+fn is_link(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+    }
+    #[cfg(not(windows))]
+    {
+        meta.file_type().is_symlink()
+    }
+}
+
+fn reject_link(path: &Path, meta: &fs::Metadata) -> io::Result<()> {
+    if is_link(meta) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "spool path {} must not be a symlink or reparse point",
+                path.display()
+            ),
+        ));
+    }
+    Ok(())
 }
 
 /// Whether a segment file breaks the rules on [`SpoolConfig::dir`], from
@@ -661,12 +694,11 @@ fn is_exposed(meta: &fs::Metadata) -> bool {
 }
 
 #[cfg(not(unix))]
-fn is_exposed(_meta: &fs::Metadata) -> bool {
-    false
+fn is_exposed(meta: &fs::Metadata) -> bool {
+    is_link(meta)
 }
 
-/// What a spool path must satisfy on Unix. None may be a symlink.
-#[cfg(unix)]
+/// Ownership and access requirements for spool paths on Unix.
 #[derive(Clone, Copy)]
 enum Rule {
     /// Signal directories, segment files and the lock file: owned by the
@@ -741,6 +773,8 @@ fn lock_dir(dir: &Path) -> io::Result<File> {
     let mut options = private_file_options();
     #[cfg(unix)]
     options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    #[cfg(windows)]
+    options.custom_flags(0x0020_0000); // FILE_FLAG_OPEN_REPARSE_POINT
     let file = options
         .read(true)
         .write(true)
@@ -748,6 +782,7 @@ fn lock_dir(dir: &Path) -> io::Result<File> {
         .truncate(false)
         .open(&path)?;
     let meta = file.metadata()?;
+    reject_link(&path, &meta)?;
     if !meta.is_file() {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,

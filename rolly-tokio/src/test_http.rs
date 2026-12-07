@@ -115,7 +115,7 @@ impl TempDir {
             .unwrap_or_default()
             .as_nanos();
         let name = format!("rolly-tokio-{name}-{}-{nanos}", std::process::id());
-        Self(std::env::temp_dir().join(name))
+        Self(std::env::temp_dir().canonicalize().unwrap().join(name))
     }
 }
 

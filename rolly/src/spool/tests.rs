@@ -13,7 +13,7 @@ impl TestDir {
             .unwrap()
             .as_nanos();
         let name = format!("rolly-spool-{}-{test}-{nanos}", std::process::id());
-        Self(std::env::temp_dir().join(name))
+        Self(std::env::temp_dir().canonicalize().unwrap().join(name))
     }
 
     fn config(&self) -> SpoolConfig {
@@ -551,50 +551,40 @@ fn exposed_segments_are_left_unread_and_their_names_unused() {
 
 #[cfg(unix)]
 #[test]
-fn a_symlinked_spool_directory_is_followed() {
+fn refuses_a_symlinked_spool_directory() {
     let dir = TestDir::new("symlinked-root");
     fs::create_dir(&dir.0).unwrap();
     let target = dir.0.join("target");
     let link = dir.0.join("link");
-    drop(Spool::open(SpoolConfig::new(target.clone())).unwrap());
+    fs::create_dir(&target).unwrap();
     std::os::unix::fs::symlink(&target, &link).unwrap();
 
-    let mut spool = Spool::open(SpoolConfig::new(link)).unwrap();
-    spool.append(TRACES, b"through the link", 1).unwrap();
-    assert_eq!(
-        fs::read_dir(target.join(SIGNALS[TRACES])).unwrap().count(),
-        1
-    );
+    for path in [link.clone(), link.join(""), link.join(".")] {
+        assert_eq!(
+            Spool::open(SpoolConfig::new(path)).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+    }
+    assert_eq!(fs::read_dir(&target).unwrap().count(), 0);
 }
 
 #[cfg(unix)]
 #[test]
-fn retargeting_the_configured_symlink_does_not_redirect_spool_io() {
-    let dir = TestDir::new("retargeted-root");
-    let first = dir.0.join("first");
-    let second = dir.0.join("second");
+fn refuses_a_symlinked_ancestor_before_creating_directories() {
+    let dir = TestDir::new("symlinked-ancestor");
+    fs::create_dir(&dir.0).unwrap();
+    let target = dir.0.join("target");
     let link = dir.0.join("link");
-    for (root, data) in [(&first, b"first"), (&second, b"other")] {
-        let mut spool = Spool::open(SpoolConfig::new(root)).unwrap();
-        spool.append(TRACES, data, 1).unwrap();
-        spool.read(TRACES, usize::MAX).unwrap(); // close the segment without consuming it
-    }
-    std::os::unix::fs::symlink(&first, &link).unwrap();
-    let mut spool = Spool::open(SpoolConfig::new(&link)).unwrap();
-    assert_eq!(
-        Spool::open(SpoolConfig::new(&first)).unwrap_err().kind(),
-        io::ErrorKind::ResourceBusy
-    );
+    fs::create_dir(&target).unwrap();
+    std::os::unix::fs::symlink(&target, &link).unwrap();
 
-    fs::remove_file(&link).unwrap();
-    std::os::unix::fs::symlink(&second, &link).unwrap();
-    let chunk = spool.read(TRACES, usize::MAX).unwrap().0.unwrap();
-    assert_eq!(chunk.body, b"first");
-    spool.consume(&chunk).unwrap();
-    assert!(!segment_path(&first, TRACES, 0, CLOSED).exists());
-    assert!(Spool::open(SpoolConfig::new(&second))
-        .unwrap()
-        .has_data(TRACES));
+    assert_eq!(
+        Spool::open(SpoolConfig::new(link.join("missing/spool")))
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::PermissionDenied
+    );
+    assert_eq!(fs::read_dir(&target).unwrap().count(), 0);
 }
 
 #[cfg(unix)]
@@ -608,6 +598,7 @@ fn shared_writable_ancestors_must_be_sticky() {
         Spool::open(config.clone()).unwrap_err().kind(),
         io::ErrorKind::PermissionDenied
     );
+    assert!(!config.dir.exists());
     set_mode(&parent.0, 0o1777);
     assert!(Spool::open(config).is_ok());
 }
@@ -634,6 +625,24 @@ fn recovery_never_overwrites_a_skipped_segment() {
         spool.read(TRACES, usize::MAX).unwrap().0.unwrap().body,
         b"new"
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn skips_a_symlinked_segment_without_touching_its_target() {
+    let dir = TestDir::new("symlinked-segment");
+    drop(Spool::open(dir.config()).unwrap());
+    let target = dir.0.join("target");
+    fs::write(&target, b"leave alone").unwrap();
+    set_mode(&target, 0o600);
+    let link = segment_path(&dir.0, TRACES, 0, CLOSED);
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+
+    let mut spool = Spool::open(dir.config()).unwrap();
+    assert_eq!(spool.exposed_segments(), 1);
+    assert!(spool.read(TRACES, usize::MAX).unwrap().0.is_none());
+    assert_eq!(fs::read_link(link).unwrap(), target);
+    assert_eq!(fs::read(target).unwrap(), b"leave alone");
 }
 
 #[cfg(unix)]
@@ -740,6 +749,7 @@ fn vanished_segment_is_dropped_from_index() {
 #[test]
 fn open_skips_foreign_files_and_deletes_empty_segments() {
     let dir = TestDir::new("foreign");
+    drop(Spool::open(dir.config()).unwrap());
     let traces = dir.0.join(SIGNALS[TRACES]);
     ensure_private_dir(&traces.join("00000000000000000005.seg")).unwrap();
     for name in [
