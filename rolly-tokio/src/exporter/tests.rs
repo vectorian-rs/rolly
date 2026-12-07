@@ -171,28 +171,40 @@ async fn a_panicking_snapshot_upload_releases_the_slot() {
     assert_eq!(body, Bytes::from_static(&[2]));
 }
 
-/// libtest captures test output, so this runs again as a child process
-/// with `--nocapture`: only there do producers reach the real stderr,
-/// whose lock the test holds.
+/// Run `test` again in a child process, alone and with `--nocapture`, and
+/// assert that it passes there. Returns `true` inside the child, which runs
+/// the test body: it has the real stderr and the global drop counter to
+/// itself.
+fn in_child_process(test: &str) -> bool {
+    const CHILD: &str = "ROLLY_TOKIO_TEST_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        return true;
+    }
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            &format!("exporter::tests::{test}"),
+            "--exact",
+            "--nocapture",
+        ])
+        .env(CHILD, "1")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success(),
+        "{stdout}{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    // `--exact` with a stale name runs nothing and still succeeds.
+    assert!(stdout.contains("1 passed"), "no test named {test} ran");
+    false
+}
+
+/// libtest captures test output, so only a child process reaches the real
+/// stderr, whose lock this test holds.
 #[test]
 fn a_full_buffer_never_blocks_producers_on_stderr() {
-    const CHILD: &str = "ROLLY_TOKIO_STDERR_CHILD";
-    if std::env::var_os(CHILD).is_none() {
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "exporter::tests::a_full_buffer_never_blocks_producers_on_stderr",
-                "--exact",
-                "--nocapture",
-            ])
-            .env(CHILD, "1")
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "{}{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
+    if !in_child_process("a_full_buffer_never_blocks_producers_on_stderr") {
         return;
     }
 
@@ -376,30 +388,15 @@ async fn an_unavailable_collector_spools_then_replays_in_order() {
 
 #[tokio::test]
 async fn oversized_degraded_batches_count_each_payload_once() {
-    use crate::test_http::{collector, TempDir};
+    use crate::test_http::{collector_asking_to_wait, TempDir};
 
-    // Isolate this assertion from other tests updating the global counter.
-    const CHILD: &str = "ROLLY_TOKIO_SPOOL_DROP_CHILD";
-    if std::env::var_os(CHILD).is_none() {
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "exporter::tests::oversized_degraded_batches_count_each_payload_once",
-                "--exact",
-            ])
-            .env(CHILD, "1")
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "{}{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
+    if !in_child_process("oversized_degraded_batches_count_each_payload_once") {
         return;
     }
 
     let dir = TempDir::new("oversized-degraded");
-    let collector = collector("503 Service Unavailable").await;
+    // No probe within the test: the collector asks to wait a minute.
+    let collector = collector_asking_to_wait("503 Service Unavailable", 60).await;
     let (mut config, mut limits) = spooling_exporter(&collector.base, &dir.0);
     config.batch_size = 2;
     limits.disk.as_mut().unwrap().max_bytes = 32;
@@ -418,6 +415,49 @@ async fn oversized_degraded_batches_count_each_payload_once() {
     exporter.flush().await;
     assert_eq!(collector.attempts.load(Ordering::SeqCst), attempts);
     assert_eq!(rolly::telemetry_dropped_total() - before, 2);
+    exporter.shutdown().await;
+}
+
+// Breaks a disk write by replacing a directory the spool has a file open in.
+#[cfg(unix)]
+#[tokio::test]
+async fn failed_disk_writes_count_as_drops_only_for_batches_never_sent() {
+    use crate::test_http::{collector_asking_to_wait, TempDir};
+
+    if !in_child_process("failed_disk_writes_count_as_drops_only_for_batches_never_sent") {
+        return;
+    }
+
+    let dir = TempDir::new("failed-write");
+    let collector = collector_asking_to_wait("503 Service Unavailable", 60).await;
+    let (config, mut limits) = spooling_exporter(&collector.base, &dir.0);
+    limits.disk.as_mut().unwrap().max_bytes = 40;
+    let exporter = Exporter::start_with_limits(config, limits).unwrap();
+
+    // An outage: this batch is spooled, and later ones go straight to disk.
+    exporter.send_traces(vec![1; 4]);
+    exporter.flush().await;
+    let attempts = collector.attempts.load(Ordering::SeqCst);
+    assert!(attempts > 0);
+
+    // The next write must delete that batch's segment to make room. Put a
+    // file where its directory was, so that fails.
+    let traces = dir.0.join(SIGNALS[TRACES]);
+    std::fs::rename(&traces, dir.0.join("moved")).unwrap();
+    std::fs::write(&traces, b"").unwrap();
+
+    // Never sent and not stored: a drop.
+    let before = rolly::telemetry_dropped_total();
+    exporter.send_traces(vec![2; 20]);
+    exporter.flush().await;
+    assert_eq!(collector.attempts.load(Ordering::SeqCst), attempts);
+    assert_eq!(rolly::telemetry_dropped_total() - before, 1);
+
+    // The spool is off now. A failed upload is a failed delivery, not a drop.
+    exporter.send_traces(vec![3; 4]);
+    exporter.flush().await;
+    assert!(collector.attempts.load(Ordering::SeqCst) > attempts);
+    assert_eq!(rolly::telemetry_dropped_total() - before, 1);
     exporter.shutdown().await;
 }
 
@@ -495,36 +535,60 @@ async fn replay_keeps_spooled_data_the_collector_did_not_take() {
 }
 
 #[tokio::test]
-async fn rejected_merged_replay_falls_back_to_original_batches() {
-    use crate::test_http::{accept_request, TempDir, OK};
+async fn rejected_merged_replays_shrink_until_drained() {
+    use crate::test_http::{accept_request, reply, TempDir, OK};
     use tokio::io::AsyncWriteExt;
 
-    const TOO_LARGE: &[u8] =
-        b"HTTP/1.1 413 Payload Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-    const INVALID: &[u8] =
-        b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-    for (combined_reply, first_reply) in [(TOO_LARGE, OK), (INVALID, INVALID)] {
+    let too_large = reply("413 Payload Too Large", "", b"");
+    let invalid = reply("400 Bad Request", "", b"");
+    let unavailable = reply("503 Service Unavailable", "Retry-After: 1\r\n", b"");
+    let batches = |ids: &[u8]| -> Vec<u8> { ids.iter().flat_map(|&id| [id; 4]).collect() };
+    let scenarios: [&[(&[u8], &[u8])]; 2] = [
+        // The collector takes at most two batches per request.
+        &[(&[1, 2, 3, 4], &too_large), (&[1, 2], OK), (&[3, 4], OK)],
+        // Batch 1 is invalid: only it is deleted.
+        &[
+            (&[1, 2, 3, 4], &invalid),
+            (&[1, 2], &invalid),
+            (&[1], &invalid),
+            (&[2], OK),
+            (&[3], OK),
+            (&[4], OK),
+        ],
+    ];
+    for steps in scenarios {
         let dir = TempDir::new("split-replay");
         let mut spool = rolly::spool::Spool::open(SpoolConfig::new(dir.0.clone())).unwrap();
-        spool.append(TRACES, &[1; 4], 1).unwrap();
-        spool.append(TRACES, &[2; 4], 1).unwrap();
+        for id in 1..=4 {
+            spool.append(TRACES, &[id; 4], 1).unwrap();
+        }
         drop(spool);
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         let (config, limits) = spooling_exporter(&base, &dir.0);
         let exporter = Exporter::start_with_limits(config, limits).unwrap();
-
-        for (expected, reply) in [
-            ([[1; 4], [2; 4]].concat(), combined_reply),
-            (vec![1; 4], first_reply),
-            (vec![2; 4], OK),
-        ] {
+        for &(ids, answer) in steps {
             let (mut socket, (path, body)) = accept_request(&listener).await;
             assert_eq!(path, "/v1/traces");
-            assert_eq!(body, expected);
-            socket.write_all(reply).await.unwrap();
+            assert_eq!(body, batches(ids));
+            socket.write_all(answer).await.unwrap();
         }
+        // Wait for the last replay to finish.
+        exporter.flush().await;
+
+        // The next outage spools two batches...
+        exporter.send_traces(vec![5; 4]);
+        let (mut socket, (_, body)) = accept_request(&listener).await;
+        assert_eq!(body, batches(&[5]));
+        socket.write_all(&unavailable).await.unwrap();
+        exporter.flush().await;
+        exporter.send_traces(vec![6; 4]);
+        exporter.flush().await;
+        // ...which replay merged again, at the full size.
+        let (mut socket, (_, body)) = accept_request(&listener).await;
+        assert_eq!(body, batches(&[5, 6]));
+        socket.write_all(OK).await.unwrap();
         exporter.shutdown().await;
         assert!(spool_is_empty(&dir.0));
     }

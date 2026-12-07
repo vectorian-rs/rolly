@@ -40,7 +40,9 @@ use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
 use std::ops::AddAssign;
 #[cfg(unix)]
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+#[cfg(windows)]
+use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -64,6 +66,9 @@ const DEFAULT_MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 /// Framing before each payload: u32 length, u32 items, u32 CRC-32C.
 const HEADER_LEN: usize = 12;
 const LOCK_FILE: &str = ".lock";
+/// How often, and how far apart, `open` tries a lock that looks held.
+const LOCK_RETRIES: u32 = 20;
+const LOCK_RETRY_DELAY: Duration = Duration::from_millis(5);
 /// File extensions of closed and active segments.
 const CLOSED: &str = "seg";
 const ACTIVE: &str = "tmp";
@@ -73,8 +78,20 @@ const ACTIVE: &str = "tmp";
 /// Where the spool lives and how much it may keep.
 #[derive(Debug, Clone)]
 pub struct SpoolConfig {
-    /// Spool directory. Created if missing. On Unix, spool directories and
-    /// segment files must not be accessible to group or other users.
+    /// Spool directory. Created if missing, as are its signal directories.
+    ///
+    /// The spool path and its ancestors must not be symlinks (or Windows
+    /// reparse points, including junctions). The path must not contain `..`.
+    ///
+    /// On Unix:
+    /// - The spool directory must belong to the effective user or root, and
+    ///   must not be writable by group or other users; others may list it.
+    /// - Directories above the spool must belong to the effective
+    ///   user or root, and must not be writable by group or other users
+    ///   unless sticky.
+    /// - Signal directories, segment files and the lock file are created
+    ///   owner-only (0700 and 0600), and must stay owned by the effective
+    ///   user and closed to everyone else.
     pub dir: PathBuf,
     /// Upper bound for the sum of segment file sizes. When an append would
     /// exceed it, the oldest segments are deleted to make room.
@@ -129,19 +146,13 @@ pub struct Chunk {
     pub body: Vec<u8>,
     /// How many items the records hold.
     pub items: u64,
-    records: usize,
+    /// How many records were combined.
+    pub records: usize,
     /// Seq of the segment the records came from.
     seq: u64,
     /// Byte range of the records in the segment file.
     start: u64,
     end: u64,
-}
-
-impl Chunk {
-    /// Number of original batches combined into this chunk.
-    pub fn record_count(&self) -> usize {
-        self.records
-    }
 }
 
 // ── Spool ───────────────────────────────────────────────────────────────
@@ -206,6 +217,8 @@ pub struct Spool {
     /// `SEGMENT_BYTES` and `SEGMENT_AGE`, as fields so tests can shrink them.
     segment_bytes: u64,
     segment_age: Duration,
+    /// Segment files `open` left unread; see [`Spool::skipped_segments`].
+    skipped: usize,
 }
 
 impl Spool {
@@ -214,27 +227,35 @@ impl Spool {
     /// Fails if another `Spool`, in this or another process, has the
     /// directory open. Active segments left by a crash are closed and kept,
     /// empty segments are deleted, and unknown files are ignored.
-    /// On Unix, opening a spool with exposed directories or segments fails
-    /// with `PermissionDenied`; existing permissions are never changed.
-    pub fn open(config: SpoolConfig) -> io::Result<Spool> {
-        ensure_private_dir(&config.dir)?;
+    ///
+    /// Fails if the spool path, a signal directory, or the lock file is
+    /// a symlink, or if it breaks the Unix permission rules on
+    /// [`SpoolConfig::dir`]. Unsafe segment entries, and segment files whose
+    /// seq another segment file already uses, are skipped and counted by
+    /// [`Spool::skipped_segments`]. Existing files and permissions are never
+    /// changed.
+    pub fn open(mut config: SpoolConfig) -> io::Result<Spool> {
+        // Use the same absolute path for validation, locking and later I/O.
+        config.dir = prepare_spool_dir(&config.dir)?;
         let lock = lock_dir(&config.dir)?;
 
         // (seq, active, signal) of every segment file; anything else is ignored.
         let mut found = Vec::new();
+        // Segment files others could have read or changed are never read.
+        let mut skipped = 0;
+        // Highest seq of any segment file, so new segments never reuse a name.
+        let mut last_seq = None;
         for (signal, name) in SIGNALS.iter().enumerate() {
             let dir = config.dir.join(name);
             ensure_private_dir(&dir)?;
             for entry in fs::read_dir(&dir)?.flatten() {
                 if let Some((seq, active)) = parse_segment_name(&entry.file_name()) {
-                    #[cfg(unix)]
-                    {
-                        let meta = fs::symlink_metadata(entry.path())?;
-                        if !meta.is_dir() {
-                            require_private(&entry.path(), &meta)?;
-                        }
+                    last_seq = last_seq.max(Some(seq));
+                    if is_exposed(&entry.metadata()?) {
+                        skipped += 1;
+                    } else {
+                        found.push((seq, active, signal));
                     }
-                    found.push((seq, active, signal));
                 }
             }
         }
@@ -242,9 +263,9 @@ impl Spool {
         // seq (false < true), so a duplicate seq, which only foreign files
         // can cause, never makes `recover` rename over a closed segment.
         found.sort_unstable();
-        let next_seq = match found.last() {
+        let next_seq = match last_seq {
             None => 0,
-            Some(&(max, _, _)) => max.checked_add(1).ok_or_else(seq_exhausted)?,
+            Some(max) => max.checked_add(1).ok_or_else(seq_exhausted)?,
         };
 
         let mut spool = Spool {
@@ -256,10 +277,12 @@ impl Spool {
             next_seq,
             segment_bytes: SEGMENT_BYTES,
             segment_age: SEGMENT_AGE,
+            skipped,
         };
         for (seq, active, signal) in found {
-            if !spool.segments.contains_key(&seq) {
-                spool.recover(seq, signal, active);
+            // A seq already taken leaves both files as they are.
+            if spool.segments.contains_key(&seq) || !spool.recover(seq, signal, active) {
+                spool.skipped += 1;
             }
         }
         Ok(spool)
@@ -383,6 +406,15 @@ impl Spool {
         self.oldest(signal).is_some()
     }
 
+    /// Segment files [`Spool::open`] left unread: they break the rules on
+    /// [`SpoolConfig::dir`], another segment file already uses their seq, or
+    /// they could not be inspected or closed. They are left untouched and do
+    /// not count toward `max_bytes`. After fixing or renaming them, reopen
+    /// the spool.
+    pub fn skipped_segments(&self) -> usize {
+        self.skipped
+    }
+
     // ── Internals ───────────────────────────────────────────────────────
 
     /// Delete every segment whose newest record is older than `max_age`.
@@ -408,25 +440,26 @@ impl Spool {
     }
 
     /// Index a segment found by `open`. A leftover active segment is closed
-    /// (crash recovery), an empty one is deleted, and one that cannot be
-    /// inspected or renamed is left alone and not indexed.
-    fn recover(&mut self, seq: u64, signal: usize, active: bool) {
+    /// (crash recovery) and an empty one is deleted. Returns false for one
+    /// that cannot be inspected or closed, which is left alone and not
+    /// indexed.
+    fn recover(&mut self, seq: u64, signal: usize, active: bool) -> bool {
         let ext = if active { ACTIVE } else { CLOSED };
         let mut path = segment_path(&self.config.dir, signal, seq, ext);
         let Ok(meta) = fs::metadata(&path) else {
-            return;
+            return false;
         };
         if !meta.is_file() {
-            return;
+            return false;
         }
         if meta.len() == 0 {
             let _ = fs::remove_file(&path);
-            return;
+            return true;
         }
         if active {
             let closed = segment_path(&self.config.dir, signal, seq, CLOSED);
-            if fs::rename(&path, &closed).is_err() {
-                return;
+            if close_segment(&path, &closed).is_err() {
+                return false;
             }
             path = closed;
         }
@@ -440,6 +473,7 @@ impl Spool {
         };
         self.bytes += info.bytes;
         self.segments.insert(seq, info);
+        true
     }
 
     /// The oldest segment of `signal`.
@@ -503,7 +537,7 @@ impl Spool {
         drop(active.file);
         let from = segment_path(&self.config.dir, signal, active.seq, ACTIVE);
         let to = segment_path(&self.config.dir, signal, active.seq, CLOSED);
-        fs::rename(from, to)
+        close_segment(&from, &to)
     }
 
     /// Write one framed record to the active segment of `signal`.
@@ -559,29 +593,179 @@ impl Spool {
 
 // ── Files ───────────────────────────────────────────────────────────────
 
+/// Walk from the root down so an untrusted ancestor cannot redirect checks
+/// or directory creation. Use the checked absolute path throughout.
+fn prepare_spool_dir(path: &Path) -> io::Result<PathBuf> {
+    if path
+        .components()
+        .any(|c| c == std::path::Component::ParentDir)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "spool path must not contain '..'",
+        ));
+    }
+    // Strip trailing separators and dots: metadata for `link/` or
+    // `link/.` can describe the target rather than the link itself.
+    let path: PathBuf = std::path::absolute(path)?.components().collect();
+    let ancestors: Vec<_> = path.ancestors().skip(1).collect();
+    for ancestor in ancestors.into_iter().rev() {
+        ensure_dir(ancestor, Rule::Ancestor)?;
+    }
+    ensure_dir(&path, Rule::Listed)?;
+    Ok(path)
+}
+
+/// Close a segment without replacing a file that recovery skipped (or
+/// any other existing destination, including a dangling symlink).
+fn close_segment(from: &Path, to: &Path) -> io::Result<()> {
+    // All spool writers hold the directory lock, and on Unix the
+    // validated directories prevent untrusted users replacing entries.
+    match fs::symlink_metadata(to) {
+        Ok(_) => Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!("spool segment {} already exists", to.display()),
+        )),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => fs::rename(from, to),
+        Err(error) => Err(error),
+    }
+}
+
 fn ensure_private_dir(path: &Path) -> io::Result<()> {
-    let mut builder = fs::DirBuilder::new();
-    builder.recursive(true);
+    ensure_dir(path, Rule::Private)
+}
+
+/// Check each entry without following links. Create only this directory,
+/// never missing parents through an unchecked path.
+fn ensure_dir(path: &Path, rule: Rule) -> io::Result<()> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            let builder = fs::DirBuilder::new();
+            #[cfg(unix)]
+            let builder = {
+                let mut builder = builder;
+                builder.mode(0o700);
+                builder
+            };
+            match builder.create(path) {
+                Ok(()) => {}
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(err) => return Err(err),
+            }
+            fs::symlink_metadata(path)?
+        }
+        Err(err) => return Err(err),
+    };
+    reject_link(path, &meta)?;
+    if !meta.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotADirectory,
+            format!("spool path {} must be a directory", path.display()),
+        ));
+    }
     #[cfg(unix)]
-    builder.mode(0o700);
-    builder.create(path)?;
-    #[cfg(unix)]
-    require_private(path, &fs::symlink_metadata(path)?)?;
+    require_safe(path, &meta, rule)?;
+    #[cfg(not(unix))]
+    let _ = rule;
     Ok(())
 }
 
-#[cfg(unix)]
-fn require_private(path: &Path, meta: &fs::Metadata) -> io::Result<()> {
-    if meta.file_type().is_symlink() || meta.permissions().mode() & 0o077 != 0 {
+fn is_link(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+    }
+    #[cfg(not(windows))]
+    {
+        meta.file_type().is_symlink()
+    }
+}
+
+fn reject_link(path: &Path, meta: &fs::Metadata) -> io::Result<()> {
+    if is_link(meta) {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             format!(
-                "spool path {} must not be a symlink or accessible to group/other users",
+                "spool path {} must not be a symlink or reparse point",
                 path.display()
             ),
         ));
     }
     Ok(())
+}
+
+/// Whether a segment file breaks the rules on [`SpoolConfig::dir`], from
+/// metadata that does not follow symlinks. Directories named like segments
+/// are left to `recover`.
+#[cfg(unix)]
+fn is_exposed(meta: &fs::Metadata) -> bool {
+    !meta.is_dir() && !is_safe(meta, Rule::Private)
+}
+
+#[cfg(not(unix))]
+fn is_exposed(meta: &fs::Metadata) -> bool {
+    is_link(meta)
+}
+
+/// Ownership and access requirements for spool paths on Unix.
+#[derive(Clone, Copy)]
+enum Rule {
+    /// Signal directories, segment files and the lock file: owned by the
+    /// effective user, no access for group or other users.
+    Private,
+    /// The spool directory: owned by the effective user or root, not
+    /// writable by group or other users.
+    Listed,
+    /// A directory above the spool directory: as `Listed`, or sticky.
+    Ancestor,
+}
+
+#[cfg(unix)]
+fn require_safe(path: &Path, meta: &fs::Metadata, rule: Rule) -> io::Result<()> {
+    if is_safe(meta, rule) {
+        return Ok(());
+    }
+    let requirement = match rule {
+        Rule::Private => "be owned by this user and not be accessible to group or other users",
+        Rule::Listed => "belong to this user or root and not be writable by group or other users",
+        Rule::Ancestor => {
+            "belong to this user or root and not be writable by group or other users \
+             unless sticky"
+        }
+    };
+    Err(io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        format!(
+            "spool path {} must not be a symlink, and must {requirement}",
+            path.display()
+        ),
+    ))
+}
+
+#[cfg(unix)]
+fn is_safe(meta: &fs::Metadata, rule: Rule) -> bool {
+    const STICKY: u32 = 0o1000;
+    let mode = meta.mode();
+    let shared_write = mode & 0o022 != 0;
+    let allowed = match rule {
+        Rule::Private => is_user(meta) && mode & 0o077 == 0,
+        Rule::Listed => owned_by_user_or_root(meta) && !shared_write,
+        Rule::Ancestor => owned_by_user_or_root(meta) && (!shared_write || mode & STICKY != 0),
+    };
+    allowed && !meta.file_type().is_symlink()
+}
+
+#[cfg(unix)]
+fn is_user(meta: &fs::Metadata) -> bool {
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    meta.uid() == unsafe { libc::geteuid() }
+}
+
+#[cfg(unix)]
+fn owned_by_user_or_root(meta: &fs::Metadata) -> bool {
+    meta.uid() == 0 || is_user(meta)
 }
 
 fn private_file_options() -> OpenOptions {
@@ -596,30 +780,46 @@ fn private_file_options() -> OpenOptions {
 }
 
 fn lock_dir(dir: &Path) -> io::Result<File> {
+    let path = dir.join(LOCK_FILE);
+    let mut options = private_file_options();
     #[cfg(unix)]
-    if fs::symlink_metadata(dir.join(LOCK_FILE)).is_ok_and(|meta| meta.file_type().is_symlink()) {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "spool lock must not be a symlink",
-        ));
-    }
-    let file = private_file_options()
+    options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    #[cfg(windows)]
+    options.custom_flags(0x0020_0000); // FILE_FLAG_OPEN_REPARSE_POINT
+    let file = options
         .read(true)
         .write(true)
         .create(true)
         .truncate(false)
-        .open(dir.join(LOCK_FILE))?;
-    match file.try_lock() {
-        Ok(()) => Ok(file),
-        Err(TryLockError::WouldBlock) => Err(io::Error::new(
-            io::ErrorKind::ResourceBusy,
-            format!(
-                "spool directory {} is in use by another Spool",
-                dir.display()
-            ),
-        )),
-        Err(TryLockError::Error(err)) => Err(err),
+        .open(&path)?;
+    let meta = file.metadata()?;
+    reject_link(&path, &meta)?;
+    if !meta.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "spool lock must be a regular file",
+        ));
     }
+    // Anyone who can open the lock could hold it and keep the spool closed.
+    #[cfg(unix)]
+    require_safe(&path, &meta, Rule::Private)?;
+    // A child process being spawned shares the lock until it starts its
+    // program, so a lock just released (by a Spool that was dropped) can
+    // look held for a moment. Retry briefly before giving up.
+    for _ in 0..LOCK_RETRIES {
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            Err(TryLockError::WouldBlock) => std::thread::sleep(LOCK_RETRY_DELAY),
+            Err(TryLockError::Error(err)) => return Err(err),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::ResourceBusy,
+        format!(
+            "spool directory {} is in use by another Spool",
+            dir.display()
+        ),
+    ))
 }
 
 fn seq_exhausted() -> io::Error {
@@ -750,583 +950,4 @@ fn crc32c(parts: &[&[u8]]) -> u32 {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::time::UNIX_EPOCH;
-
-    /// A unique scratch directory, removed on drop (also when a test fails).
-    struct TestDir(PathBuf);
-
-    impl TestDir {
-        fn new(test: &str) -> Self {
-            let nanos = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos();
-            let name = format!("rolly-spool-{}-{test}-{nanos}", std::process::id());
-            Self(std::env::temp_dir().join(name))
-        }
-
-        fn config(&self) -> SpoolConfig {
-            SpoolConfig::new(self.0.clone())
-        }
-
-        /// Files in one signal directory, oldest first.
-        fn files(&self, signal: usize) -> Vec<PathBuf> {
-            let mut files: Vec<PathBuf> = fs::read_dir(self.0.join(SIGNALS[signal]))
-                .unwrap()
-                .map(|entry| entry.unwrap().path())
-                .collect();
-            files.sort();
-            files
-        }
-
-        /// Sum of all segment file sizes on disk.
-        fn disk_bytes(&self) -> u64 {
-            (0..SIGNALS.len())
-                .flat_map(|signal| self.files(signal))
-                .map(|path| fs::metadata(path).unwrap().len())
-                .sum()
-        }
-    }
-
-    impl Drop for TestDir {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
-
-    /// Read and consume everything, signal by signal, one whole segment at
-    /// a time.
-    fn drain(spool: &mut Spool) -> Vec<(usize, Vec<u8>)> {
-        let mut out = Vec::new();
-        for signal in 0..SIGNALS.len() {
-            let mut last_seq = None;
-            while let (Some(chunk), discards) = spool.read(signal, usize::MAX).unwrap() {
-                assert_eq!(discards, Discards::default());
-                assert!(last_seq < Some(chunk.seq), "segments out of order");
-                last_seq = Some(chunk.seq);
-                spool.consume(&chunk).unwrap();
-                out.push((chunk.signal, chunk.body));
-            }
-            assert!(!spool.has_data(signal));
-        }
-        out
-    }
-
-    /// Bytes on disk for a record of `len` payload bytes.
-    fn framed(len: usize) -> u64 {
-        (HEADER_LEN + len) as u64
-    }
-
-    fn body(records: &[&str]) -> Vec<u8> {
-        records.concat().into_bytes()
-    }
-
-    fn has_ext(path: &Path, ext: &str) -> bool {
-        path.extension() == Some(OsStr::new(ext))
-    }
-
-    #[test]
-    fn crc32c_matches_check_value() {
-        assert_eq!(crc32c(&[b"123456789"]), 0xE306_9283);
-        assert_eq!(crc32c(&[b"1234", b"", b"56789"]), 0xE306_9283);
-        assert_eq!(crc32c(&[b""]), 0);
-    }
-
-    #[test]
-    fn config_defaults() {
-        let config = SpoolConfig::new("/tmp/x");
-        assert_eq!(config.max_bytes, 64 * 1024 * 1024);
-        assert_eq!(config.max_age, Duration::from_secs(86_400));
-    }
-
-    #[test]
-    fn round_trip_across_signals() {
-        let dir = TestDir::new("round_trip");
-        let mut spool = Spool::open(dir.config()).unwrap();
-        assert!(spool.segments.is_empty());
-
-        let writes = [
-            (TRACES, "t1"),
-            (LOGS, "l1"),
-            (TRACES, "t2"),
-            (METRICS, "m1"),
-            (LOGS, "l2"),
-        ];
-        for (signal, record) in writes {
-            let discards = spool.append(signal, record.as_bytes(), 1).unwrap();
-            assert_eq!(discards, Discards::default());
-        }
-        assert_eq!(spool.bytes, 5 * framed(2));
-        assert_eq!(dir.disk_bytes(), spool.bytes);
-
-        assert_eq!(
-            drain(&mut spool),
-            vec![
-                (TRACES, body(&["t1", "t2"])),
-                (LOGS, body(&["l1", "l2"])),
-                (METRICS, body(&["m1"])),
-            ]
-        );
-        assert!(spool.segments.is_empty());
-        assert_eq!(spool.bytes, 0);
-        assert_eq!(dir.disk_bytes(), 0);
-    }
-
-    #[test]
-    fn size_rotation_replays_in_order() {
-        let dir = TestDir::new("size_rotation");
-        let mut spool = Spool::open(dir.config()).unwrap();
-        spool.segment_bytes = 3 * framed(2); // three records per segment
-
-        let written: Vec<Vec<u8>> = (0..10u8).map(|i| vec![i; 2]).collect();
-        for record in &written {
-            spool.append(TRACES, record, 1).unwrap();
-        }
-        assert_eq!(dir.files(TRACES).len(), 4);
-
-        let segments = drain(&mut spool);
-        assert_eq!(segments.len(), 4);
-        let replayed: Vec<u8> = segments.into_iter().flat_map(|(_, body)| body).collect();
-        assert_eq!(replayed, written.concat());
-    }
-
-    #[test]
-    fn age_rotation_starts_new_segment() {
-        let dir = TestDir::new("age_rotation");
-        let mut spool = Spool::open(dir.config()).unwrap();
-        spool.segment_age = Duration::ZERO;
-
-        for record in ["a", "b", "c"] {
-            spool.append(LOGS, record.as_bytes(), 1).unwrap();
-        }
-        assert_eq!(dir.files(LOGS).len(), 3);
-        assert_eq!(
-            drain(&mut spool),
-            vec![
-                (LOGS, body(&["a"])),
-                (LOGS, body(&["b"])),
-                (LOGS, body(&["c"])),
-            ]
-        );
-    }
-
-    #[test]
-    fn read_limits_chunks_and_resumes_after_consume() {
-        let dir = TestDir::new("chunks");
-        let mut spool = Spool::open(dir.config()).unwrap();
-        for record in ["aa", "bb", "cc"] {
-            spool.append(TRACES, record.as_bytes(), 1).unwrap();
-        }
-
-        let (first, _) = spool.read(TRACES, 4).unwrap();
-        let first = first.unwrap();
-        assert_eq!((first.body.as_slice(), first.items), (&b"aabb"[..], 2));
-        // Not consumed yet, so the same records come back.
-        assert_eq!(spool.read(TRACES, 4).unwrap().0.as_ref(), Some(&first));
-
-        spool.consume(&first).unwrap();
-        // At least one record, even if it is larger than the limit.
-        let (rest, _) = spool.read(TRACES, 1).unwrap();
-        let rest = rest.unwrap();
-        assert_eq!((rest.body.as_slice(), rest.items), (&b"cc"[..], 1));
-
-        // Consuming a stale chunk changes nothing.
-        spool.consume(&first).unwrap();
-        assert_eq!(spool.read(TRACES, 1).unwrap().0.as_ref(), Some(&rest));
-
-        // The fully consumed segment is deleted.
-        spool.consume(&rest).unwrap();
-        assert!(spool.segments.is_empty());
-        assert!(dir.files(TRACES).is_empty());
-    }
-
-    #[test]
-    fn zero_byte_limit_reads_only_one_record_even_when_empty() {
-        let dir = TestDir::new("read_one_empty");
-        let mut spool = Spool::open(dir.config()).unwrap();
-        spool.append(TRACES, b"", 1).unwrap();
-        spool.append(TRACES, b"", 1).unwrap();
-        let chunk = spool.read(TRACES, 0).unwrap().0.unwrap();
-        assert_eq!(chunk.record_count(), 1);
-        assert_eq!(chunk.items, 1);
-        spool.consume(&chunk).unwrap();
-        assert_eq!(spool.read(TRACES, 0).unwrap().0.unwrap().items, 1);
-    }
-
-    #[test]
-    fn signals_are_read_independently() {
-        let dir = TestDir::new("independent");
-        let mut spool = Spool::open(dir.config()).unwrap();
-        spool.append(TRACES, b"t1", 1).unwrap();
-        spool.append(LOGS, b"l1", 1).unwrap();
-        assert!(spool.has_data(TRACES) && spool.has_data(LOGS));
-        assert!(!spool.has_data(METRICS));
-
-        // Unsent older traces do not hold logs back.
-        let logs = spool.read(LOGS, usize::MAX).unwrap().0.unwrap();
-        assert_eq!(logs.body, b"l1");
-        spool.consume(&logs).unwrap();
-        assert!(!spool.has_data(LOGS));
-        assert_eq!(drain(&mut spool), vec![(TRACES, body(&["t1"]))]);
-    }
-
-    #[test]
-    fn byte_cap_evicts_oldest_segments() {
-        let dir = TestDir::new("byte_cap");
-        let mut config = dir.config();
-        config.max_bytes = 600;
-        let mut spool = Spool::open(config).unwrap();
-        spool.segment_bytes = 200; // two 100-byte records per segment
-        let record = |i: u8| vec![i; 100 - HEADER_LEN];
-
-        for i in 0..6 {
-            let discards = spool.append(TRACES, &record(i), 1).unwrap();
-            assert_eq!(discards, Discards::default());
-        }
-        assert_eq!(spool.bytes, 600);
-
-        // Full: the oldest segment (records 0 and 1) makes room.
-        let discards = spool.append(LOGS, &record(6), 1).unwrap();
-        assert_eq!(
-            discards,
-            Discards {
-                full: 2,
-                ..Discards::default()
-            }
-        );
-        assert_eq!(spool.bytes, 500);
-        assert_eq!(dir.disk_bytes(), 500);
-
-        // A record that can never fit is discarded without touching disk.
-        let discards = spool.append(TRACES, &[0; 601 - HEADER_LEN], 3).unwrap();
-        assert_eq!(
-            discards,
-            Discards {
-                oversized: 3,
-                ..Discards::default()
-            }
-        );
-        assert_eq!(spool.bytes, 500);
-        assert_eq!(dir.disk_bytes(), 500);
-
-        assert_eq!(
-            drain(&mut spool),
-            vec![
-                (TRACES, [record(2), record(3)].concat()),
-                (TRACES, [record(4), record(5)].concat()),
-                (LOGS, record(6)),
-            ]
-        );
-
-        // A record of exactly max_bytes fits, evicting everything else,
-        // including the active segments of other signals.
-        spool.append(TRACES, &record(7), 1).unwrap();
-        spool.append(LOGS, &record(8), 1).unwrap();
-        let discards = spool.append(METRICS, &[9; 600 - HEADER_LEN], 1).unwrap();
-        assert_eq!(discards.full, 2);
-        assert_eq!(spool.bytes, 600);
-        assert_eq!(dir.disk_bytes(), 600);
-
-        // The next append evicts the full-size record; LOGS starts afresh.
-        let discards = spool.append(LOGS, &record(10), 1).unwrap();
-        assert_eq!(discards.full, 1);
-        assert_eq!(drain(&mut spool), vec![(LOGS, record(10))]);
-    }
-
-    #[test]
-    fn eviction_counts_only_unconsumed_items() {
-        let dir = TestDir::new("evict_consumed");
-        let mut config = dir.config();
-        config.max_bytes = 3 * framed(2);
-        let mut spool = Spool::open(config).unwrap();
-        for record in ["t1", "t2", "t3"] {
-            spool.append(TRACES, record.as_bytes(), 10).unwrap();
-        }
-        let (chunk, _) = spool.read(TRACES, 2).unwrap();
-        spool.consume(&chunk.unwrap()).unwrap();
-
-        let discards = spool.append(LOGS, b"l1", 1).unwrap();
-        assert_eq!(discards.full, 20);
-        assert_eq!(drain(&mut spool), vec![(LOGS, body(&["l1"]))]);
-    }
-
-    /// Write two traces records and one logs record, then backdate the
-    /// traces segment by two hours. `max_age` is one hour.
-    fn spool_with_old_traces(dir: &TestDir) -> Spool {
-        let mut config = dir.config();
-        config.max_age = Duration::from_secs(3600);
-        let mut spool = Spool::open(config.clone()).unwrap();
-        spool.append(TRACES, b"old1", 1).unwrap();
-        spool.append(TRACES, b"old2", 1).unwrap();
-        spool.append(LOGS, b"fresh", 1).unwrap();
-        drop(spool);
-
-        let traces = dir.files(TRACES).remove(0);
-        let file = File::options().append(true).open(&traces).unwrap();
-        file.set_modified(SystemTime::now() - Duration::from_secs(7200))
-            .unwrap();
-        drop(file);
-
-        // The index takes modified times from disk on open.
-        Spool::open(config).unwrap()
-    }
-
-    #[test]
-    fn read_deletes_expired_segments_first() {
-        let dir = TestDir::new("expire");
-        let mut spool = spool_with_old_traces(&dir);
-
-        let (chunk, discards) = spool.read(LOGS, usize::MAX).unwrap();
-        assert_eq!(
-            discards,
-            Discards {
-                expired: 2,
-                ..Discards::default()
-            }
-        );
-        assert!(dir.files(TRACES).is_empty());
-        assert_eq!(chunk.unwrap().body, b"fresh");
-    }
-
-    #[test]
-    fn append_expires_old_segments() {
-        let dir = TestDir::new("append_expire");
-        let mut spool = spool_with_old_traces(&dir);
-
-        let discards = spool.append(METRICS, b"new", 1).unwrap();
-        assert_eq!(discards.expired, 2);
-        assert_eq!(
-            drain(&mut spool),
-            vec![(LOGS, body(&["fresh"])), (METRICS, body(&["new"]))]
-        );
-    }
-
-    #[test]
-    fn reopen_recovers_active_segment() {
-        let dir = TestDir::new("reopen");
-        let mut spool = Spool::open(dir.config()).unwrap();
-        spool.append(TRACES, b"a", 1).unwrap();
-        spool.append(TRACES, b"b", 1).unwrap();
-        drop(spool); // without closing the active segment, like a crash
-        assert!(has_ext(&dir.files(TRACES)[0], ACTIVE));
-
-        let mut spool = Spool::open(dir.config()).unwrap();
-        assert!(has_ext(&dir.files(TRACES)[0], CLOSED));
-        assert_eq!(spool.bytes, 2 * framed(1));
-
-        // New records go to a new segment after the recovered one.
-        spool.append(TRACES, b"c", 1).unwrap();
-        assert_eq!(
-            drain(&mut spool),
-            vec![(TRACES, body(&["a", "b"])), (TRACES, body(&["c"]))]
-        );
-    }
-
-    /// Read the first chunk, consume it, and return it with what the next
-    /// read finds.
-    fn read_past_corruption(spool: &mut Spool) -> (Chunk, Option<Chunk>, Discards) {
-        let (chunk, discards) = spool.read(TRACES, usize::MAX).unwrap();
-        assert_eq!(discards, Discards::default());
-        let chunk = chunk.unwrap();
-        spool.consume(&chunk).unwrap();
-        let (next, discards) = spool.read(TRACES, usize::MAX).unwrap();
-        (chunk, next, discards)
-    }
-
-    #[test]
-    fn torn_tail_is_cut_off_and_reported() {
-        let mut torn_record = 100u32.to_le_bytes().to_vec(); // promises 100 bytes
-        torn_record.extend_from_slice(&[0; 4 + 4 + 5]); // items, CRC, only 5 bytes
-        let partial_header = vec![1, 2, 3];
-
-        for (case, tail) in [("record", torn_record), ("header", partial_header)] {
-            let dir = TestDir::new(&format!("torn_{case}"));
-            let mut spool = Spool::open(dir.config()).unwrap();
-            spool.append(TRACES, b"one", 1).unwrap();
-            spool.append(TRACES, b"two", 1).unwrap();
-            drop(spool);
-
-            let path = dir.files(TRACES).remove(0);
-            let mut file = File::options().append(true).open(&path).unwrap();
-            file.write_all(&tail).unwrap();
-            drop(file);
-
-            let mut spool = Spool::open(dir.config()).unwrap();
-            let indexed: u64 = spool.segments.values().map(|info| info.items).sum();
-            assert_eq!(indexed, 2, "{case}");
-
-            let (chunk, next, discards) = read_past_corruption(&mut spool);
-            assert_eq!(chunk.body, b"onetwo", "{case}");
-            assert_eq!(next, None, "{case}");
-            assert_eq!(
-                discards,
-                Discards {
-                    corrupt: 1,
-                    ..Discards::default()
-                },
-                "{case}"
-            );
-            assert!(spool.segments.is_empty(), "{case}");
-        }
-    }
-
-    #[test]
-    fn crc_mismatch_stops_the_segment() {
-        let dir = TestDir::new("crc_mismatch");
-        let mut spool = Spool::open(dir.config()).unwrap();
-        for record in ["aaaa", "bbbb", "cccc"] {
-            spool.append(TRACES, record.as_bytes(), 1).unwrap();
-        }
-        drop(spool);
-
-        // Flip the first payload byte of the second record.
-        let path = dir.files(TRACES).remove(0);
-        let mut data = fs::read(&path).unwrap();
-        data[(HEADER_LEN + 4) + HEADER_LEN] ^= 0xFF;
-        fs::write(path, data).unwrap();
-
-        let mut spool = Spool::open(dir.config()).unwrap();
-        let (chunk, next, discards) = read_past_corruption(&mut spool);
-        assert_eq!(chunk.body, b"aaaa");
-        assert_eq!(next, None);
-        assert_eq!(discards.corrupt, 1);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn new_spool_directories_and_files_are_private() {
-        let dir = TestDir::new("private");
-        let mut spool = Spool::open(dir.config()).unwrap();
-        spool.append(TRACES, b"private telemetry", 1).unwrap();
-        for path in [
-            dir.0.clone(),
-            dir.0.join(SIGNALS[TRACES]),
-            dir.0.join(LOCK_FILE),
-            dir.files(TRACES).remove(0),
-        ] {
-            let mode = fs::metadata(path).unwrap().permissions().mode();
-            assert_eq!(mode & 0o077, 0);
-        }
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn refuses_exposed_existing_spool_directories_and_segments() {
-        let dir = TestDir::new("exposed");
-        let mut spool = Spool::open(dir.config()).unwrap();
-        spool.append(TRACES, b"private telemetry", 1).unwrap();
-        drop(spool);
-
-        for (path, exposed, private) in [
-            (dir.0.clone(), 0o755, 0o700),
-            (dir.0.join(SIGNALS[TRACES]), 0o750, 0o700),
-            (dir.files(TRACES).remove(0), 0o644, 0o600),
-        ] {
-            fs::set_permissions(&path, fs::Permissions::from_mode(exposed)).unwrap();
-            assert_eq!(
-                Spool::open(dir.config()).unwrap_err().kind(),
-                io::ErrorKind::PermissionDenied
-            );
-            assert_eq!(
-                fs::metadata(&path).unwrap().permissions().mode() & 0o777,
-                exposed
-            );
-            fs::set_permissions(path, fs::Permissions::from_mode(private)).unwrap();
-        }
-        assert!(Spool::open(dir.config()).unwrap().has_data(TRACES));
-    }
-
-    #[test]
-    fn lock_allows_one_spool_per_directory() {
-        let dir = TestDir::new("lock");
-        let first = Spool::open(dir.config()).unwrap();
-
-        let err = Spool::open(dir.config()).unwrap_err();
-        assert!(err.to_string().contains("in use"), "{err}");
-
-        drop(first);
-        Spool::open(dir.config()).unwrap();
-    }
-
-    #[test]
-    fn read_closes_the_active_segment() {
-        let dir = TestDir::new("read_closes");
-        let mut spool = Spool::open(dir.config()).unwrap();
-        spool.append(TRACES, b"first", 1).unwrap();
-
-        let first = spool.read(TRACES, usize::MAX).unwrap().0.unwrap();
-        assert_eq!(first.body, b"first");
-        assert!(has_ext(&dir.files(TRACES)[0], CLOSED));
-
-        spool.append(TRACES, b"second", 1).unwrap();
-        assert_eq!(dir.files(TRACES).len(), 2);
-
-        spool.consume(&first).unwrap();
-        let second = spool.read(TRACES, usize::MAX).unwrap().0.unwrap();
-        assert!(second.seq > first.seq);
-        assert_eq!(second.body, b"second");
-    }
-
-    #[test]
-    fn vanished_segment_is_dropped_from_index() {
-        let dir = TestDir::new("vanished");
-        let mut spool = Spool::open(dir.config()).unwrap();
-        spool.append(TRACES, b"gone", 1).unwrap();
-        spool.append(LOGS, b"kept", 1).unwrap();
-
-        let traces = spool.read(TRACES, usize::MAX).unwrap().0.unwrap();
-        fs::remove_file(&dir.files(TRACES)[0]).unwrap();
-
-        assert_eq!(
-            spool.read(TRACES, usize::MAX).unwrap(),
-            (None, Discards::default())
-        );
-        assert!(!spool.has_data(TRACES));
-        assert_eq!(spool.bytes, framed(4));
-        let logs = spool.read(LOGS, usize::MAX).unwrap().0.unwrap();
-        assert!(logs.seq > traces.seq);
-        assert_eq!(logs.body, b"kept");
-    }
-
-    #[test]
-    fn open_skips_foreign_files_and_deletes_empty_segments() {
-        let dir = TestDir::new("foreign");
-        let traces = dir.0.join(SIGNALS[TRACES]);
-        ensure_private_dir(&traces.join("00000000000000000005.seg")).unwrap();
-        for name in [
-            "notes.txt",
-            "123.seg",
-            "99999999999999999999.seg", // 20 digits, but > u64::MAX
-            "0000000000000000000x.seg",
-            "00000000000000000003.seg.bak",
-        ] {
-            fs::write(traces.join(name), b"junk").unwrap();
-        }
-        private_file_options()
-            .write(true)
-            .create_new(true)
-            .open(traces.join("00000000000000000007.seg"))
-            .unwrap();
-
-        let mut spool = Spool::open(dir.config()).unwrap();
-        assert!(spool.segments.is_empty());
-        assert_eq!(spool.bytes, 0);
-        assert!(!traces.join("00000000000000000007.seg").exists());
-        assert!(traces.join("notes.txt").exists());
-
-        // Seqs continue after the highest one seen on disk.
-        spool.append(TRACES, b"x", 1).unwrap();
-        assert_eq!(spool.read(TRACES, usize::MAX).unwrap().0.unwrap().seq, 8);
-    }
-
-    #[test]
-    fn unknown_signal_is_rejected() {
-        let dir = TestDir::new("unknown_signal");
-        let mut spool = Spool::open(dir.config()).unwrap();
-        let err = spool.append(SIGNALS.len(), b"x", 1).unwrap_err();
-        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
-        assert!(spool.segments.is_empty());
-    }
-}
+mod tests;

@@ -82,3 +82,13 @@ jobs:
         if: failure()
       - run: docker rm -f rolly-collector
         if: always()
+
+  # The spool's Windows paths: junctions and other reparse points are refused.
+  spool-windows:
+    name: Spool (Windows)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test -p rolly --lib spool

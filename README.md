@@ -220,9 +220,36 @@ let _guard = try_init_global_with_limits(config, ExporterLimits {
 
 When an upload fails because the collector looks unavailable (HTTP 429, 502, 503 or 504, a refused or dropped connection, or the export deadline), the batch is written to disk instead of being dropped. Each signal's endpoint is tracked on its own. While one looks unavailable, new batches of that signal go straight to disk, and the exporter probes the endpoint by replaying its oldest spooled data, with a backoff from 1 to 30 seconds that also honors `Retry-After`. Once it answers, spooled batches are replayed oldest first, merged into requests of up to 1 MiB (a single original batch can be larger), alongside live traffic and without using its concurrency slots. Rejected batches, partial rejections and unconfirmed deliveries are never spooled, and neither are cumulative metric snapshots: the next snapshot supersedes them.
 
-If a merged replay gets HTTP 400 or 413, the exporter falls back to sending original batches individually for that signal. A rejected merged request never deletes its constituent batches. Successful uploads, partial or unconfirmed acknowledgments, and original batches rejected with HTTP 400 or 413 are not replayed again. Other failures, such as authentication, TLS or DNS errors, keep the data on disk and back off. Data of a signal the exporter does not send stays on disk until it expires.
+If a merged replay gets HTTP 400 or 413, the exporter halves the request size for that signal and retries, down to single batches, until its spooled data is drained. A rejected merged request never deletes its constituent batches. Successful uploads, partial or unconfirmed acknowledgments, and original batches rejected with HTTP 400 or 413 are not replayed again. Other failures, such as authentication, TLS or DNS errors, keep the data on disk and back off. Data of a signal the exporter does not send stays on disk until it expires.
 
-The spool keeps at most `max_bytes` in 4 MiB segment files and deletes the oldest segment when full; data older than `max_age` is deleted too. Both count as drops, per payload. Spooled data survives restarts, so delivery is at-least-once: a dropped connection during replay can resend batches, and after a restart a partly replayed segment is replayed from its start. Writes are not fsynced. Use one directory per process; a second exporter on the same directory runs without a spool. On Unix, new spool directories and segment files are created with owner-only permissions (0700 and 0600). If using an existing spool, restrict its directories and segments to the service account before starting the exporter. It refuses to open a spool that is accessible to group or other users; on platforms without Unix modes, configure equivalent permissions yourself. Any disk error, or a disk operation that takes longer than the export deadline, turns the spool off with one warning.
+The spool keeps at most `max_bytes` in 4 MiB segment files and deletes the oldest segment when full; data older than `max_age` is deleted too, and a batch larger than `max_bytes` is not kept. All three count as drops, per payload, and so does a batch held back from an unavailable endpoint that cannot be written to disk. A batch whose upload failed and that cannot be written is a failed delivery, reported but not counted. Spooled data survives restarts, so delivery is at-least-once: a dropped connection during replay can resend batches, and after a restart a partly replayed segment is replayed from its start. Writes are not fsynced. Use one directory per process; a second exporter on the same directory runs without a spool. Any disk error, or a disk operation that takes longer than the export deadline, turns the spool off with one warning.
+
+Use a spool path with no symlink components, Windows reparse points (including junctions), or `..`. For example, on macOS use `/private/tmp` rather than `/tmp`. The spool checks each parent before creating a child directory.
+
+On Unix, the spool checks ownership and permissions when it opens, and never changes them:
+
+- The spool directory must belong to the service account or root. It may be readable by others, such as the 0755 of `mkdir` or systemd's `StateDirectory=`, but it must not be writable by group or other users. Ancestors must be owned by the service account or root; any group- or world-writable ancestor must have the sticky bit set.
+- The `traces`, `logs` and `metrics` directories inside it are created 0700, and segment files and the `.lock` file 0600. They must be owned by the service account. A signal directory or lock file that others can access, that another user owns, or that is a symlink keeps the exporter from opening the spool.
+- A segment file that is not a regular 0600 file owned by the service account, or whose sequence number another segment file already uses, is left unread and outside the byte and age limits, with one warning, so the spool keeps working. Fix or rename it and restart to replay it. Recovery never overwrites an existing segment file.
+
+In containers, a Kubernetes `emptyDir` (0777), a volume prepared with `fsGroup`, and the group-writable directories OpenShift uses for its arbitrary UIDs are writable by others without the sticky bit, so the spool refuses them, as its directory or above it. Make the mount sticky before the service starts, for example with an init container that runs as root, and point `dir` at a subdirectory, which the service creates 0700 under its own UID, arbitrary or not:
+
+```yaml
+initContainers:
+  - name: spool-permissions
+    image: busybox
+    command: ["chmod", "1777", "/var/spool/my-service"]
+    securityContext:
+      runAsUser: 0
+    volumeMounts:
+      - name: spool
+        mountPath: /var/spool/my-service
+# and in the service: SpoolConfig::new("/var/spool/my-service/telemetry")
+```
+
+Where no container may run as root, as under OpenShift's default `restricted-v2` SCC, use a directory under `/tmp` of the container filesystem instead. It outlasts collector outages but not container restarts.
+
+On platforms without Unix modes, configure equivalent permissions yourself.
 
 ## OTel Semantic Fields
 

@@ -10,8 +10,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 - Tokio standalone metrics export from an app-owned registry, with a 60-second default interval, OTLP instrument units, and opt-in exemplars.
 - `try_init_global_with_limits` sets exporter memory budgets and the export deadline when installing the global subscriber.
-- Opt-in disk spool for the Tokio exporter (`ExporterLimits::disk`). Batches the collector could not take are kept on disk (default 64 MiB and 24 hours, oldest dropped first) and replayed oldest first once it answers. Each signal's endpoint is tracked on its own: while one is unavailable, new batches of that signal go to disk untried and the endpoint is probed with a 1–30 second backoff that honors `Retry-After`. Spooled data is deleted only once the collector takes it or refuses it as invalid. Cumulative metric snapshots are never spooled.
-- `rolly::spool`: a std-only, size- and age-bounded on-disk segment store for the runtime crates.
+- Opt-in disk spool for the Tokio exporter (`ExporterLimits::disk`). Batches the collector could not take are kept on disk (default 64 MiB and 24 hours, oldest dropped first) and replayed oldest first once it answers. Each signal's endpoint is tracked on its own: while one is unavailable, new batches of that signal go to disk untried and the endpoint is probed with a 1–30 second backoff that honors `Retry-After`. Spooled data is deleted only once the collector takes it or refuses it as invalid; if it refuses a merged replay as invalid or too large, the request size is halved until it fits, down to single batches. Cumulative metric snapshots are never spooled. Each dropped payload is counted once. Symlinked spool paths and ancestors are refused. On Unix, spool files are owner-only; a spool directory others can write to, or a signal directory or lock file others can access, is refused, and an unsafe segment file, or one whose sequence number is taken, is skipped with a warning.
+- `rolly::spool`: a size- and age-bounded on-disk segment store for the runtime crates.
 - `rolly::add_dropped_total` adds to the drop counter in one step.
 
 ### Changed
@@ -27,7 +27,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Breaking:** `MetricsExportConfig::start_time` is removed. Cumulative points use the registry's creation time as `start_time_unix_nano`.
 
 ### Fixed
-- Disk replay falls back to original batches if a merged request is rejected. Unix spool files are private by default, and oversized spooled batches count each dropped payload once.
 - A panicking metrics upload no longer stops metrics export for the rest of the process.
 - Metrics collection recovers from a poisoned lock instead of panicking, including in `TelemetryGuard::drop`.
 - Very large metrics or USE intervals (such as `Duration::MAX`) no longer panic.

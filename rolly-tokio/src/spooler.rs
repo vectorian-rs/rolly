@@ -17,15 +17,14 @@ use tokio::time::timeout;
 
 use crate::buffer::lock;
 
-/// Replay merges consecutive spooled batches of one signal into requests of
-/// up to this size.
-const REPLAY_BYTES: usize = 1024 * 1024;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum AppendOutcome {
-    Stored,
-    Oversized,
-    Failed,
+/// Why a batch goes to the spool.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Spill {
+    /// Its upload failed. Losing it now is a failed delivery, not a drop.
+    UploadFailed,
+    /// Held back from an unavailable endpoint and never sent. Losing it is a
+    /// drop.
+    HeldBack,
 }
 
 pub(crate) struct Spooler {
@@ -44,14 +43,25 @@ pub(crate) struct Spooler {
 impl Spooler {
     pub(crate) async fn open(config: SpoolConfig, limit: Duration) -> Option<Arc<Self>> {
         match timeout(limit, spawn_blocking(move || Spool::open(config))).await {
-            Ok(Ok(Ok(spool))) => Some(Arc::new(Self {
-                has_data: std::array::from_fn(|signal| AtomicBool::new(spool.has_data(signal))),
-                spool: Mutex::new(Some(spool)),
-                on: AtomicBool::new(true),
-                timeout: limit,
-                warned: Default::default(),
-                warned_oversized: AtomicBool::new(false),
-            })),
+            Ok(Ok(Ok(spool))) => {
+                let skipped = spool.skipped_segments();
+                if skipped > 0 {
+                    eprintln!(
+                        "rolly-tokio: disk buffer: ignoring {skipped} segment file(s) that are not \
+                         regular files owned by this user with mode 0600, or whose sequence number \
+                         another segment file already uses; fix or rename them and restart to \
+                         replay them"
+                    );
+                }
+                Some(Arc::new(Self {
+                    has_data: std::array::from_fn(|signal| AtomicBool::new(spool.has_data(signal))),
+                    spool: Mutex::new(Some(spool)),
+                    on: AtomicBool::new(true),
+                    timeout: limit,
+                    warned: Default::default(),
+                    warned_oversized: AtomicBool::new(false),
+                }))
+            }
             Ok(Ok(Err(error))) => {
                 eprintln!("rolly-tokio: disk buffer disabled: {error}");
                 None
@@ -69,48 +79,50 @@ impl Spooler {
         self.on.load(Ordering::Relaxed) && self.has_data[signal].load(Ordering::Relaxed)
     }
 
-    /// Append one batch, counting its payloads once if it could not be stored.
+    /// Append one batch of `payloads` payloads whose upload failed, or was
+    /// not tried. Returns whether it was stored.
+    ///
+    /// A batch larger than the spool's `max_bytes` counts as dropped, once
+    /// per payload. So does a failed write of a batch that was never sent;
+    /// after a failed upload, a failed write is a failed delivery instead.
     pub(crate) async fn append(
         self: &Arc<Self>,
         signal: usize,
         body: Bytes,
         payloads: usize,
-    ) -> AppendOutcome {
+        spill: Spill,
+    ) -> bool {
         let items = u32::try_from(payloads).unwrap_or(u32::MAX);
-        let outcome = self
+        let oversized = self
             .blocking(move |spool| {
                 let mut discards = spool.append(signal, &body, items)?;
-                // Account for the incoming batch below, not in the blocking task.
-                // That task may finish later even after we have timed out.
-                let outcome = if std::mem::take(&mut discards.oversized) > 0 {
-                    AppendOutcome::Oversized
-                } else {
-                    AppendOutcome::Stored
-                };
-                Ok((outcome, discards))
+                // Count the incoming batch below, not in the blocking task,
+                // which may still finish after a timeout.
+                Ok((std::mem::take(&mut discards.oversized) > 0, discards))
             })
-            .await
-            .unwrap_or(AppendOutcome::Failed);
-
-        if outcome != AppendOutcome::Stored {
-            rolly::add_dropped_total(payloads as u64);
-            if outcome == AppendOutcome::Oversized
-                && !self.warned_oversized.swap(true, Ordering::Relaxed)
-            {
-                eprintln!("rolly-tokio: a batch is larger than the disk buffer's max_bytes; dropping it (counted by telemetry_dropped_total)");
+            .await;
+        match oversized {
+            Some(false) => return true,
+            Some(true) => {
+                if !self.warned_oversized.swap(true, Ordering::Relaxed) {
+                    eprintln!(
+                        "rolly-tokio: a batch is larger than the disk buffer's max_bytes; \
+                         dropping it (counted by telemetry_dropped_total)"
+                    );
+                }
             }
+            // The write failed or the spool is off.
+            None if spill == Spill::UploadFailed => return false,
+            None => {}
         }
-        outcome
+        rolly::add_dropped_total(payloads as u64);
+        false
     }
 
-    /// The oldest spooled batches of `signal` within the age limit, if any.
-    pub(crate) async fn read(
-        self: &Arc<Self>,
-        signal: usize,
-        one_at_a_time: bool,
-    ) -> Option<Chunk> {
-        let limit = if one_at_a_time { 0 } else { REPLAY_BYTES };
-        self.blocking(move |spool| spool.read(signal, limit))
+    /// The oldest spooled batches of `signal` within the age limit, merged
+    /// up to `max_bytes` (zero: exactly one), if any.
+    pub(crate) async fn read(self: &Arc<Self>, signal: usize, max_bytes: usize) -> Option<Chunk> {
+        self.blocking(move |spool| spool.read(signal, max_bytes))
             .await
             .flatten()
     }
