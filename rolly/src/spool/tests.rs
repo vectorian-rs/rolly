@@ -470,6 +470,30 @@ fn a_corrupt_header_does_not_inflate_the_item_count() {
 }
 
 #[test]
+fn open_checks_records_larger_than_its_read_buffer() {
+    // Three buffers and a bit, so the payload streams through several reads.
+    let large = vec![7u8; 3 * COUNT_BUFFER + 5];
+    for corrupt in [false, true] {
+        let dir = TestDir::new(&format!("large_record_{corrupt}"));
+        let mut spool = Spool::open(dir.config()).unwrap();
+        spool.append(TRACES, &large, 3).unwrap();
+        spool.append(TRACES, b"small", 1).unwrap();
+        drop(spool);
+
+        let path = dir.files(TRACES).remove(0);
+        let size = fs::metadata(&path).unwrap().len();
+        if corrupt {
+            // Past the first read, so only a streamed checksum notices.
+            let mut data = fs::read(&path).unwrap();
+            data[HEADER_LEN + 2 * COUNT_BUFFER] ^= 0xFF;
+            fs::write(&path, data).unwrap();
+        }
+        let expected = if corrupt { 0 } else { 4 };
+        assert_eq!(count_items(&path, size), expected, "corrupt: {corrupt}");
+    }
+}
+
+#[test]
 fn segments_shrink_with_a_small_spool() {
     let dir = TestDir::new("small_segments");
     let spool = Spool::open(SpoolConfig {
@@ -626,10 +650,11 @@ fn refuses_a_symlinked_spool_directory() {
 }
 
 /// On macOS the temp dir is under `/var`, a symlink to `/private/var`
-/// that root owns. Elsewhere this has nothing to check.
+/// that root owns. System links are refused like any other; use the
+/// direct path. Elsewhere this has nothing to check.
 #[cfg(unix)]
 #[test]
-fn follows_symlinked_system_ancestors() {
+fn refuses_symlinked_system_ancestors() {
     let temp = std::env::temp_dir();
     let real = temp.canonicalize().unwrap();
     if temp == real {
@@ -637,20 +662,13 @@ fn follows_symlinked_system_ancestors() {
     }
     let dir = TestDir::new("root-link");
     let through_link = temp.join(dir.0.strip_prefix(&real).unwrap());
-    let spool = Spool::open(SpoolConfig::new(through_link)).unwrap();
-    assert_eq!(spool.config.dir, dir.0);
-}
-
-#[test]
-fn link_targets_resolve_against_the_link_directory() {
-    let link = Path::new("/var/run");
-    for (target, resolved) in [
-        ("../run", "/run"),
-        ("/private/var/run", "/private/var/run"),
-        ("./sub/./dir", "/var/sub/dir"),
-    ] {
-        assert_eq!(link_target(link, Path::new(target)), Path::new(resolved));
-    }
+    assert_eq!(
+        Spool::open(SpoolConfig::new(through_link))
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::PermissionDenied
+    );
+    assert!(!dir.0.exists());
 }
 
 #[cfg(any(unix, windows))]

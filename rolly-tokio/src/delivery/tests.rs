@@ -179,6 +179,30 @@ async fn will_not_retry_before_retry_after_even_to_fit_deadline() {
     assert_eq!(requests.len(), 1);
 }
 
+#[tokio::test]
+async fn huge_retry_after_values_are_capped_not_overflowed() {
+    for value in ["18446744073709551615", "Fri, 31 Dec 9999 23:59:59 GMT"] {
+        let ((outcome, retry_at), requests) = scripted(
+            vec![reply(
+                "503 Service Unavailable",
+                &format!("Retry-After: {value}\r\n"),
+                b"",
+            )],
+            Duration::from_secs(2),
+        )
+        .await;
+        assert_eq!(
+            outcome,
+            Outcome::Http(StatusCode::SERVICE_UNAVAILABLE),
+            "{value}"
+        );
+        let wait = retry_at.unwrap() - Instant::now();
+        assert!(wait > RETRY_AFTER_MAX - Duration::from_secs(60), "{value}");
+        assert!(wait <= RETRY_AFTER_MAX, "{value}");
+        assert_eq!(requests.len(), 1, "{value}");
+    }
+}
+
 #[test]
 fn verdicts_separate_answers_outages_and_other_failures() {
     use Verdict::*;

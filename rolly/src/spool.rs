@@ -37,7 +37,7 @@
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions, TryLockError};
-use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::ops::AddAssign;
 #[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
@@ -66,12 +66,12 @@ const DEFAULT_MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// Framing before each payload: u32 length, u32 items, u32 CRC-32C.
 const HEADER_LEN: usize = 12;
+/// Read buffer for checking segments at open; payloads stream through it.
+const COUNT_BUFFER: usize = 64 * 1024;
 const LOCK_FILE: &str = ".lock";
 /// How often, and how far apart, `open` tries a lock that looks held.
 const LOCK_RETRIES: u32 = 20;
 const LOCK_RETRY_DELAY: Duration = Duration::from_millis(5);
-/// How many root-owned symlinks the spool path may pass through.
-const MAX_LINKS: u32 = 40;
 /// File extensions of closed and active segments.
 const CLOSED: &str = "seg";
 const ACTIVE: &str = "tmp";
@@ -84,10 +84,7 @@ pub struct SpoolConfig {
     /// Spool directory. Created if missing, as are its signal directories.
     ///
     /// The spool path and its ancestors must not be symlinks (or Windows
-    /// reparse points, including junctions), with one exception on Unix: an
-    /// ancestor symlink owned by root, in a directory owned by root, such as
-    /// `/tmp` and `/var` on macOS, is followed, and the path through its
-    /// target is checked instead. The path must not contain `..`.
+    /// reparse points, including junctions). The path must not contain `..`.
     ///
     /// On Unix:
     /// - The spool directory must belong to the effective user or root, and
@@ -233,9 +230,9 @@ impl Spool {
     /// directory open. Active segments left by a crash are closed and kept,
     /// empty segments are deleted, and unknown files are ignored.
     ///
-    /// Fails if the spool directory, a signal directory or the lock file is
-    /// a symlink, or if the path breaks the symlink or Unix permission rules
-    /// on [`SpoolConfig::dir`]. Unsafe segment entries, and segment files whose
+    /// Fails if the spool path, a signal directory, or the lock file is
+    /// a symlink, or if it breaks the Unix permission rules on
+    /// [`SpoolConfig::dir`]. Unsafe segment entries, and segment files whose
     /// seq another segment file already uses, are skipped and counted by
     /// [`Spool::skipped_segments`]. Existing files and permissions are never
     /// changed.
@@ -617,73 +614,13 @@ fn prepare_spool_dir(path: &Path) -> io::Result<PathBuf> {
     }
     // Strip trailing separators and dots: metadata for `link/` or
     // `link/.` can describe the target rather than the link itself.
-    let mut path: PathBuf = std::path::absolute(path)?.components().collect();
-    let mut links = 0;
-    'walk: loop {
-        let ancestors: Vec<PathBuf> = path.ancestors().skip(1).map(Path::to_owned).collect();
-        for ancestor in ancestors.into_iter().rev() {
-            if let Some(target) = root_link(&ancestor)? {
-                links += 1;
-                if links > MAX_LINKS {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "spool path has too many levels of symlinks",
-                    ));
-                }
-                // Check the path again from the root, through the target.
-                let rest = path.strip_prefix(&ancestor).map_err(io::Error::other)?;
-                path = link_target(&ancestor, &target).join(rest);
-                continue 'walk;
-            }
-            ensure_dir(&ancestor, Rule::Ancestor)?;
-        }
-        ensure_dir(&path, Rule::Listed)?;
-        return Ok(path);
+    let path: PathBuf = std::path::absolute(path)?.components().collect();
+    let ancestors: Vec<_> = path.ancestors().skip(1).collect();
+    for ancestor in ancestors.into_iter().rev() {
+        ensure_dir(ancestor, Rule::Ancestor)?;
     }
-}
-
-/// The target of a symlink that only root can change: owned by root, in a
-/// directory owned by root that the walk already checked. Such system
-/// links, like `/var` and `/tmp` on macOS, are followed; others are refused.
-#[cfg(unix)]
-fn root_link(path: &Path) -> io::Result<Option<PathBuf>> {
-    let meta = match fs::symlink_metadata(path) {
-        Ok(meta) => meta,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(err) => return Err(err),
-    };
-    let Some(parent) = path.parent() else {
-        return Ok(None);
-    };
-    if !meta.file_type().is_symlink() || meta.uid() != 0 || fs::symlink_metadata(parent)?.uid() != 0
-    {
-        return Ok(None);
-    }
-    fs::read_link(path).map(Some)
-}
-
-#[cfg(not(unix))]
-fn root_link(_: &Path) -> io::Result<Option<PathBuf>> {
-    Ok(None)
-}
-
-/// The absolute path a symlink at `link` names. Its parents are checked
-/// directories, not links, so `..` in the target is resolved by name. The
-/// result is checked again in full, so a target that is itself unusual can
-/// only fail those checks.
-fn link_target(link: &Path, target: &Path) -> PathBuf {
-    let mut path = link.parent().map(Path::to_owned).unwrap_or_default();
-    for component in target.components() {
-        match component {
-            std::path::Component::ParentDir => {
-                path.pop();
-            }
-            std::path::Component::CurDir => {}
-            // A root or prefix replaces what came before.
-            other => path.push(other),
-        }
-    }
-    path
+    ensure_dir(&path, Rule::Listed)?;
+    Ok(path)
 }
 
 /// Close a segment without replacing a file that recovery skipped (or
@@ -918,22 +855,39 @@ fn parse_segment_name(name: &OsStr) -> Option<(u64, bool)> {
 
 /// Count the items of the records in a segment of `size` bytes, up to the
 /// first torn or corrupt one, so a damaged header cannot inflate the count.
+/// Payloads are checksummed as they stream past, never held whole.
 fn count_items(path: &Path, size: u64) -> u64 {
     let Ok(file) = File::open(path) else {
         return 0;
     };
-    // Only the item count matters; the records are read and checked whole.
-    let mut chunk = Chunk {
-        signal: 0,
-        body: Vec::new(),
-        items: 0,
-        records: 0,
-        seq: 0,
-        start: 0,
-        end: 0,
-    };
-    let _ = read_records(&mut BufReader::new(file), size, &mut chunk, usize::MAX);
-    chunk.items
+    let mut reader = BufReader::with_capacity(COUNT_BUFFER, file);
+    let mut header = [0u8; HEADER_LEN];
+    let (mut pos, mut count) = (0u64, 0u64);
+    while size - pos >= HEADER_LEN as u64 && reader.read_exact(&mut header).is_ok() {
+        let (len, items, crc) = parse_header(&header);
+        let end = pos + HEADER_LEN as u64 + u64::from(len);
+        if end > size {
+            break;
+        }
+        let mut actual = crc32c(&[&header[4..8]]);
+        let mut left = len as usize;
+        while left > 0 {
+            let piece = match reader.fill_buf() {
+                Ok(buf) if !buf.is_empty() => &buf[..buf.len().min(left)],
+                _ => return count,
+            };
+            actual = crc32c::crc32c_append(actual, piece);
+            let n = piece.len();
+            reader.consume(n);
+            left -= n;
+        }
+        if actual != crc {
+            break;
+        }
+        pos = end;
+        count += u64::from(items);
+    }
+    count
 }
 
 // ── Records ─────────────────────────────────────────────────────────────

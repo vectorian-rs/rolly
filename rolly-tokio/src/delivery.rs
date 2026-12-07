@@ -14,6 +14,8 @@ const BACKOFF: [Duration; 3] = [
     Duration::from_millis(1600),
 ];
 const MAX_RESPONSE_BYTES: usize = 64 * 1024;
+/// Longest server-requested wait honored before trying again.
+const RETRY_AFTER_MAX: Duration = Duration::from_secs(60 * 60);
 
 /// Result of one export, after any retries. Every variant has a stable
 /// description that never includes the URL or collector-provided text.
@@ -120,7 +122,7 @@ pub(crate) fn client() -> Result<reqwest::Client, reqwest::Error> {
 
 /// Send one export, retrying transient failures within `deadline`. Also
 /// returns the time before which the server asked not to try again, from
-/// its last failed response, if it asked.
+/// its last failed response, if it asked, at most an hour after it.
 pub(crate) async fn upload(
     client: &reqwest::Client,
     url: &str,
@@ -149,7 +151,8 @@ pub(crate) async fn upload(
                 Ok(response) => (Outcome::Http(response.status()), retry_after(&response)),
                 Err(error) => (transport_failure(&error), None),
             };
-            retry_at = retry_after.map(|delay| Instant::now() + delay);
+            // Bounded first: a huge Retry-After would overflow the Instant.
+            retry_at = retry_after.map(|delay| Instant::now() + delay.min(RETRY_AFTER_MAX));
             let Some(backoff) = backoffs.next().filter(|_| failure.retryable()) else {
                 return failure;
             };

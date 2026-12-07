@@ -460,7 +460,7 @@ impl Endpoint {
     /// replay doubles the wait; uploads that fail in the same outage do not.
     fn back_off(&mut self, retry_at: Option<Instant>, replayed: bool, hold_back: bool) {
         let now = Instant::now();
-        let retry_at = retry_at.map_or(now, |at| at.min(now + RETRY_AFTER_MAX));
+        let retry_at = retry_at.unwrap_or(now);
         self.probe = Some(match self.probe {
             Some(current) if !replayed => Probe {
                 at: current.at.max(retry_at),
@@ -567,8 +567,6 @@ enum Collector {
 const REPLAY_BYTES: usize = 1024 * 1024;
 const PROBE_MIN: Duration = Duration::from_secs(1);
 const PROBE_MAX: Duration = Duration::from_secs(30);
-/// Longest server-requested wait honored before probing again.
-const RETRY_AFTER_MAX: Duration = Duration::from_secs(60 * 60);
 
 impl Worker {
     async fn run(
