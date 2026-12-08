@@ -9,11 +9,8 @@ description = "Tokio-based transport for rolly observability. Exporter, init hel
 keywords = ["observability", "tracing", "otlp", "telemetry", "tokio"]
 categories = ["development-tools::debugging", "development-tools::profiling"]
 
-[lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
-
-[lints.clippy]
-mod_module_files = "warn"
+[lints]
+workspace = true
 
 [features]
 default = []
