@@ -21,7 +21,7 @@ rolly-tokio = "0.16"
 ```
 
 ```rust
-use rolly_tokio::{init_global_once, TelemetryConfig};
+use rolly_tokio::{try_init_global, TelemetryConfig};
 use std::time::Duration;
 
 let mut config = TelemetryConfig::default();
@@ -32,10 +32,9 @@ config.otlp_traces_endpoint = Some("http://collector:4318".into());
 config.otlp_logs_endpoint = Some("http://collector:4318".into());
 config.otlp_metrics_endpoint = Some("http://collector:4318".into());
 config.use_metrics_interval = Some(Duration::from_secs(30));
-config.sampling_rate = Some(0.1); // export 10% of traces
-let guard = init_global_once(config);
+let guard = try_init_global(config)?;
 
-// All tracing spans and events are now exported as OTLP protobuf
+// Enabled signals are exported as OTLP/HTTP Protobuf.
 tracing::info_span!("process_job", job_id = 42).in_scope(|| {
     tracing::info!("job completed");
 });
@@ -44,7 +43,7 @@ tracing::info_span!("process_job", job_id = 42).in_scope(|| {
 guard.shutdown().await;
 ```
 
-Set any endpoint to `None` to disable that signal. Call `guard.shutdown().await` while the Tokio runtime is still running to wait for pending export attempts. Dropping the guard also drains, waiting at most one export deadline plus a second, except on a current-thread runtime, where it can only start the drain.
+Your application owns configuration loading. If you use a config file, parse it in your application and copy its telemetry settings into `TelemetryConfig`. Initialization uses the config you pass. Set any endpoint to `None` to disable that signal. Invalid endpoint URLs fail initialization rather than discarding telemetry later. Call `guard.shutdown().await` while the Tokio runtime is still running to wait for pending export attempts. Dropping the guard also drains, waiting at most one export deadline plus a second, except on a current-thread runtime, where it can only start the drain.
 
 Config structs are `#[non_exhaustive]`. When migrating from a struct literal (even one with `..Default::default()`), start with the config's default or constructor, then set the public fields you need. Use `SpoolConfig::new(dir)` for a disk spool or `MetricsExportConfig::new(service_name)` if you encode metrics in a custom transport.
 
@@ -304,7 +303,7 @@ Trace sampling is **deterministic based on trace_id** — the same trace always 
 - `Some(0.1)` — export 10% of traces
 - `Some(0.0)` — export no traces
 
-Child spans and log events within a sampled-out trace are suppressed. Metrics are never sampled.
+Child spans and span events within a sampled-out trace are suppressed. OTLP logs are exported independently of trace sampling and keep their correlation IDs, even if the corresponding trace was not exported. Metrics are never sampled.
 
 ## Why not OpenTelemetry SDK?
 

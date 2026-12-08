@@ -16,6 +16,9 @@ use rolly::{Compression, OtlpHeaders};
 
 use self::worker::Worker;
 
+// Keep configured deadlines representable on every supported platform.
+const MAX_EXPORT_TIMEOUT: Duration = Duration::from_secs(60 * 60);
+
 // Slots in the live buffer and endpoint state. Convert to `Signal` at the
 // spool boundary; the core spool API does not expose these indexes.
 pub(super) const SIGNALS: [Signal; 3] = [Signal::Traces, Signal::Logs, Signal::Metrics];
@@ -113,7 +116,7 @@ pub struct ExporterLimits {
     /// and one is in flight, with a separate budget from ordinary payloads.
     pub max_metrics_snapshot_bytes: usize,
     /// Maximum time spent on one export, including compression, all attempts
-    /// and delays.
+    /// and delays. Must be nonzero and at most one hour.
     pub export_timeout: Duration,
     /// Opt-in disk spool. Batches that fail because the collector looks
     /// unavailable or does not answer are kept on disk, within a size and age
@@ -220,6 +223,33 @@ impl Exporter {
             return Err(StartError::InvalidConfig(
                 "snapshot budget and export timeout must be > 0",
             ));
+        }
+
+        if limits.export_timeout > MAX_EXPORT_TIMEOUT {
+            return Err(StartError::InvalidConfig(
+                "export_timeout must be at most one hour",
+            ));
+        }
+        for (url, message) in [
+            (
+                &config.traces_url,
+                "invalid traces endpoint: expected an absolute HTTP(S) URL",
+            ),
+            (
+                &config.logs_url,
+                "invalid logs endpoint: expected an absolute HTTP(S) URL",
+            ),
+            (
+                &config.metrics_url,
+                "invalid metrics endpoint: expected an absolute HTTP(S) URL",
+            ),
+        ] {
+            if url
+                .as_deref()
+                .is_some_and(|url| !delivery::valid_endpoint(url))
+            {
+                return Err(StartError::InvalidConfig(message));
+            }
         }
 
         let headers = delivery::headers(&config.headers).map_err(StartError::InvalidConfig)?;
@@ -337,7 +367,9 @@ impl Exporter {
     /// to drain: one export deadline, plus a second to hand off the request.
     pub(crate) fn drop_wait(&self) -> Duration {
         match &self.transport {
-            Transport::Http(_, shared) => shared.export_timeout + Duration::from_secs(1),
+            Transport::Http(_, shared) => {
+                shared.export_timeout.saturating_add(Duration::from_secs(1))
+            }
             #[cfg(any(test, feature = "_bench"))]
             Transport::Test(_) => Duration::from_secs(1),
         }

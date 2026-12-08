@@ -36,6 +36,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Breaking:** `MetricsRegistry::collect` and raw snapshot types are internal. Custom OTLP exporters can use `collect_and_encode_registry`; benchmarks can use `rolly::bench::collect_metrics` with `_bench`. There is no public API for reading individual metric values; tests that need them can decode the encoded request. Tokio's `ExportMessage` is now exposed only through `rolly_tokio::bench` with `_bench`.
 
 ### Fixed
+- Tokio exporters reject invalid HTTP(S) endpoints at startup without exposing their URLs. Export timeouts above one hour are rejected rather than risking deadline overflow.
+- OTLP logs are exported independently of trace sampling, retaining correlation IDs even when their trace is not exported.
 - `try_init_global` no longer doubles the slash when an endpoint ends in `/`.
 - Metric exemplars are attached only when the nearest rolly span was sampled. An unsampled span no longer gives metrics an exemplar pointing at a trace that is never exported.
 - Two distinct attribute sets whose hashes collide are now kept as separate series in counters, gauges and histograms. Previously the second set's updates were silently dropped. Both sets count against the cardinality limit.

@@ -134,6 +134,26 @@ pub(crate) fn headers(headers: &OtlpHeaders) -> Result<HeaderMap, &'static str> 
     Ok(map)
 }
 
+/// Reject inputs the HTTP client cannot send, and ambiguous inputs that a
+/// URL parser might silently repair. Never expose the endpoint in an error.
+pub(crate) fn valid_endpoint(url: &str) -> bool {
+    if url.contains(|c: char| c.is_whitespace() || c.is_control() || c == '\\') {
+        return false;
+    }
+    let Some((_, rest)) = url.split_once("://") else {
+        return false;
+    };
+    if rest.split(['/', '?', '#']).next().is_none_or(str::is_empty) {
+        return false;
+    }
+    reqwest::Url::parse(url).is_ok_and(|parsed| {
+        matches!(parsed.scheme(), "http" | "https")
+            && parsed.has_host()
+            && parsed.port() != Some(0)
+            && parsed.fragment().is_none()
+    })
+}
+
 /// An HTTP client that sends `headers` with every request.
 pub(crate) fn client(headers: HeaderMap) -> Result<reqwest::Client, reqwest::Error> {
     reqwest::Client::builder()
@@ -179,7 +199,9 @@ pub(crate) async fn upload(
     compression: Compression,
     deadline: Duration,
 ) -> (Outcome, Option<Instant>) {
-    let deadline_at = Instant::now() + deadline;
+    let Some(deadline_at) = Instant::now().checked_add(deadline) else {
+        return (Outcome::InvalidRequest, None);
+    };
     let gzipped = compression == Compression::Gzip;
     let data = if gzipped {
         match timeout_at(deadline_at, gzip(data)).await {

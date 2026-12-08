@@ -38,3 +38,53 @@ fn downstream_can_customize_each_config() {
     assert!(exporter.traces_url.is_some());
     assert_eq!(limits.disk.unwrap().max_age, Duration::from_secs(60));
 }
+
+#[tokio::test]
+async fn malformed_endpoints_fail_at_start_without_exposing_credentials() {
+    use rolly_tokio::{
+        start_metrics, try_init_global, InitError, MetricsRegistry, StartError, TokioExporter,
+    };
+
+    for url in [
+        "not a url",
+        "ftp://host",
+        "http://",
+        "http:///path",
+        "http://host:0",
+        "http://user:SECRET@host:99999/?token=SECRET",
+    ] {
+        let mut traces = ExporterConfig::default();
+        traces.traces_url = Some(url.into());
+        let mut logs = ExporterConfig::default();
+        logs.logs_url = Some(url.into());
+        let mut metrics = ExporterConfig::default();
+        metrics.metrics_url = Some(url.into());
+        for (signal, config) in [("traces", traces), ("logs", logs), ("metrics", metrics)] {
+            match TokioExporter::start(config) {
+                Err(StartError::InvalidConfig(message)) => {
+                    assert!(message.contains(signal));
+                    assert!(!message.contains("SECRET"));
+                }
+                _ => panic!("expected a redacted {signal} endpoint error"),
+            }
+        }
+        let mut global = TelemetryConfig::default();
+        global.otlp_logs_endpoint = Some(url.into());
+        assert!(
+            matches!(try_init_global(global), Err(InitError::Exporter(StartError::InvalidConfig(message))) if message.contains("logs") && !message.contains("SECRET"))
+        );
+        assert!(
+            matches!(start_metrics(url, std::sync::Arc::new(MetricsRegistry::new()), MetricsConfig::default()), Err(StartError::InvalidConfig(message)) if message.contains("metrics") && !message.contains("SECRET"))
+        );
+    }
+}
+
+#[tokio::test]
+async fn excessive_export_timeout_is_rejected_before_startup() {
+    let mut limits = ExporterLimits::default();
+    limits.export_timeout = Duration::MAX;
+    assert!(matches!(
+        rolly_tokio::TokioExporter::start_with_limits(ExporterConfig::default(), limits),
+        Err(rolly_tokio::StartError::InvalidConfig(message)) if message.contains("export_timeout")
+    ));
+}
