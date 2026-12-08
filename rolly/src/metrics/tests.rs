@@ -1,3 +1,4 @@
+use super::snapshot::{Attrs, Exemplar, ExemplarValue, MetricSnapshot};
 use super::*;
 
 #[test]

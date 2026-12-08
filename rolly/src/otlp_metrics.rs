@@ -1,4 +1,6 @@
-use crate::metrics::{CounterDataPoint, Exemplar, ExemplarValue, GaugeDataPoint, MetricSnapshot};
+use crate::metrics::snapshot::{
+    CounterDataPoint, Exemplar, ExemplarValue, GaugeDataPoint, HistogramDataPoint, MetricSnapshot,
+};
 use crate::otlp_trace::{encode_resource, encode_scope, KeyValue};
 use crate::proto::*;
 
@@ -120,7 +122,7 @@ fn encode_gauge_msg(buf: &mut Vec<u8>, data_points: &[GaugeDataPoint], start_tim
 ///   bucket_counts(6), explicit_bounds(7), attributes(9), min(11), max(12)
 fn encode_histogram_data_point(
     buf: &mut Vec<u8>,
-    dp: &crate::metrics::HistogramDataPoint,
+    dp: &HistogramDataPoint,
     boundaries: &[f64],
     start_time_unix_nano: u64,
     time_unix_nano: u64,
@@ -162,7 +164,7 @@ fn encode_histogram_data_point(
 ///   data_points(1), aggregation_temporality(2)
 fn encode_histogram_msg(
     buf: &mut Vec<u8>,
-    data_points: &[crate::metrics::HistogramDataPoint],
+    data_points: &[HistogramDataPoint],
     boundaries: &[f64],
     start_time: u64,
     time: u64,

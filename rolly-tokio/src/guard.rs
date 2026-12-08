@@ -1,15 +1,20 @@
 use std::sync::Arc;
 
+use tokio::runtime::{Handle, RuntimeFlavor};
+
 use crate::metrics_export::MetricsFlushState;
 use crate::TokioExporter;
 
-/// Guard that flushes pending telemetry on drop.
+/// Guard for pending telemetry and its background tasks.
 ///
-/// Hold this in your main function to let pending export attempts finish
-/// before shutdown. On a `current_thread` Tokio runtime, `Drop` can only
-/// trigger a best-effort async drain; call [`TelemetryGuard::shutdown`] to
-/// wait for the drain. Created by [`crate::init_global_once`] or
-/// [`crate::start_metrics`], or manually.
+/// Call [`TelemetryGuard::shutdown`] while the exporter's runtime is still
+/// running to wait for pending export attempts. Dropping the guard also
+/// drains, waiting at most one export deadline plus a second: on a
+/// multi-thread runtime (including inside a `LocalSet`), and outside Tokio
+/// while the exporter's runtime still runs elsewhere. On a current-thread
+/// runtime, `Drop` cannot wait, because the exporter needs that thread; it
+/// only starts the drain, which is lost if the runtime stops first.
+/// Created by [`crate::init_global_once`] or [`crate::start_metrics`], or manually.
 pub struct TelemetryGuard {
     exporter: Option<TokioExporter>,
     task_handles: Vec<tokio::task::JoinHandle<()>>,
@@ -43,8 +48,8 @@ impl TelemetryGuard {
 
     /// Flush pending telemetry and stop background tasks.
     ///
-    /// Prefer this over relying on `Drop` when running on a
-    /// `current_thread` tokio runtime and you need a deterministic drain.
+    /// Call this before stopping the exporter runtime to wait for pending
+    /// export attempts. It does not guarantee delivery.
     pub async fn shutdown(mut self) {
         self.abort_tasks();
         self.final_metrics_flush();
@@ -72,34 +77,49 @@ impl Drop for TelemetryGuard {
     fn drop(&mut self) {
         self.abort_tasks();
         self.final_metrics_flush();
-        if let Some(ref exporter) = self.exporter {
-            let shutdown = exporter.shutdown();
-            // If we're inside a tokio runtime, use block_in_place to avoid
-            // the "cannot start a runtime from within a runtime" panic.
-            if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                // block_in_place requires a multi-thread runtime; on
-                // current_thread it would deadlock. In that case, spawn
-                // the work and hope the runtime lives long enough.
-                if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread {
-                    tokio::task::block_in_place(|| {
-                        handle.block_on(shutdown);
-                    });
-                } else {
-                    // current_thread runtime: spawn the flush and let it
-                    // complete on the next poll. We cannot block here.
-                    let exporter = exporter.clone();
-                    handle.spawn(async move {
-                        exporter.shutdown().await;
-                    });
-                }
-            } else {
-                // No runtime active — create a temporary one for shutdown.
-                let rt = tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build();
-                if let Ok(rt) = rt {
-                    rt.block_on(shutdown);
-                }
+        let Some(exporter) = self.exporter.take() else {
+            return;
+        };
+        match Handle::try_current() {
+            // The exporter runs on this very thread: waiting would block it.
+            Ok(handle) if handle.runtime_flavor() == RuntimeFlavor::CurrentThread => {
+                handle.spawn(async move { exporter.shutdown().await });
+            }
+            runtime => drain_and_wait(exporter, runtime.ok()),
+        }
+    }
+}
+
+/// Drive `exporter.shutdown()` on a short-lived thread and wait for it, at
+/// most [`TokioExporter::drop_wait`]. Unlike `block_in_place`, this works
+/// where a runtime forbids blocking a worker, such as inside a `LocalSet`,
+/// and it never panics. The exporter itself keeps running on its own
+/// runtime. If this thread is a runtime's only worker, the exporter cannot
+/// make progress until the wait ends.
+fn drain_and_wait(exporter: TokioExporter, runtime: Option<Handle>) {
+    let wait = exporter.drop_wait();
+    let fallback = exporter.clone();
+    let drain = std::thread::Builder::new()
+        .name("rolly-drop".into())
+        .spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .build();
+            if let Ok(runtime) = runtime {
+                // Build the timeout inside the runtime: it needs its timer.
+                runtime.block_on(async {
+                    let _ = tokio::time::timeout(wait, exporter.shutdown()).await;
+                });
+            }
+        });
+    match drain {
+        Ok(drain) => {
+            let _ = drain.join();
+        }
+        // No thread to wait on: start the drain without waiting, if we can.
+        Err(_) => {
+            if let Some(runtime) = runtime {
+                runtime.spawn(async move { fallback.shutdown().await });
             }
         }
     }

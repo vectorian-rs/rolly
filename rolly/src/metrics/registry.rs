@@ -4,7 +4,8 @@ use std::collections::HashMap;
 use std::sync::{OnceLock, RwLock};
 
 use super::instruments::InstrumentMeta;
-use super::{read_lock, write_lock, Counter, Gauge, Histogram, InstrumentOptions, MetricSnapshot};
+use super::snapshot::MetricSnapshot;
+use super::{read_lock, write_lock, Counter, Gauge, Histogram, InstrumentOptions};
 
 const DEFAULT_MAX_CARDINALITY: usize = 2000;
 
@@ -334,7 +335,7 @@ impl MetricsRegistry {
 
     /// Snapshot all metrics for encoding. Does not reset counters (cumulative).
     /// Exemplars are consumed (reset to `None`) on each collect — fresh sample each interval.
-    pub fn collect(&self) -> Vec<MetricSnapshot> {
+    pub(crate) fn collect(&self) -> Vec<MetricSnapshot> {
         let mut snapshots = Vec::new();
 
         {
