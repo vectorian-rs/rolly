@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 use std::sync::{OnceLock, RwLock};
 
+use super::instruments::InstrumentMeta;
 use super::{read_lock, write_lock, Counter, Gauge, Histogram, MetricSnapshot};
 
 const DEFAULT_MAX_CARDINALITY: usize = 2000;
@@ -140,34 +141,13 @@ impl MetricsRegistry {
         unit: &str,
         max_cardinality: usize,
     ) -> Counter {
-        // Fast path: read lock
-        {
-            let counters = read_lock(&self.counters);
-            if let Some(c) = counters.get(name) {
-                if !c.matches_metadata(description, unit, max_cardinality) {
-                    tracing::warn!(
-                        metric = name,
-                        "counter re-registered with different metadata; using original"
-                    );
-                }
-                return c.clone();
-            }
-        }
-        // Slow path: write lock
-        self.warn_cross_type_conflict(name, MetricKind::Counter);
-        let mut counters = write_lock(&self.counters);
-        counters
-            .entry(name.to_string())
-            .or_insert_with(|| {
-                Counter::new(
-                    name,
-                    description,
-                    unit,
-                    max_cardinality,
-                    self.capture_exemplars,
-                )
-            })
-            .clone()
+        self.get_or_register(
+            &self.counters,
+            MetricKind::Counter,
+            name,
+            |c| metadata_mismatch(c.meta(), description, unit, max_cardinality),
+            || Counter::new(self.meta(name, description, unit, max_cardinality)),
+        )
     }
 
     /// Get or create a gauge by name.
@@ -197,34 +177,13 @@ impl MetricsRegistry {
         unit: &str,
         max_cardinality: usize,
     ) -> Gauge {
-        // Fast path: read lock
-        {
-            let gauges = read_lock(&self.gauges);
-            if let Some(g) = gauges.get(name) {
-                if !g.matches_metadata(description, unit, max_cardinality) {
-                    tracing::warn!(
-                        metric = name,
-                        "gauge re-registered with different metadata; using original"
-                    );
-                }
-                return g.clone();
-            }
-        }
-        // Slow path: write lock
-        self.warn_cross_type_conflict(name, MetricKind::Gauge);
-        let mut gauges = write_lock(&self.gauges);
-        gauges
-            .entry(name.to_string())
-            .or_insert_with(|| {
-                Gauge::new(
-                    name,
-                    description,
-                    unit,
-                    max_cardinality,
-                    self.capture_exemplars,
-                )
-            })
-            .clone()
+        self.get_or_register(
+            &self.gauges,
+            MetricKind::Gauge,
+            name,
+            |g| metadata_mismatch(g.meta(), description, unit, max_cardinality),
+            || Gauge::new(self.meta(name, description, unit, max_cardinality)),
+        )
     }
 
     /// Get or create a histogram by name.
@@ -275,41 +234,71 @@ impl MetricsRegistry {
         boundaries: &[f64],
         max_cardinality: usize,
     ) -> Histogram {
-        // Fast path: read lock
-        {
-            let histograms = read_lock(&self.histograms);
-            if let Some(h) = histograms.get(name) {
-                if !h.matches_metadata(description, unit, max_cardinality) {
-                    tracing::warn!(
-                        metric = name,
-                        "histogram re-registered with different metadata; using original"
-                    );
-                } else if !h.matches_boundaries(&normalize_boundaries(boundaries)) {
-                    tracing::warn!(
-                        metric = name,
-                        "histogram re-registered with different boundaries; using original"
-                    );
-                }
-                return h.clone();
+        self.get_or_register(
+            &self.histograms,
+            MetricKind::Histogram,
+            name,
+            |h| {
+                metadata_mismatch(h.meta(), description, unit, max_cardinality).or_else(|| {
+                    (!h.matches_boundaries(&normalize_boundaries(boundaries)))
+                        .then_some("boundaries")
+                })
+            },
+            || {
+                Histogram::new(
+                    self.meta(name, description, unit, max_cardinality),
+                    normalize_boundaries(boundaries),
+                )
+            },
+        )
+    }
+
+    /// Return the instrument registered under `name`, or create it.
+    ///
+    /// Fast path: a read lock and no allocation. If an existing instrument
+    /// differs (`mismatch` names what differs), the original is kept and a
+    /// warning is logged.
+    fn get_or_register<I: Clone>(
+        &self,
+        instruments: &RwLock<HashMap<String, I>>,
+        kind: MetricKind,
+        name: &str,
+        mismatch: impl FnOnce(&I) -> Option<&'static str>,
+        create: impl FnOnce() -> I,
+    ) -> I {
+        if let Some(existing) = read_lock(instruments).get(name) {
+            if let Some(what) = mismatch(existing) {
+                tracing::warn!(
+                    metric = name,
+                    "{} re-registered with different {}; using original",
+                    kind.as_str(),
+                    what
+                );
             }
+            return existing.clone();
         }
         // Slow path: write lock
-        self.warn_cross_type_conflict(name, MetricKind::Histogram);
-        let sorted = normalize_boundaries(boundaries);
-        let mut histograms = write_lock(&self.histograms);
-        histograms
+        self.warn_cross_type_conflict(name, kind);
+        write_lock(instruments)
             .entry(name.to_string())
-            .or_insert_with(|| {
-                Histogram::new(
-                    name,
-                    description,
-                    unit,
-                    sorted,
-                    max_cardinality,
-                    self.capture_exemplars,
-                )
-            })
+            .or_insert_with(create)
             .clone()
+    }
+
+    fn meta(
+        &self,
+        name: &str,
+        description: &str,
+        unit: &str,
+        max_cardinality: usize,
+    ) -> InstrumentMeta {
+        InstrumentMeta::new(
+            name,
+            description,
+            unit,
+            max_cardinality,
+            self.capture_exemplars,
+        )
     }
 
     /// Snapshot all metrics for encoding. Does not reset counters (cumulative).
@@ -334,6 +323,15 @@ impl MetricsRegistry {
 
         snapshots
     }
+}
+
+fn metadata_mismatch(
+    meta: &InstrumentMeta,
+    description: &str,
+    unit: &str,
+    max_cardinality: usize,
+) -> Option<&'static str> {
+    (!meta.matches(description, unit, max_cardinality)).then_some("metadata")
 }
 
 fn normalize_boundaries(boundaries: &[f64]) -> Vec<f64> {
