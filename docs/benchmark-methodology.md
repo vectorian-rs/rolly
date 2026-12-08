@@ -18,6 +18,8 @@ Run commands below from the workspace root.
 
 The `_bench` feature exposes internals for measurement. It is not a supported application API.
 
+**Known failure:** the allocation-scaling benchmark currently fails its zero-allocation assertions for unsorted attributes, and subsequently hits a package-relative SVG output-path panic. See [verification gaps](verification-gaps.md#unsorted-attribute-allocation-failure-open) and [#72](https://github.com/vectorian-rs/rolly/issues/72) for reproduction, observed counts, and resolution criteria. Do not treat the command below or the historical SVG as a passing current release check.
+
 ```sh
 # Core recording comparison and allocation scaling
 cargo bench -p rolly --features _bench --bench comparison_otel

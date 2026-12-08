@@ -7,13 +7,17 @@
 //! # Setup
 //!
 //! ```sh
+//! # From the workspace root; clean files only while Vector is stopped.
+//! docker compose -f docker-compose.e2e.yaml down
+//! mkdir -p target/vector-output
+//! rm -f target/vector-output/{traces,logs,metrics}.json
 //! docker compose -f docker-compose.e2e.yaml up -d
 //! ```
 //!
 //! # Run
 //!
 //! ```sh
-//! cargo test --features _bench --release --test vector_e2e -- --ignored --nocapture
+//! cargo test -p rolly-tokio --features _bench --release --test vector_e2e -- --ignored --nocapture
 //! ```
 //!
 //! # Cleanup
@@ -79,7 +83,8 @@ fn any_event_contains(events: &[Value], needle: &str) -> bool {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore]
 async fn vector_e2e_traces_logs_metrics() {
-    let output_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/vector-output");
+    // Match the workspace-root bind mount in docker-compose.e2e.yaml.
+    let output_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/vector-output");
     let timeout = Duration::from_secs(10);
 
     // Ensure output directory exists for the bind mount
@@ -105,11 +110,16 @@ async fn vector_e2e_traces_logs_metrics() {
         }
     }
 
-    // Clean output files from previous runs
-    let _ = std::fs::remove_file(output_dir.join("traces.json"));
-    let _ = std::fs::remove_file(output_dir.join("logs.json"));
-    let _ = std::fs::remove_file(output_dir.join("metrics.json"));
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    // Clean output before starting Vector (see Setup), not here: unlinking
+    // files while its sinks hold them open can hide newly written events.
+    for signal in ["traces", "logs", "metrics"] {
+        let path = output_dir.join(format!("{signal}.json"));
+        assert!(
+            !path.exists() || path.metadata().expect("output metadata").len() == 0,
+            "stale Vector output in {}; stop Vector and clean target/vector-output before rerunning",
+            path.display(),
+        );
+    }
 
     // ── Initialize telemetry ─────────────────────────────────────────
     let guard = rolly_tokio::init_global_once(rolly_tokio::TelemetryConfig {
