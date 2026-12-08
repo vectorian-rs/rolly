@@ -14,7 +14,7 @@ use crate::TokioExporter;
 /// while the exporter's runtime still runs elsewhere. On a current-thread
 /// runtime, `Drop` cannot wait, because the exporter needs that thread; it
 /// only starts the drain, which is lost if the runtime stops first.
-/// Created by [`crate::init_global_once`] or [`crate::start_metrics`], or manually.
+/// Created by [`crate::init`] or [`crate::start_metrics`], or manually.
 pub struct TelemetryGuard {
     exporter: Option<TokioExporter>,
     task_handles: Vec<tokio::task::JoinHandle<()>>,

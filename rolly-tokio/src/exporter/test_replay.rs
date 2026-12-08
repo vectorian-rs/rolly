@@ -1,4 +1,4 @@
-use rolly::spool::Signal;
+use rolly::spool::{Signal, SpoolConfig};
 
 use super::test_support::in_child_process;
 use super::*;
@@ -11,10 +11,11 @@ fn spooling_exporter(base: &str, dir: &std::path::Path) -> (ExporterConfig, Expo
             flush_interval: Duration::from_secs(60),
             ..ExporterConfig::default()
         },
-        ExporterLimits {
-            export_timeout: Duration::from_millis(300),
-            disk: Some(SpoolConfig::new(dir.to_path_buf())),
-            ..ExporterLimits::default()
+        {
+            let mut limits = ExporterLimits::default();
+            limits.export_timeout = Duration::from_millis(300);
+            limits.disk = Some(SpoolConfig::new(dir.to_path_buf()));
+            limits
         },
     )
 }
@@ -33,7 +34,7 @@ async fn an_unavailable_collector_spools_then_replays_in_order() {
     let dir = TempDir::new("replay");
     let mut collector = collector("503 Service Unavailable").await;
     let (config, limits) = spooling_exporter(&collector.base, &dir.0);
-    let exporter = Exporter::start_with_limits(config, limits).unwrap();
+    let exporter = Exporter::start_unchecked(config, limits).unwrap();
 
     exporter.send_traces(vec![1; 4]);
     exporter.flush().await;
@@ -74,7 +75,7 @@ async fn replayed_batches_carry_headers_and_are_gzipped_from_uncompressed_spool(
     let (mut config, limits) = spooling_exporter(&collector.base, &dir.0);
     config.headers = [("x-api-key", "secret-token")].into();
     config.compression = Compression::Gzip;
-    let exporter = Exporter::start_with_limits(config, limits).unwrap();
+    let exporter = Exporter::start_unchecked(config, limits).unwrap();
 
     // The first batch fails and is spooled; the second goes to disk untried.
     exporter.send_traces(vec![1; 4]);
@@ -120,7 +121,7 @@ async fn oversized_degraded_batches_count_each_payload_once() {
     let (mut config, mut limits) = spooling_exporter(&collector.base, &dir.0);
     config.batch_size = 2;
     limits.disk.as_mut().unwrap().max_bytes = 32;
-    let exporter = Exporter::start_with_limits(config, limits).unwrap();
+    let exporter = Exporter::start_unchecked(config, limits).unwrap();
 
     // Establish an outage with a small batch that fits on disk.
     exporter.send_traces(vec![1; 4]);
@@ -155,7 +156,7 @@ async fn failed_disk_writes_count_as_drops_only_for_batches_never_sent() {
     let collector = collector_asking_to_wait("503 Service Unavailable", 60).await;
     let (config, mut limits) = spooling_exporter(&collector.base, &dir.0);
     limits.disk.as_mut().unwrap().max_bytes = 40;
-    let exporter = Exporter::start_with_limits(config, limits).unwrap();
+    let exporter = Exporter::start_unchecked(config, limits).unwrap();
 
     // An outage: this batch is spooled, and later ones go straight to disk.
     exporter.send_traces(vec![1; 4]);
@@ -193,13 +194,13 @@ async fn spooled_batches_survive_an_exporter_restart() {
     let dir = TempDir::new("restart");
     let mut collector = collector("503 Service Unavailable").await;
     let (config, limits) = spooling_exporter(&collector.base, &dir.0);
-    let exporter = Exporter::start_with_limits(config.clone(), limits.clone()).unwrap();
+    let exporter = Exporter::start_unchecked(config.clone(), limits.clone()).unwrap();
     exporter.send_traces(vec![7; 4]);
     exporter.shutdown().await;
     assert!(!spool_is_empty(&dir.0));
 
     collector.up.store(true, Ordering::SeqCst);
-    let exporter = Exporter::start_with_limits(config, limits).unwrap();
+    let exporter = Exporter::start_unchecked(config, limits).unwrap();
     let request = timeout(Duration::from_secs(5), collector.delivered.recv())
         .await
         .unwrap()
@@ -219,7 +220,7 @@ async fn rejected_batches_and_snapshots_are_never_spooled() {
     let unavailable = collector("503 Service Unavailable").await;
     let (mut config, limits) = spooling_exporter(&rejecting.base, &dir.0);
     config.metrics_url = Some(format!("{}/v1/metrics", unavailable.base));
-    let exporter = Exporter::start_with_limits(config, limits).unwrap();
+    let exporter = Exporter::start_unchecked(config, limits).unwrap();
     exporter.send_traces(vec![1; 4]);
     exporter.send_metrics_snapshot(vec![2; 4]);
     exporter.shutdown().await;
@@ -236,7 +237,7 @@ async fn replay_keeps_spooled_data_the_collector_did_not_take() {
     let dir = TempDir::new("kept");
     let unavailable = collector("503 Service Unavailable").await;
     let (config, limits) = spooling_exporter(&unavailable.base, &dir.0);
-    let exporter = Exporter::start_with_limits(config, limits).unwrap();
+    let exporter = Exporter::start_unchecked(config, limits).unwrap();
     exporter.send_traces(vec![1; 4]);
     exporter.shutdown().await;
     assert!(!spool_is_empty(&dir.0));
@@ -244,7 +245,7 @@ async fn replay_keeps_spooled_data_the_collector_did_not_take() {
     // Authentication failures say nothing about the data: keep it.
     let unauthorized = collector("401 Unauthorized").await;
     let (config, limits) = spooling_exporter(&unauthorized.base, &dir.0);
-    let exporter = Exporter::start_with_limits(config, limits).unwrap();
+    let exporter = Exporter::start_unchecked(config, limits).unwrap();
     tokio::time::timeout(Duration::from_secs(5), async {
         while unauthorized.attempts.load(Ordering::SeqCst) == 0 {
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -290,7 +291,7 @@ async fn rejected_merged_replays_shrink_until_drained() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         let (config, limits) = spooling_exporter(&base, &dir.0);
-        let exporter = Exporter::start_with_limits(config, limits).unwrap();
+        let exporter = Exporter::start_unchecked(config, limits).unwrap();
         for &(ids, answer) in steps {
             let (mut socket, (path, body)) = accept_request(&listener).await;
             assert_eq!(path, "/v1/traces");
@@ -335,7 +336,7 @@ async fn unanswered_merged_replays_shrink() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     let (config, limits) = spooling_exporter(&base, &dir.0);
-    let exporter = Exporter::start_with_limits(config, limits).unwrap();
+    let exporter = Exporter::start_unchecked(config, limits).unwrap();
 
     // No answer within the 300 ms deadline...
     let (silent, (_, body)) = accept_request(&listener).await;
@@ -362,7 +363,7 @@ async fn a_failed_replay_does_not_hold_back_new_batches() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     let (config, limits) = spooling_exporter(&base, &dir.0);
-    let exporter = Exporter::start_with_limits(config, limits).unwrap();
+    let exporter = Exporter::start_unchecked(config, limits).unwrap();
 
     // The collector fails the spooled batch, but it is up...
     let (mut socket, (_, body)) = accept_request(&listener).await;
@@ -392,7 +393,7 @@ async fn an_unavailable_endpoint_does_not_hold_back_other_signals() {
     logs.up.store(true, Ordering::SeqCst);
     let (mut config, limits) = spooling_exporter(&traces.base, &dir.0);
     config.logs_url = Some(format!("{}/v1/logs", logs.base));
-    let exporter = Exporter::start_with_limits(config, limits).unwrap();
+    let exporter = Exporter::start_unchecked(config, limits).unwrap();
 
     exporter.send_traces(vec![1; 4]);
     exporter.flush().await;

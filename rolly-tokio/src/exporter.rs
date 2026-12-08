@@ -6,13 +6,13 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bytes::Bytes;
-use rolly::spool::{Signal, SpoolConfig};
+use rolly::spool::Signal;
 use tokio::sync::{mpsc, oneshot, Notify};
 
 use crate::buffer::{lock, Buffer, PAYLOAD_OVERHEAD};
 use crate::delivery;
 pub use rolly::BackpressureStrategy;
-use rolly::{Compression, OtlpHeaders};
+use rolly::{Compression, ExporterLimits, OtlpHeaders};
 
 use self::worker::Worker;
 
@@ -89,51 +89,6 @@ impl Default for ExporterConfig {
     }
 }
 
-/// Memory budgets and delivery deadline for the Tokio exporter.
-///
-/// Start from [`Self::default`] and assign the limits you want to override.
-///
-/// Struct literals, even with struct update syntax, do not compile
-/// outside this crate:
-///
-/// ```compile_fail,E0639
-/// let config = rolly_tokio::ExporterLimits { disk: None, ..rolly_tokio::ExporterLimits::default() };
-/// ```
-#[derive(Debug, Clone)]
-#[non_exhaustive]
-pub struct ExporterLimits {
-    /// Memory for traces, logs and caller-supplied metrics, covering queued
-    /// payloads and uploads in flight. Each payload is charged its size plus
-    /// 64 bytes. When full, the oldest queued payloads are dropped; uploads in
-    /// flight use at most half. Batch assembly may briefly use one extra copy
-    /// of a batch. Replays from the disk spool are not covered: each signal
-    /// replays one request at a time, of up to 1 MiB or one spooled batch.
-    pub max_buffered_bytes: usize,
-    /// Maximum size of each full cumulative snapshot. At most one is pending
-    /// and one is in flight, with a separate budget from ordinary payloads.
-    pub max_metrics_snapshot_bytes: usize,
-    /// Maximum time spent on one export, including compression, all attempts
-    /// and delays.
-    pub export_timeout: Duration,
-    /// Opt-in disk spool. Batches that fail because the collector looks
-    /// unavailable or does not answer are kept on disk, within a size and age
-    /// limit that drops the oldest data first, and are replayed once the
-    /// collector answers. Cumulative metric snapshots are never spooled, and
-    /// the standalone metrics exporter ignores this.
-    pub disk: Option<SpoolConfig>,
-}
-
-impl Default for ExporterLimits {
-    fn default() -> Self {
-        Self {
-            max_buffered_bytes: 8 * 1024 * 1024,
-            max_metrics_snapshot_bytes: 4 * 1024 * 1024,
-            export_timeout: Duration::from_secs(10),
-            disk: None,
-        }
-    }
-}
-
 /// Handle to the exporter background task.
 #[derive(Clone)]
 pub struct Exporter {
@@ -174,39 +129,16 @@ struct SnapshotState {
     closed: bool,
 }
 
-/// Marks the snapshot upload finished when dropped, even if the upload panics.
-struct SnapshotHold(Arc<Shared>);
-
-impl Drop for SnapshotHold {
-    fn drop(&mut self) {
-        lock(&self.0.snapshots.state).in_flight = false;
-    }
+/// A validated exporter with its HTTP client, before the endpoint checks.
+struct Prepared {
+    config: ExporterConfig,
+    limits: ExporterLimits,
+    client: reqwest::Client,
+    urls: [Option<String>; 3],
 }
 
-type Ack = oneshot::Sender<()>;
-
-// Control callers may wait for a slot, but no telemetry producer uses this queue.
-const CONTROL_CAPACITY: usize = 8;
-
-enum Command {
-    Flush(Ack),
-    Shutdown(Ack),
-}
-
-impl Exporter {
-    /// Start the exporter with the default memory budgets and export deadline.
-    pub fn start(config: ExporterConfig) -> Result<Self, StartError> {
-        Self::start_with_limits(config, ExporterLimits::default())
-    }
-
-    /// Start the exporter with custom memory budgets and export deadline.
-    ///
-    /// Requires a Tokio runtime. Returns an error for invalid limits or if the
-    /// HTTP client cannot be built.
-    pub fn start_with_limits(
-        config: ExporterConfig,
-        limits: ExporterLimits,
-    ) -> Result<Self, StartError> {
+impl Prepared {
+    fn new(config: ExporterConfig, limits: ExporterLimits) -> Result<Self, StartError> {
         tokio::runtime::Handle::try_current().map_err(|_| StartError::NoRuntime)?;
         if config.flush_interval.is_zero() {
             return Err(StartError::InvalidConfig("flush_interval must be > 0"));
@@ -221,11 +153,31 @@ impl Exporter {
                 "snapshot budget and export timeout must be > 0",
             ));
         }
-
+        if limits.startup_timeout.is_zero() {
+            return Err(StartError::InvalidConfig("startup_timeout must be > 0"));
+        }
         let headers = delivery::headers(&config.headers).map_err(StartError::InvalidConfig)?;
         let client = delivery::client(headers)
             .map_err(|error| StartError::HttpClient(HttpClientError(error)))?;
-        let urls = [config.traces_url, config.logs_url, config.metrics_url];
+        Ok(Self {
+            urls: [
+                config.traces_url.clone(),
+                config.logs_url.clone(),
+                config.metrics_url.clone(),
+            ],
+            config,
+            limits,
+            client,
+        })
+    }
+
+    fn spawn(self) -> Exporter {
+        let Self {
+            config,
+            limits,
+            client,
+            urls,
+        } = self;
         let shared = Arc::new(Shared {
             enabled: std::array::from_fn(|i| urls[i].is_some()),
             buffer: Arc::new(Buffer::new(
@@ -251,9 +203,76 @@ impl Exporter {
             limits.export_timeout,
         );
         tokio::spawn(worker.run(rx, config.flush_interval, limits.disk));
-        Ok(Self {
+        Exporter {
             transport: Transport::Http(tx, shared),
-        })
+        }
+    }
+}
+
+/// Marks the snapshot upload finished when dropped, even if the upload panics.
+struct SnapshotHold(Arc<Shared>);
+
+impl Drop for SnapshotHold {
+    fn drop(&mut self) {
+        lock(&self.0.snapshots.state).in_flight = false;
+    }
+}
+
+type Ack = oneshot::Sender<()>;
+
+// Control callers may wait for a slot, but no telemetry producer uses this queue.
+const CONTROL_CAPACITY: usize = 8;
+
+enum Command {
+    Flush(Ack),
+    Shutdown(Ack),
+}
+
+impl Exporter {
+    /// Start the exporter with the default limits. See
+    /// [`Self::start_with_limits`].
+    pub async fn start(config: ExporterConfig) -> Result<Self, StartError> {
+        Self::start_with_limits(config, ExporterLimits::default()).await
+    }
+
+    /// Check every configured endpoint, then start the exporter.
+    ///
+    /// Each endpoint must resolve, accept a TCP connection, complete TLS
+    /// for `https`, and answer an empty OTLP export with 2xx, sent with the
+    /// configured headers and compression. Network failures and HTTP 429,
+    /// 502, 503 and 504 are retried until
+    /// [`ExporterLimits::startup_timeout`]; other statuses fail at once.
+    ///
+    /// # Errors
+    ///
+    /// [`StartError::Unreachable`] names the signal and the failed check.
+    /// Also fails outside a Tokio runtime, for invalid limits, or if the
+    /// HTTP client cannot be built.
+    pub async fn start_with_limits(
+        config: ExporterConfig,
+        limits: ExporterLimits,
+    ) -> Result<Self, StartError> {
+        let prepared = Prepared::new(config, limits)?;
+        crate::probe::check_all(
+            &prepared.client,
+            &prepared.urls,
+            prepared.config.compression,
+            prepared.limits.startup_timeout,
+        )
+        .await
+        .map_err(StartError::Unreachable)?;
+        Ok(prepared.spawn())
+    }
+
+    /// Start without the endpoint checks, for tests whose collector is
+    /// deliberately down.
+    #[cfg(any(test, feature = "_bench"))]
+    #[doc(hidden)]
+    pub fn start_unchecked(
+        config: ExporterConfig,
+        limits: ExporterLimits,
+    ) -> Result<Self, StartError> {
+        Ok(Prepared::new(config, limits)?.spawn())
     }
 
     /// Create an exporter for testing that doesn't spawn the HTTP loop.
@@ -400,6 +419,8 @@ pub enum StartError {
     NoRuntime,
     /// A configuration value is invalid (e.g. a zero interval).
     InvalidConfig(&'static str),
+    /// A configured endpoint failed its startup checks.
+    Unreachable(crate::EndpointError),
 }
 
 impl std::fmt::Display for StartError {
@@ -410,6 +431,7 @@ impl std::fmt::Display for StartError {
             Self::HttpClient(_) => f.write_str("failed to build HTTP client"),
             Self::NoRuntime => write!(f, "no tokio runtime active"),
             Self::InvalidConfig(msg) => write!(f, "invalid exporter config: {}", msg),
+            Self::Unreachable(_) => f.write_str("an OTLP endpoint is unavailable"),
         }
     }
 }
@@ -418,6 +440,7 @@ impl std::error::Error for StartError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::HttpClient(e) => Some(e),
+            Self::Unreachable(e) => Some(e),
             Self::NoRuntime | Self::InvalidConfig(_) => None,
         }
     }

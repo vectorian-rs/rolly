@@ -132,7 +132,7 @@ async fn vector_e2e_traces_logs_metrics() {
     config.log_to_stderr = false;
     config.metrics_flush_interval = Some(Duration::from_secs(1));
     config.sampling_rate = Some(1.0);
-    let guard = rolly_tokio::init_global_once(config);
+    let guard = rolly_tokio::init(config).await.unwrap();
 
     // ── Send traces ──────────────────────────────────────────────────
     let trace_id_hex = "aabbccdd11223344aabbccdd11223344";

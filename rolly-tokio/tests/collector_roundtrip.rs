@@ -31,7 +31,9 @@ async fn histogram_arrives_at_collector_with_unit_buckets_counts_and_instance_id
     // The Collector must accept gzip bodies and ignore extra headers.
     config.compression = Compression::Gzip;
     config.headers = [("x-rolly-test", "roundtrip")].into();
-    let guard = start_metrics("http://127.0.0.1:14318/v1/metrics", registry, config).unwrap();
+    let guard = start_metrics("http://127.0.0.1:14318/v1/metrics", registry, config)
+        .await
+        .unwrap();
     for value in [0.0625, 0.125, 0.25, 1.0] {
         duration.observe(value, &[]);
     }
@@ -80,7 +82,7 @@ async fn traces_and_logs_arrive_at_collector_with_unique_resource_keys() {
     exporter_config.traces_url = Some("http://127.0.0.1:14318/v1/traces".into());
     exporter_config.logs_url = Some("http://127.0.0.1:14318/v1/logs".into());
     exporter_config.compression = Compression::Gzip;
-    let exporter = TokioExporter::start(exporter_config).unwrap();
+    let exporter = TokioExporter::start(exporter_config).await.unwrap();
 
     let mut layer = LayerConfig::default();
     layer.service_name = "overridden".into();
