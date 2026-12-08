@@ -22,7 +22,7 @@ Formal models proving safety and liveness properties of rolly's concurrency prot
 | File | What it models | Source |
 |------|---------------|--------|
 | `specs/exporter.tla` | Historical bounded MPSC channel, batching, semaphore-bounded exports, flush/shutdown | Earlier exporter design; current transport is in `../rolly-tokio/src/exporter.rs` |
-| `specs/metrics_registry.tla` | RwLock + per-instrument Mutex hierarchy, concurrent reads/writes/collect | `src/metrics.rs` |
+| `specs/metrics_registry.tla` | RwLock + per-instrument Mutex hierarchy, concurrent reads/writes/collect | `src/metrics/registry.rs`, `src/metrics/instruments.rs` |
 
 ### Properties verified
 

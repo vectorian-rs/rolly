@@ -1,7 +1,7 @@
 use tracing_subscriber::layer::SubscriberExt;
 
-use super::{mock_sink, test_config, MockMessage};
-use crate::otlp_layer::*;
+use super::test_support::{mock_sink, test_config, MockMessage};
+use super::*;
 
 #[test]
 fn should_sample_rate_1_always_samples() {

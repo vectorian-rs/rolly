@@ -1,7 +1,7 @@
 use tracing_subscriber::layer::SubscriberExt;
 
-use super::{mock_sink, test_config, MockMessage};
-use crate::otlp_layer::*;
+use super::test_support::{mock_sink, test_config, MockMessage};
+use super::*;
 
 #[test]
 fn otlp_layer_constructs_without_panic() {

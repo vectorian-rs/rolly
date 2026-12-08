@@ -1,7 +1,7 @@
 use tracing_subscriber::layer::SubscriberExt;
 
-use super::{mock_sink, test_config, MockMessage};
-use crate::otlp_layer::*;
+use super::test_support::{mock_sink, test_config, MockMessage};
+use super::*;
 
 #[test]
 fn hex_to_bytes_16_valid() {

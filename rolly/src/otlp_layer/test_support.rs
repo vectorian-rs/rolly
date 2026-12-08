@@ -1,9 +1,3 @@
-mod fields;
-mod logs;
-mod sampling;
-mod spans;
-mod trace_context;
-
 use std::sync::Arc;
 
 // ─── Mock TelemetrySink backed by std::sync::mpsc ───

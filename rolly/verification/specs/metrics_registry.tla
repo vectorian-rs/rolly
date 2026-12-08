@@ -5,7 +5,8 @@
  * Models the two-level lock hierarchy: an outer RwLock on the registry
  * (HashMap of instruments) and per-instrument Mutexes on the data.
  *
- * Corresponds to: src/metrics.rs (MetricsRegistry, Counter, Gauge, Histogram)
+ * Corresponds to: src/metrics/registry.rs (MetricsRegistry) and
+ *                 src/metrics/instruments.rs (Counter, Gauge, Histogram)
  *)
 
 EXTENDS Integers, Sequences, FiniteSets, TLC

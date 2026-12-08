@@ -145,8 +145,8 @@ impl MetricsRegistry {
             &self.counters,
             MetricKind::Counter,
             name,
-            |c| metadata_mismatch(c.meta(), description, unit, max_cardinality),
-            || Counter::new(self.meta(name, description, unit, max_cardinality)),
+            |c| c.meta().mismatch(description, unit, max_cardinality),
+            || Counter::new(self.instrument_meta(name, description, unit, max_cardinality)),
         )
     }
 
@@ -181,8 +181,8 @@ impl MetricsRegistry {
             &self.gauges,
             MetricKind::Gauge,
             name,
-            |g| metadata_mismatch(g.meta(), description, unit, max_cardinality),
-            || Gauge::new(self.meta(name, description, unit, max_cardinality)),
+            |g| g.meta().mismatch(description, unit, max_cardinality),
+            || Gauge::new(self.instrument_meta(name, description, unit, max_cardinality)),
         )
     }
 
@@ -239,14 +239,16 @@ impl MetricsRegistry {
             MetricKind::Histogram,
             name,
             |h| {
-                metadata_mismatch(h.meta(), description, unit, max_cardinality).or_else(|| {
-                    (!h.matches_boundaries(&normalize_boundaries(boundaries)))
-                        .then_some("boundaries")
-                })
+                h.meta()
+                    .mismatch(description, unit, max_cardinality)
+                    .or_else(|| {
+                        (!h.matches_boundaries(&normalize_boundaries(boundaries)))
+                            .then_some("boundaries")
+                    })
             },
             || {
                 Histogram::new(
-                    self.meta(name, description, unit, max_cardinality),
+                    self.instrument_meta(name, description, unit, max_cardinality),
                     normalize_boundaries(boundaries),
                 )
             },
@@ -255,9 +257,10 @@ impl MetricsRegistry {
 
     /// Return the instrument registered under `name`, or create it.
     ///
-    /// Fast path: a read lock and no allocation. If an existing instrument
-    /// differs (`mismatch` names what differs), the original is kept and a
-    /// warning is logged.
+    /// Fast path: a read lock, plus whatever `mismatch` costs (nothing for
+    /// counters and gauges; histograms normalize the requested boundaries to
+    /// compare them). If an existing instrument differs (`mismatch` names what
+    /// differs), the original is kept and a warning is logged.
     fn get_or_register<I: Clone>(
         &self,
         instruments: &RwLock<HashMap<String, I>>,
@@ -285,7 +288,7 @@ impl MetricsRegistry {
             .clone()
     }
 
-    fn meta(
+    fn instrument_meta(
         &self,
         name: &str,
         description: &str,
@@ -323,15 +326,6 @@ impl MetricsRegistry {
 
         snapshots
     }
-}
-
-fn metadata_mismatch(
-    meta: &InstrumentMeta,
-    description: &str,
-    unit: &str,
-    max_cardinality: usize,
-) -> Option<&'static str> {
-    (!meta.matches(description, unit, max_cardinality)).then_some("metadata")
 }
 
 fn normalize_boundaries(boundaries: &[f64]) -> Vec<f64> {

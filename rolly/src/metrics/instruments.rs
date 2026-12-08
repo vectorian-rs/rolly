@@ -36,11 +36,18 @@ impl InstrumentMeta {
         }
     }
 
-    /// Whether a re-registration requests the metadata this instrument already has.
-    pub(super) fn matches(&self, description: &str, unit: &str, max_cardinality: usize) -> bool {
-        self.description == description
+    /// `Some("metadata")` when a re-registration requests different metadata
+    /// than this instrument already has.
+    pub(super) fn mismatch(
+        &self,
+        description: &str,
+        unit: &str,
+        max_cardinality: usize,
+    ) -> Option<&'static str> {
+        let same = self.description == description
             && self.unit == unit
-            && self.max_cardinality == max_cardinality
+            && self.max_cardinality == max_cardinality;
+        (!same).then_some("metadata")
     }
 }
 
@@ -74,11 +81,7 @@ impl<P> Series<P> {
         update: impl FnOnce(&mut P),
         init: impl FnOnce() -> P,
     ) {
-        let key = if attrs.is_empty() {
-            0
-        } else {
-            attrs_hash_unordered(attrs)
-        };
+        let key = attrs_hash_unordered(attrs); // 0 for no attributes
         let mut data = lock(&self.data);
         if !data.contains_key(&key) && data.len() >= self.meta.max_cardinality {
             if !self.overflow_warned.swap(true, Ordering::Relaxed) {
