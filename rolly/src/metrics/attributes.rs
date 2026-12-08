@@ -1,5 +1,6 @@
 //! Attribute ownership, hashing, and collision checks for metric series.
 
+use std::borrow::Cow;
 use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::Arc;
 
@@ -21,6 +22,36 @@ impl Hasher for IdentityHasher {
 }
 
 pub(super) type IdentityBuildHasher = BuildHasherDefault<IdentityHasher>;
+
+/// Normalize duplicate keys before using attributes as a series identity.
+/// The last value for a key wins. Sorted and small unique inputs borrow the
+/// original slice; large unsorted inputs sort once rather than scan quadratically.
+pub(super) fn unique_attrs<'a, 'b>(
+    attrs: &'a [(&'b str, &'b str)],
+) -> Cow<'a, [(&'b str, &'b str)]> {
+    if attrs.windows(2).all(|pair| pair[0].0 < pair[1].0)
+        || (attrs.len() <= 8
+            && attrs
+                .iter()
+                .enumerate()
+                .all(|(i, (key, _))| !attrs[..i].iter().any(|(earlier, _)| earlier == key)))
+    {
+        return Cow::Borrowed(attrs);
+    }
+
+    let mut sorted = attrs.to_vec();
+    // Stable sort preserves the input order for equal keys.
+    sorted.sort_by_key(|&(key, _)| key);
+    sorted.dedup_by(|later, earlier| {
+        if later.0 == earlier.0 {
+            *earlier = *later;
+            true
+        } else {
+            false
+        }
+    });
+    Cow::Owned(sorted)
+}
 
 /// Order-independent hash of attribute pairs using commutative wrapping-add of
 /// per-pair FNV-1a hashes. Single pass, zero allocations.

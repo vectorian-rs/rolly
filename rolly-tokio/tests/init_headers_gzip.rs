@@ -26,7 +26,7 @@ async fn init_sends_headers_and_gzip_to_a_base_endpoint_with_trailing_slash() {
 
     let mut config = TelemetryConfig::default();
     config.service_name = "init-headers".into();
-    config.otlp_traces_endpoint = Some(format!("http://{addr}/"));
+    config.otlp_traces_endpoint = Some(format!("http://{addr}/").into());
     config.log_to_stderr = false;
     config.otlp_headers = [("x-api-key", "secret-token")].into();
     config.otlp_compression = Compression::Gzip;

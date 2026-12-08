@@ -14,8 +14,8 @@ pub struct MetricsExportConfig {
     pub service_name: String,
     pub service_version: String,
     pub environment: String,
-    /// Extra OTLP resource attributes. An explicit `deployment.environment.name`
-    /// overrides `environment`.
+    /// Extra OTLP resource attributes. The last value for a key wins;
+    /// custom values can override generated resource attributes.
     pub resource_attributes: Vec<(String, String)>,
     /// Instrumentation scope name.
     pub scope_name: String,

@@ -1,0 +1,62 @@
+use std::fmt;
+
+/// An OTLP/HTTP base URL or a complete URL for one signal.
+///
+/// Converting a string with `.into()` uses it as a base URL, matching the
+/// programmatic config's default convention. Use [`Self::full`] for a URL
+/// whose path must not be changed.
+#[derive(Clone, PartialEq, Eq)]
+pub struct OtlpEndpoint {
+    url: String,
+    full: bool,
+}
+
+impl OtlpEndpoint {
+    /// A shared base URL. The exporter appends the signal's standard path.
+    pub fn base(url: impl Into<String>) -> Self {
+        Self {
+            url: url.into(),
+            full: false,
+        }
+    }
+
+    /// A complete per-signal URL, used as-is rather than appending a path.
+    pub fn full(url: impl Into<String>) -> Self {
+        Self {
+            url: url.into(),
+            full: true,
+        }
+    }
+
+    /// Resolve the URL for a standard OTLP path such as `/v1/traces`.
+    /// For base URLs, append the path before any query, keeping the query intact.
+    pub fn resolve(&self, signal_path: &str) -> String {
+        if self.full {
+            return self.url.clone();
+        }
+        let split = self.url.find(['?', '#']).unwrap_or(self.url.len());
+        let (base, suffix) = self.url.split_at(split);
+        format!("{}{signal_path}{suffix}", base.trim_end_matches('/'))
+    }
+}
+
+impl From<String> for OtlpEndpoint {
+    fn from(url: String) -> Self {
+        Self::base(url)
+    }
+}
+
+impl From<&str> for OtlpEndpoint {
+    fn from(url: &str) -> Self {
+        Self::base(url)
+    }
+}
+
+impl fmt::Debug for OtlpEndpoint {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // URLs may contain credentials, including in their query strings.
+        f.debug_struct("OtlpEndpoint")
+            .field("full", &self.full)
+            .finish_non_exhaustive()
+    }
+}

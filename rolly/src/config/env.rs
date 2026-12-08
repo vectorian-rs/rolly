@@ -1,14 +1,14 @@
 //! Reads the standard OpenTelemetry environment variables into a
 //! [`TelemetryConfig`]. See [`TelemetryConfig::from_env`].
 
-use super::{Compression, TelemetryConfig};
+use super::{Compression, OtlpEndpoint, TelemetryConfig};
 use crate::OtlpHeaders;
 
-/// Signal-specific endpoint variables and the path their URL must end with.
-const SIGNAL_ENDPOINTS: [(&str, &str); 3] = [
-    ("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", "/v1/traces"),
-    ("OTEL_EXPORTER_OTLP_LOGS_ENDPOINT", "/v1/logs"),
-    ("OTEL_EXPORTER_OTLP_METRICS_ENDPOINT", "/v1/metrics"),
+/// Full URLs for each signal, in traces/logs/metrics order.
+const SIGNAL_ENDPOINTS: [&str; 3] = [
+    "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT",
+    "OTEL_EXPORTER_OTLP_LOGS_ENDPOINT",
+    "OTEL_EXPORTER_OTLP_METRICS_ENDPOINT",
 ];
 
 /// Variables rolly reads no value from, and what to use instead.
@@ -48,7 +48,7 @@ const PROTOCOLS: [&str; 4] = [
 ];
 
 const URL_RULES: &str = "an http:// or https:// URL with a host, an optional port, \
-                         and no query, fragment or whitespace";
+                         and no fragment or whitespace";
 
 /// Build a config from the defaults and the variables `lookup` returns.
 /// Returns the warnings to print; none of them include a header value or a
@@ -85,7 +85,7 @@ pub(super) fn read(lookup: impl Fn(&str) -> Option<String>) -> (TelemetryConfig,
 
     let generic = get("OTEL_EXPORTER_OTLP_ENDPOINT").and_then(|url| {
         if valid_url(&url) {
-            Some(url.trim_end_matches('/').to_string())
+            Some(OtlpEndpoint::base(url))
         } else {
             warnings.push(format!(
                 "ignoring OTEL_EXPORTER_OTLP_ENDPOINT: expected {URL_RULES}"
@@ -98,17 +98,13 @@ pub(super) fn read(lookup: impl Fn(&str) -> Option<String>) -> (TelemetryConfig,
         &mut config.otlp_logs_endpoint,
         &mut config.otlp_metrics_endpoint,
     ];
-    for (endpoint, (variable, signal_path)) in endpoints.into_iter().zip(SIGNAL_ENDPOINTS) {
+    for (endpoint, variable) in endpoints.into_iter().zip(SIGNAL_ENDPOINTS) {
         *endpoint = generic.clone();
         if let Some(url) = get(variable) {
-            // rolly appends the signal path to a base URL, so only a URL whose
-            // path ends with it can be expressed. With no query or fragment,
-            // the URL's suffix is its path's suffix.
-            match url.strip_suffix(signal_path).filter(|_| valid_url(&url)) {
-                Some(base) => *endpoint = Some(base.to_string()),
-                None => warnings.push(format!(
-                    "ignoring {variable}: expected {URL_RULES}, and a path ending in {signal_path}"
-                )),
+            if valid_url(&url) {
+                *endpoint = Some(OtlpEndpoint::full(url));
+            } else {
+                warnings.push(format!("ignoring {variable}: expected {URL_RULES}"));
             }
         }
     }
@@ -175,10 +171,9 @@ fn parse_list(value: &str) -> Option<Vec<(String, String)>> {
 
 /// Whether `url` follows [`URL_RULES`]: an http(s) scheme, optional
 /// userinfo, a host (or bracketed IPv6 literal), an optional nonzero port,
-/// and an optional path. rolly appends the signal path, so a query or
-/// fragment would end up before it.
+/// and an optional path and query.
 fn valid_url(url: &str) -> bool {
-    if url.contains(|c: char| c.is_whitespace() || c.is_control() || c == '?' || c == '#') {
+    if url.contains(|c: char| c.is_whitespace() || c.is_control() || c == '#' || c == '\\') {
         return false;
     }
     let Some((scheme, rest)) = url.split_once("://") else {
@@ -187,20 +182,14 @@ fn valid_url(url: &str) -> bool {
     if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
         return false;
     }
-    let authority = rest.split('/').next().unwrap_or_default();
+    let authority = rest.split(['/', '?']).next().unwrap_or_default();
     let host_port = authority
         .rsplit_once('@')
         .map_or(authority, |(_, host)| host);
     let (host_ok, port) = match host_port.strip_prefix('[') {
         // An IPv6 literal.
         Some(bracketed) => match bracketed.split_once(']') {
-            Some((host, port)) => (
-                !host.is_empty()
-                    && host
-                        .bytes()
-                        .all(|b| b.is_ascii_hexdigit() || b == b':' || b == b'.'),
-                port,
-            ),
+            Some((host, port)) => (host.parse::<std::net::Ipv6Addr>().is_ok(), port),
             None => return false,
         },
         None => {

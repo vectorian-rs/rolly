@@ -14,25 +14,7 @@ use serde_json::{json, Value};
 #[tokio::test]
 #[ignore = "requires the real OTLP Collector configured in CI"]
 async fn histogram_arrives_at_collector_with_unit_buckets_counts_and_instance_id() {
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(1))
-        .build()
-        .unwrap();
-    tokio::time::timeout(Duration::from_secs(20), async {
-        loop {
-            if client
-                .get("http://127.0.0.1:13133/")
-                .send()
-                .await
-                .is_ok_and(|r| r.status().is_success())
-            {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-    })
-    .await
-    .expect("Collector did not become healthy");
+    wait_for_collector().await;
 
     // Standalone metrics must work even when the app has its own global subscriber.
     tracing::subscriber::set_global_default(tracing_subscriber::registry()).unwrap();
@@ -100,6 +82,99 @@ async fn histogram_arrives_at_collector_with_unit_buckets_counts_and_instance_id
     );
     assert_eq!(point["sum"], 1.4375);
     guard.shutdown().await;
+}
+
+#[tokio::test]
+#[ignore = "requires the real OTLP Collector configured in CI"]
+async fn traces_and_logs_arrive_at_collector_with_unique_resource_keys() {
+    use rolly_tokio::{build_layer, ExporterConfig, LayerConfig, TokioExporter};
+    use tracing_subscriber::layer::SubscriberExt;
+
+    wait_for_collector().await;
+    let marker = format!(
+        "roundtrip-{}-{:?}",
+        std::process::id(),
+        std::time::SystemTime::now()
+    );
+    let mut exporter_config = ExporterConfig::default();
+    exporter_config.traces_url = Some("http://127.0.0.1:14318/v1/traces".into());
+    exporter_config.logs_url = Some("http://127.0.0.1:14318/v1/logs".into());
+    exporter_config.compression = Compression::Gzip;
+    let exporter = TokioExporter::start(exporter_config).unwrap();
+
+    let mut layer = LayerConfig::default();
+    layer.service_name = "overridden".into();
+    layer.resource_attributes = vec![
+        ("service.name".into(), marker.clone()),
+        ("service.name".into(), format!("final-{marker}")),
+    ];
+    let subscriber =
+        tracing_subscriber::registry().with(build_layer(&layer, Arc::new(exporter.clone())));
+    tracing::subscriber::with_default(subscriber, || {
+        tracing::info_span!("collector-smoke-span")
+            .in_scope(|| tracing::info!("collector-smoke-log"));
+    });
+    exporter.shutdown().await;
+
+    for (file, signal, message) in [
+        ("traces.json", "resourceSpans", "collector-smoke-span"),
+        ("logs.json", "resourceLogs", "collector-smoke-log"),
+    ] {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../target/collector-output")
+            .join(file);
+        let attributes = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let contents = std::fs::read_to_string(&path).unwrap_or_default();
+                if let Some(attributes) = contents
+                    .lines()
+                    .filter(|line| line.contains(&marker) && line.contains(message))
+                    .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+                    .find_map(|payload| {
+                        payload[signal][0]["resource"]["attributes"]
+                            .as_array()
+                            .cloned()
+                    })
+                {
+                    break attributes;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("missing {message} for {marker} in {}", path.display()));
+        let service: Vec<_> = attributes
+            .iter()
+            .filter(|attribute| attribute["key"] == "service.name")
+            .collect();
+        assert_eq!(service.len(), 1);
+        assert_eq!(
+            service[0]["value"]["stringValue"],
+            format!("final-{marker}")
+        );
+    }
+}
+
+async fn wait_for_collector() {
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(1))
+        .build()
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            if client
+                .get("http://127.0.0.1:13133/")
+                .send()
+                .await
+                .is_ok_and(|r| r.status().is_success())
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("Collector did not become healthy");
 }
 
 fn find_metric(contents: &str, instance_id: &str) -> Option<Value> {
