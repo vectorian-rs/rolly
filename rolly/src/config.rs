@@ -155,6 +155,13 @@ impl Default for TelemetryConfig {
 /// Configuration for building telemetry layers.
 ///
 /// Start from [`Self::default`] and assign the fields you want to override.
+///
+/// Struct literals, even with struct update syntax, do not compile
+/// outside this crate:
+///
+/// ```compile_fail,E0639
+/// let config = rolly::LayerConfig { export_logs: false, ..rolly::LayerConfig::default() };
+/// ```
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct LayerConfig {

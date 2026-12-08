@@ -347,13 +347,13 @@ fn bench_collect(c: &mut Criterion) {
 
     group.bench_function("5_counters_3_labels", |b| {
         b.iter(|| {
-            black_box(registry_small.collect());
+            black_box(collect_metrics(&registry_small));
         });
     });
 
     group.bench_function("50_counters_20_gauges_10_histograms_10_labels", |b| {
         b.iter(|| {
-            black_box(registry_large.collect());
+            black_box(collect_metrics(&registry_large));
         });
     });
 

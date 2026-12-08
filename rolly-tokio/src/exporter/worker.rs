@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
-use rolly::spool::{SpoolConfig, METRICS, SIGNALS};
+use rolly::spool::SpoolConfig;
 use rolly::Compression;
 use tokio::sync::mpsc;
 use tokio::task::{Id, JoinError, JoinSet};
@@ -15,7 +15,7 @@ use crate::buffer::{lock, Reservation};
 use crate::delivery::{self, Outcome, Verdict};
 use crate::spooler::{Spill, Spooler};
 
-use super::{Command, Shared, SnapshotHold};
+use super::{Command, Shared, SnapshotHold, METRICS, SIGNALS};
 
 /// Dispatch slot for cumulative snapshots, after the signals in [`SIGNALS`].
 /// Snapshots go to the metrics endpoint.
@@ -376,7 +376,10 @@ impl Worker {
                 let kept = if kept { "; kept on disk" } else { "" };
                 // Do not feed exporter diagnostics back through the tracing layer,
                 // or print request URLs or untrusted collector messages.
-                eprintln!("rolly-tokio: {} export: {outcome}{kept}", SIGNALS[endpoint]);
+                eprintln!(
+                    "rolly-tokio: {} export: {outcome}{kept}",
+                    SIGNALS[endpoint].directory_name()
+                );
             }
             let collector = match verdict {
                 Verdict::Taken | Verdict::Refused => Collector::Answered,
@@ -484,7 +487,7 @@ async fn replay(
         };
         eprintln!(
             "rolly-tokio: {} export from disk: {outcome}{kept}",
-            SIGNALS[signal]
+            SIGNALS[signal].directory_name()
         );
     }
     if settled {

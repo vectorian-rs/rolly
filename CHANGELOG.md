@@ -12,7 +12,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Tokio standalone metrics export from an app-owned registry, with a 60-second default interval, OTLP instrument units, and opt-in exemplars.
 - `try_init_global_with_limits` sets exporter memory budgets and the export deadline when installing the global subscriber.
 - Opt-in disk spool for the Tokio exporter (`ExporterLimits::disk`). Batches the collector could not take are kept on disk (default 64 MiB and 24 hours, oldest dropped first) and replayed oldest first once it answers. Each signal's endpoint is tracked on its own: while one is unavailable, new batches of that signal go to disk untried and the endpoint is probed with a 1–30 second backoff that honors `Retry-After`. Spooled data is deleted only once the collector takes it or refuses it as invalid; if it refuses a merged replay as invalid or too large, or does not answer it in time, the request size is halved until it fits, down to single batches. Other replay failures, such as authentication or server errors, keep the data and back off the replay without holding back new batches. Cumulative metric snapshots are never spooled, and the standalone metrics exporter ignores `disk`. Each dropped payload is counted once, except that a replayed batch the spool deletes to make room while its replay is in flight counts as dropped even if that replay delivers it. Disk operations run one at a time, each bounded by the export deadline from when it starts. Symlinked spool paths and ancestors are refused. On Unix, spool files are owner-only; a spool directory others can write to, or a signal directory or lock file others can access, is refused, and an unsafe segment file, or one whose sequence number is taken, is skipped with a warning.
-- `rolly::spool`: a size- and age-bounded on-disk segment store for the runtime crates.
+- `rolly::spool`: a size- and age-bounded on-disk segment store for the runtime crates. The low-level API uses `Signal::{Traces, Logs, Metrics}` instead of numeric indexes for `append`, `read`, `has_data`, and `Chunk::signal`. `SpoolConfig` and the disk format are unchanged.
 - `rolly::add_dropped_total` adds to the drop counter in one step.
 - OTLP request headers, for backends that authenticate with one: `rolly::OtlpHeaders`, set with `TelemetryConfig::otlp_headers`, `ExporterConfig::headers` and `MetricsConfig::headers`. `OtlpHeaders::validate` checks them when the exporter starts; they are marked sensitive in the HTTP client, and their values are left out of every log line and of `Debug` output.
 - Gzip request compression: `rolly::Compression`, set with `TelemetryConfig::otlp_compression`, `ExporterConfig::compression` or `MetricsConfig::compression`. Each request is compressed once, at the fastest gzip level, on Tokio's blocking pool and within its export deadline, and retries resend the same bytes. If compression uses up the deadline, nothing is sent, the batch is reported as failed, and the collector is not treated as unavailable. Spooled data is stored uncompressed. Off by default.
@@ -21,8 +21,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 - **Breaking:** `TelemetryConfig`, `LayerConfig`, `MetricsConfig`, `MetricsExportConfig`, `ExporterConfig`, `ExporterLimits`, and `SpoolConfig` can no longer be constructed with struct literals outside their defining crate (including literals using `..Default::default()`). Start with `Default` or `TelemetryConfig::from_env()`, or use `SpoolConfig::new(dir)` and `MetricsExportConfig::new(service_name)`, then assign public fields.
 - **Breaking:** `StartError::HttpClient` now contains rolly's opaque `HttpClientError`; use `Error::source()` for the underlying transport cause. Zero global metrics or USE intervals return `InitError::InvalidConfig` instead of `InitError::Exporter`.
-- Traces, logs, and metrics emit `deployment.environment.name` instead of `deployment.environment`. Update dashboard and Collector queries or add the legacy key explicitly as a custom resource attribute. Added current HTTP method/status and URL field constants without changing the existing constants.
-- Global metrics now export every 60 seconds by default, matching standalone metrics. Set `metrics_flush_interval` to 10 seconds to retain the previous cadence. USE polling and upload deadlines are unchanged.
+- **Breaking:** Traces, logs, and metrics emit `deployment.environment.name` instead of `deployment.environment`. Update dashboard and Collector queries or add the legacy key explicitly as a custom resource attribute. Added current HTTP method/status and URL field constants without changing the existing constants.
+- **Breaking:** Global metrics now export every 60 seconds by default, matching standalone metrics. Set `metrics_flush_interval` to 10 seconds to retain the previous cadence. USE polling and upload deadlines are unchanged.
 - **Breaking:** `TelemetryConfig`'s OTLP endpoint fields hold `OtlpEndpoint` values. Use `.into()` for a base URL or `OtlpEndpoint::full(url)` for an exact signal URL.
 - Requires Rust 1.99.1 or newer, declared as the workspace `rust-version`. Development and CI use the pinned 1.99.1 toolchain.
 - `rolly-tokio` requires Tokio 1.41 or newer.
@@ -32,15 +32,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Tokio reads an HTTP 200 as an OTLP acknowledgment: full success, success with a warning, partial rejection, or unconfirmed delivery (malformed, truncated or oversized). None of these are retried, and collector text is never logged.
 - `rolly-tokio` no longer depends on `prost` at runtime. A small private parser decodes the acknowledgment; prost remains a test-only reference.
 - App-owned registries no longer capture exemplars by default. Use `MetricsRegistry::with_exemplars()` to restore capture when a rolly tracing layer is present. The global registry is unchanged.
-- `MetricSnapshot` variants now carry a `unit` string (empty for instruments with no unit).
+- Exported metrics carry their instrument unit (empty for instruments with no unit).
 - **Breaking:** `MetricsExportConfig::start_time` is removed. Cumulative points use the registry's creation time as `start_time_unix_nano`.
+- **Breaking:** `MetricsRegistry::collect` and raw snapshot types are internal. Custom OTLP exporters can use `collect_and_encode_registry`; benchmarks can use `rolly::bench::collect_metrics` with `_bench`. There is no public API for reading individual metric values; tests that need them can decode the encoded request. Tokio's `ExportMessage` is now exposed only through `rolly_tokio::bench` with `_bench`.
 
 ### Fixed
 - `try_init_global` no longer doubles the slash when a base endpoint ends in `/`.
 - Resource and metric point attribute keys are unique on the wire. The last value wins; duplicate metric keys are normalized before series lookup and cardinality accounting.
 - Metric exemplars are attached only when the nearest rolly span was sampled. An unsampled span no longer gives metrics an exemplar pointing at a trace that is never exported.
 - Two distinct attribute sets whose hashes collide are now kept as separate series in counters, gauges and histograms. Previously the second set's updates were silently dropped. Both sets count against the cardinality limit.
-- A histogram sum that overflows to infinity from finite observations is now left out of the OTLP data point instead of being exported as `±Inf`; count, buckets, min and max are still sent. `HistogramDataPoint::sum` keeps its type and documents this.
+- A histogram sum that overflows to infinity from finite observations is now left out of the OTLP data point instead of being exported as `±Inf`; count, buckets, min and max are still sent.
 - The histogram bucket Kani proof now checks the bucket function production uses, including inclusive upper bounds.
 
 ### Removed
@@ -49,6 +50,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 - A panicking metrics upload no longer stops metrics export for the rest of the process.
 - Metrics collection recovers from a poisoned lock instead of panicking, including in `TelemetryGuard::drop`.
+- Dropping `TelemetryGuard` inside a Tokio `LocalSet` no longer panics. On a multi-thread runtime, including inside a `LocalSet`, and outside Tokio, `Drop` drains on a helper thread and waits at most one export deadline plus a second; it no longer uses `block_in_place`. Outside Tokio, a drop can no longer hang forever when the exporter's runtime is not running. On a current-thread runtime, `Drop` still only starts the drain; call `shutdown().await` to wait.
 - Very large metrics or USE intervals (such as `Duration::MAX`) no longer panic.
 - Oversized metrics snapshots print a one-time warning with the size and the limit.
 - Restarting an exporter over the same registry no longer resets cumulative counters and histograms: their start time no longer moves with the exporter.

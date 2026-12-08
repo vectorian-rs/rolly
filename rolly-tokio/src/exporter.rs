@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bytes::Bytes;
-use rolly::spool::{SpoolConfig, LOGS, METRICS, TRACES};
+use rolly::spool::{Signal, SpoolConfig};
 use tokio::sync::{mpsc, oneshot, Notify};
 
 use crate::buffer::{lock, Buffer, PAYLOAD_OVERHEAD};
@@ -16,7 +16,21 @@ use rolly::{Compression, OtlpHeaders};
 
 use self::worker::Worker;
 
+// Slots in the live buffer and endpoint state. Convert to `Signal` at the
+// spool boundary; the core spool API does not expose these indexes.
+pub(super) const SIGNALS: [Signal; 3] = [Signal::Traces, Signal::Logs, Signal::Metrics];
+pub(super) const TRACES: usize = 0;
+const LOGS: usize = 1;
+const METRICS: usize = 2;
+// A mismatch would spool one signal's batches into another's directory.
+const _: () = assert!(
+    matches!(SIGNALS[TRACES], Signal::Traces)
+        && matches!(SIGNALS[LOGS], Signal::Logs)
+        && matches!(SIGNALS[METRICS], Signal::Metrics)
+);
+
 /// Messages exposed by the test/benchmark exporter.
+#[cfg(any(test, feature = "_bench"))]
 #[derive(Debug)]
 pub enum ExportMessage {
     Traces(Bytes),
@@ -30,6 +44,13 @@ pub enum ExportMessage {
 ///
 /// Start from [`Self::default`] and assign the fields you want to override.
 /// The `Debug` output shows header names but not their values.
+///
+/// Struct literals, even with struct update syntax, do not compile
+/// outside this crate:
+///
+/// ```compile_fail,E0639
+/// let config = rolly_tokio::ExporterConfig { batch_size: 1, ..rolly_tokio::ExporterConfig::default() };
+/// ```
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct ExporterConfig {
@@ -71,6 +92,13 @@ impl Default for ExporterConfig {
 /// Memory budgets and delivery deadline for the Tokio exporter.
 ///
 /// Start from [`Self::default`] and assign the limits you want to override.
+///
+/// Struct literals, even with struct update syntax, do not compile
+/// outside this crate:
+///
+/// ```compile_fail,E0639
+/// let config = rolly_tokio::ExporterLimits { disk: None, ..rolly_tokio::ExporterLimits::default() };
+/// ```
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct ExporterLimits {
@@ -129,6 +157,8 @@ struct Shared {
     /// Set when the buffer drops payloads. The worker prints the warning:
     /// writing to stderr could block the producer.
     full: AtomicBool,
+    /// The deadline of one export, including retries.
+    export_timeout: Duration,
 }
 
 struct SnapshotSlot {
@@ -209,6 +239,7 @@ impl Exporter {
             },
             wake: Notify::new(),
             full: AtomicBool::new(false),
+            export_timeout: limits.export_timeout,
         });
         let (tx, rx) = mpsc::channel(CONTROL_CAPACITY);
         let worker = Worker::new(
@@ -227,12 +258,14 @@ impl Exporter {
 
     /// Create an exporter for testing that doesn't spawn the HTTP loop.
     #[cfg(any(test, feature = "_bench"))]
+    #[doc(hidden)]
     pub fn start_test() -> (Self, mpsc::Receiver<ExportMessage>) {
         Self::start_test_with_capacity(64, BackpressureStrategy::Drop)
     }
 
     /// Create a test exporter with a specific channel capacity.
     #[cfg(any(test, feature = "_bench"))]
+    #[doc(hidden)]
     pub fn start_test_with_capacity(
         capacity: usize,
         _strategy: BackpressureStrategy,
@@ -298,6 +331,16 @@ impl Exporter {
     /// are pending.
     pub async fn flush(&self) {
         self.control(false).await;
+    }
+
+    /// How long dropping a [`crate::TelemetryGuard`] waits for this exporter
+    /// to drain: one export deadline, plus a second to hand off the request.
+    pub(crate) fn drop_wait(&self) -> Duration {
+        match &self.transport {
+            Transport::Http(_, shared) => shared.export_timeout + Duration::from_secs(1),
+            #[cfg(any(test, feature = "_bench"))]
+            Transport::Test(_) => Duration::from_secs(1),
+        }
     }
 
     /// Signal the exporter to stop after attempting delivery of queued data.

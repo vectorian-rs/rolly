@@ -44,7 +44,7 @@ tracing::info_span!("process_job", job_id = 42).in_scope(|| {
 guard.shutdown().await;
 ```
 
-Set any endpoint to `None` to disable that signal. Call `guard.shutdown().await` while the Tokio runtime is still running to wait for pending export attempts.
+Set any endpoint to `None` to disable that signal. Call `guard.shutdown().await` while the Tokio runtime is still running to wait for pending export attempts. Dropping the guard also drains, waiting at most one export deadline plus a second, except on a current-thread runtime, where it can only start the drain.
 
 Config structs are `#[non_exhaustive]`. When migrating from a struct literal (even one with `..Default::default()`), start with the config's default or constructor, then set the public fields you need. Use `SpoolConfig::new(dir)` for a disk spool or `MetricsExportConfig::new(service_name)` if you encode metrics in a custom transport.
 
@@ -270,7 +270,7 @@ On platforms without Unix modes, configure equivalent permissions yourself.
 
 ## OTel Semantic Fields
 
-All three signals now emit the resource attribute `deployment.environment.name` instead of `deployment.environment`. Update dashboards, alerts, and Collector rules that query the legacy key. If you need both temporarily, add `deployment.environment` explicitly to `resource_attributes`; custom resource attributes override generated values, and the last value for a repeated key wins.
+All three signals now emit the resource attribute `deployment.environment.name` instead of `deployment.environment`. Update dashboards, alerts, and Collector rules that query the legacy key. If you need both temporarily, add `deployment.environment` explicitly to `resource_attributes`, or set it in `OTEL_RESOURCE_ATTRIBUTES`, where it also sets `environment`; custom resource attributes override generated values, and the last value for a repeated key wins.
 
 For new instrumentation, `constants::fields` provides `HTTP_REQUEST_METHOD`, `HTTP_RESPONSE_STATUS_CODE`, `URL_PATH`, and `URL_FULL`. Legacy constants retain their values and are not rewritten on export. Choose a URL field based on what you actually record; a path is not a full URL.
 
@@ -318,7 +318,7 @@ rolly hand-rolls the protobuf wire format. 7 direct dependencies. The wire forma
 ## Verification
 
 - 20 Kani proof harnesses for protobuf encoding correctness
-- 2 TLA+ specifications (exporter protocol, metrics registry concurrency)
+- 3 TLA+ specifications (byte-budgeted exporter/control, spool/replay, metrics registry concurrency); [bounded scopes and repeatable checks](rolly/verification/README.md)
 - 3 cargo-fuzz targets for crash/panic freedom
 - 9 proptests for roundtrip encoding
 - Wire-compatibility tests: rolly encodes, prost/opentelemetry-proto decodes

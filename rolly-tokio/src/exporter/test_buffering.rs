@@ -113,6 +113,7 @@ async fn a_panicking_snapshot_upload_releases_the_slot() {
         },
         wake: Notify::new(),
         full: AtomicBool::new(false),
+        export_timeout: Duration::from_secs(1),
     });
     shared.snapshots.replace(vec![1], &shared.wake);
     let (_, hold) = shared.take_snapshot().unwrap();

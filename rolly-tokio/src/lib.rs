@@ -15,7 +15,6 @@ mod spooler;
 mod test_http;
 
 // Re-export the public API from the exporter module
-pub use exporter::ExportMessage;
 pub use exporter::Exporter as TokioExporter;
 pub use exporter::{ExporterConfig, ExporterLimits};
 pub use exporter::{HttpClientError, StartError};
