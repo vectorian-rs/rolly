@@ -1,35 +1,25 @@
 //! Instrument storage, updates, and per-instrument snapshots.
 
 use std::collections::HashMap;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use super::attributes::{attrs_hash_unordered, attrs_match, owned_attrs, IdentityBuildHasher};
 use super::exemplars::capture_exemplar;
-use super::{
-    lock, Attrs, CounterDataPoint, Exemplar, ExemplarValue, GaugeDataPoint, HistogramDataPoint,
-    MetricSnapshot,
-};
+use super::{lock, Attrs, Exemplar, ExemplarValue, HistogramDataPoint, MetricSnapshot};
 
-// --- Counter ---
+// --- Shared metadata and storage ---
 
-struct CounterInner {
+/// Identity and limits fixed when an instrument is first registered.
+pub(super) struct InstrumentMeta {
     name: String,
     description: String,
     unit: String,
-    capture_exemplars: bool,
     max_cardinality: usize,
-    overflow_warned: AtomicBool,
-    data: Mutex<HashMap<u64, CounterDataPoint, IdentityBuildHasher>>,
+    capture_exemplars: bool,
 }
 
-/// A monotonic u64 counter. Clone is cheap (Arc).
-#[derive(Clone)]
-pub struct Counter {
-    inner: Arc<CounterInner>,
-}
-
-impl Counter {
+impl InstrumentMeta {
     pub(super) fn new(
         name: &str,
         description: &str,
@@ -38,42 +28,128 @@ impl Counter {
         capture_exemplars: bool,
     ) -> Self {
         Self {
-            inner: Arc::new(CounterInner {
-                name: name.to_string(),
-                description: description.to_string(),
-                unit: unit.to_string(),
-                capture_exemplars,
-                max_cardinality,
-                overflow_warned: AtomicBool::new(false),
-                data: Mutex::new(HashMap::with_hasher(IdentityBuildHasher::default())),
-            }),
+            name: name.to_string(),
+            description: description.to_string(),
+            unit: unit.to_string(),
+            max_cardinality,
+            capture_exemplars,
         }
     }
 
-    pub(super) fn matches_metadata(
-        &self,
-        description: &str,
-        unit: &str,
-        max_cardinality: usize,
-    ) -> bool {
-        self.inner.description == description
-            && self.inner.unit == unit
-            && self.inner.max_cardinality == max_cardinality
+    /// Whether a re-registration requests the metadata this instrument already has.
+    pub(super) fn matches(&self, description: &str, unit: &str, max_cardinality: usize) -> bool {
+        self.description == description
+            && self.unit == unit
+            && self.max_cardinality == max_cardinality
+    }
+}
+
+/// One data point per attribute set: the attributes, the value `P`, and the
+/// latest exemplar not yet collected.
+type Entry<P> = (Attrs, P, Option<Exemplar>);
+
+/// Attribute-keyed data points behind a single instrument.
+struct Series<P> {
+    meta: InstrumentMeta,
+    overflow_warned: AtomicBool,
+    data: Mutex<HashMap<u64, Entry<P>, IdentityBuildHasher>>,
+}
+
+impl<P> Series<P> {
+    fn new(meta: InstrumentMeta) -> Self {
+        Self {
+            meta,
+            overflow_warned: AtomicBool::new(false),
+            data: Mutex::new(HashMap::with_hasher(IdentityBuildHasher::default())),
+        }
     }
 
-    pub(super) fn snapshot(&self) -> Option<MetricSnapshot> {
-        let mut data = lock(&self.inner.data);
+    /// Apply `update` to the data point for `attrs`, or insert `init()` for a
+    /// new attribute set. New sets beyond the cardinality limit are dropped
+    /// (with a one-time warning), as are sets whose hash collides with another.
+    fn record(
+        &self,
+        attrs: &[(&str, &str)],
+        exemplar: Option<Exemplar>,
+        update: impl FnOnce(&mut P),
+        init: impl FnOnce() -> P,
+    ) {
+        let key = if attrs.is_empty() {
+            0
+        } else {
+            attrs_hash_unordered(attrs)
+        };
+        let mut data = lock(&self.data);
+        if !data.contains_key(&key) && data.len() >= self.meta.max_cardinality {
+            if !self.overflow_warned.swap(true, Ordering::Relaxed) {
+                tracing::warn!(
+                    metric = self.meta.name,
+                    limit = self.meta.max_cardinality,
+                    "metric cardinality limit reached, dropping new attribute sets"
+                );
+            }
+            return;
+        }
+        if let Some(existing) = data.get_mut(&key) {
+            // Verify attrs match (detect hash collision)
+            if !attrs_match(&existing.0, attrs) {
+                return;
+            }
+            update(&mut existing.1);
+            if exemplar.is_some() {
+                existing.2 = exemplar;
+            }
+        } else {
+            data.insert(key, (owned_attrs(attrs), init(), exemplar));
+        }
+    }
+
+    /// Build one point per attribute set, consuming each pending exemplar.
+    /// Returns `None` when nothing has been recorded.
+    fn snapshot_points<T>(
+        &self,
+        mut point: impl FnMut(&Attrs, &P, Option<Exemplar>) -> T,
+    ) -> Option<Vec<T>> {
+        let mut data = lock(&self.data);
         if data.is_empty() {
             return None;
         }
-        let data_points: Vec<_> = data
-            .values_mut()
-            .map(|(attrs, val, exemplar)| (Arc::clone(attrs), *val, exemplar.take()))
-            .collect();
+        Some(
+            data.values_mut()
+                .map(|(attrs, value, exemplar)| point(attrs, value, exemplar.take()))
+                .collect(),
+        )
+    }
+}
+
+// --- Counter ---
+
+/// A monotonic u64 counter. Clone is cheap (Arc).
+#[derive(Clone)]
+pub struct Counter {
+    inner: Arc<Series<i64>>,
+}
+
+impl Counter {
+    pub(super) fn new(meta: InstrumentMeta) -> Self {
+        Self {
+            inner: Arc::new(Series::new(meta)),
+        }
+    }
+
+    pub(super) fn meta(&self) -> &InstrumentMeta {
+        &self.inner.meta
+    }
+
+    pub(super) fn snapshot(&self) -> Option<MetricSnapshot> {
+        let data_points = self
+            .inner
+            .snapshot_points(|attrs, &value, exemplar| (Arc::clone(attrs), value, exemplar))?;
+        let meta = self.meta();
         Some(MetricSnapshot::Counter {
-            name: self.inner.name.clone(),
-            description: self.inner.description.clone(),
-            unit: self.inner.unit.clone(),
+            name: meta.name.clone(),
+            description: meta.description.clone(),
+            unit: meta.unit.clone(),
             data_points,
         })
     }
@@ -91,105 +167,44 @@ impl Counter {
     /// Values above `i64::MAX` are clamped (OTLP counters use signed int64).
     pub fn add(&self, value: u64, attrs: &[(&str, &str)]) {
         let clamped = value.min(i64::MAX as u64) as i64;
-        let exemplar = capture_exemplar(self.inner.capture_exemplars, ExemplarValue::Int(clamped));
-        let key = if attrs.is_empty() {
-            0
-        } else {
-            attrs_hash_unordered(attrs)
-        };
-        let mut data = lock(&self.inner.data);
-        if !data.contains_key(&key) && data.len() >= self.inner.max_cardinality {
-            if !self
-                .inner
-                .overflow_warned
-                .swap(true, std::sync::atomic::Ordering::Relaxed)
-            {
-                tracing::warn!(
-                    metric = self.inner.name,
-                    limit = self.inner.max_cardinality,
-                    "metric cardinality limit reached, dropping new attribute sets"
-                );
-            }
-            return;
-        }
-        if let Some(existing) = data.get_mut(&key) {
-            // Verify attrs match (detect hash collision)
-            if !attrs_match(&existing.0, attrs) {
-                return;
-            }
-            existing.1 = existing.1.saturating_add(clamped);
-            if exemplar.is_some() {
-                existing.2 = exemplar;
-            }
-        } else {
-            data.insert(key, (owned_attrs(attrs), clamped, exemplar));
-        }
+        let exemplar = capture_exemplar(self.meta().capture_exemplars, ExemplarValue::Int(clamped));
+        self.inner.record(
+            attrs,
+            exemplar,
+            |total| *total = total.saturating_add(clamped),
+            || clamped,
+        );
     }
 }
 
 // --- Gauge ---
 
-struct GaugeInner {
-    name: String,
-    description: String,
-    unit: String,
-    capture_exemplars: bool,
-    max_cardinality: usize,
-    overflow_warned: AtomicBool,
-    data: Mutex<HashMap<u64, GaugeDataPoint, IdentityBuildHasher>>,
-}
-
 /// A last-value f64 gauge. Clone is cheap (Arc).
 #[derive(Clone)]
 pub struct Gauge {
-    inner: Arc<GaugeInner>,
+    inner: Arc<Series<f64>>,
 }
 
 impl Gauge {
-    pub(super) fn new(
-        name: &str,
-        description: &str,
-        unit: &str,
-        max_cardinality: usize,
-        capture_exemplars: bool,
-    ) -> Self {
+    pub(super) fn new(meta: InstrumentMeta) -> Self {
         Self {
-            inner: Arc::new(GaugeInner {
-                name: name.to_string(),
-                description: description.to_string(),
-                unit: unit.to_string(),
-                capture_exemplars,
-                max_cardinality,
-                overflow_warned: AtomicBool::new(false),
-                data: Mutex::new(HashMap::with_hasher(IdentityBuildHasher::default())),
-            }),
+            inner: Arc::new(Series::new(meta)),
         }
     }
 
-    pub(super) fn matches_metadata(
-        &self,
-        description: &str,
-        unit: &str,
-        max_cardinality: usize,
-    ) -> bool {
-        self.inner.description == description
-            && self.inner.unit == unit
-            && self.inner.max_cardinality == max_cardinality
+    pub(super) fn meta(&self) -> &InstrumentMeta {
+        &self.inner.meta
     }
 
     pub(super) fn snapshot(&self) -> Option<MetricSnapshot> {
-        let mut data = lock(&self.inner.data);
-        if data.is_empty() {
-            return None;
-        }
-        let data_points: Vec<_> = data
-            .values_mut()
-            .map(|(attrs, val, exemplar)| (Arc::clone(attrs), *val, exemplar.take()))
-            .collect();
+        let data_points = self
+            .inner
+            .snapshot_points(|attrs, &value, exemplar| (Arc::clone(attrs), value, exemplar))?;
+        let meta = self.meta();
         Some(MetricSnapshot::Gauge {
-            name: self.inner.name.clone(),
-            description: self.inner.description.clone(),
-            unit: self.inner.unit.clone(),
+            name: meta.name.clone(),
+            description: meta.description.clone(),
+            unit: meta.unit.clone(),
             data_points,
         })
     }
@@ -201,38 +216,10 @@ impl Gauge {
         if !value.is_finite() {
             return;
         }
-        let exemplar = capture_exemplar(self.inner.capture_exemplars, ExemplarValue::Double(value));
-        let key = if attrs.is_empty() {
-            0
-        } else {
-            attrs_hash_unordered(attrs)
-        };
-        let mut data = lock(&self.inner.data);
-        if !data.contains_key(&key) && data.len() >= self.inner.max_cardinality {
-            if !self
-                .inner
-                .overflow_warned
-                .swap(true, std::sync::atomic::Ordering::Relaxed)
-            {
-                tracing::warn!(
-                    metric = self.inner.name,
-                    limit = self.inner.max_cardinality,
-                    "metric cardinality limit reached, dropping new attribute sets"
-                );
-            }
-            return;
-        }
-        if let Some(existing) = data.get_mut(&key) {
-            if !attrs_match(&existing.0, attrs) {
-                return;
-            }
-            existing.1 = value;
-            if exemplar.is_some() {
-                existing.2 = exemplar;
-            }
-        } else {
-            data.insert(key, (owned_attrs(attrs), value, exemplar));
-        }
+        let exemplar =
+            capture_exemplar(self.meta().capture_exemplars, ExemplarValue::Double(value));
+        self.inner
+            .record(attrs, exemplar, |last| *last = value, || value);
     }
 }
 
@@ -246,17 +233,9 @@ struct HistogramState {
     max: f64,
 }
 
-type HistogramEntry = (Attrs, HistogramState, Option<Exemplar>);
-
 struct HistogramInner {
-    name: String,
-    description: String,
-    unit: String,
-    capture_exemplars: bool,
     boundaries: Vec<f64>,
-    max_cardinality: usize,
-    overflow_warned: AtomicBool,
-    data: Mutex<HashMap<u64, HistogramEntry, IdentityBuildHasher>>,
+    series: Series<HistogramState>,
 }
 
 /// A histogram with client-side bucketing. Clone is cheap (Arc).
@@ -266,37 +245,18 @@ pub struct Histogram {
 }
 
 impl Histogram {
-    pub(super) fn new(
-        name: &str,
-        description: &str,
-        unit: &str,
-        boundaries: Vec<f64>,
-        max_cardinality: usize,
-        capture_exemplars: bool,
-    ) -> Self {
+    /// `boundaries` must already be finite, sorted, and deduplicated.
+    pub(super) fn new(meta: InstrumentMeta, boundaries: Vec<f64>) -> Self {
         Self {
             inner: Arc::new(HistogramInner {
-                name: name.to_string(),
-                description: description.to_string(),
-                unit: unit.to_string(),
-                capture_exemplars,
                 boundaries,
-                max_cardinality,
-                overflow_warned: AtomicBool::new(false),
-                data: Mutex::new(HashMap::with_hasher(IdentityBuildHasher::default())),
+                series: Series::new(meta),
             }),
         }
     }
 
-    pub(super) fn matches_metadata(
-        &self,
-        description: &str,
-        unit: &str,
-        max_cardinality: usize,
-    ) -> bool {
-        self.inner.description == description
-            && self.inner.unit == unit
-            && self.inner.max_cardinality == max_cardinality
+    pub(super) fn meta(&self) -> &InstrumentMeta {
+        &self.inner.series.meta
     }
 
     pub(super) fn matches_boundaries(&self, boundaries: &[f64]) -> bool {
@@ -304,26 +264,23 @@ impl Histogram {
     }
 
     pub(super) fn snapshot(&self) -> Option<MetricSnapshot> {
-        let mut data = lock(&self.inner.data);
-        if data.is_empty() {
-            return None;
-        }
-        let data_points: Vec<_> = data
-            .values_mut()
-            .map(|(attrs, state, exemplar)| HistogramDataPoint {
+        let data_points = self
+            .inner
+            .series
+            .snapshot_points(|attrs, state, exemplar| HistogramDataPoint {
                 attrs: Arc::clone(attrs),
                 bucket_counts: state.bucket_counts.clone(),
                 sum: state.sum,
                 count: state.count,
                 min: state.min,
                 max: state.max,
-                exemplar: exemplar.take(),
-            })
-            .collect();
+                exemplar,
+            })?;
+        let meta = self.meta();
         Some(MetricSnapshot::Histogram {
-            name: self.inner.name.clone(),
-            description: self.inner.description.clone(),
-            unit: self.inner.unit.clone(),
+            name: meta.name.clone(),
+            description: meta.description.clone(),
+            unit: meta.unit.clone(),
             boundaries: self.inner.boundaries.clone(),
             data_points,
         })
@@ -334,64 +291,36 @@ impl Histogram {
         if !value.is_finite() {
             return;
         }
-        let exemplar = capture_exemplar(self.inner.capture_exemplars, ExemplarValue::Double(value));
+        let exemplar =
+            capture_exemplar(self.meta().capture_exemplars, ExemplarValue::Double(value));
         // OTel explicit-bucket histograms use inclusive upper bounds:
         // value exactly equal to a boundary stays in the lower bucket.
         let bucket_idx = self.inner.boundaries.partition_point(|&b| b < value);
-        let key = if attrs.is_empty() {
-            0
-        } else {
-            attrs_hash_unordered(attrs)
-        };
-        let mut data = lock(&self.inner.data);
-        if !data.contains_key(&key) && data.len() >= self.inner.max_cardinality {
-            if !self
-                .inner
-                .overflow_warned
-                .swap(true, std::sync::atomic::Ordering::Relaxed)
-            {
-                tracing::warn!(
-                    metric = self.inner.name,
-                    limit = self.inner.max_cardinality,
-                    "metric cardinality limit reached, dropping new attribute sets"
-                );
-            }
-            return;
-        }
-        if let Some(existing) = data.get_mut(&key) {
-            if !attrs_match(&existing.0, attrs) {
-                return;
-            }
-            existing.1.bucket_counts[bucket_idx] += 1;
-            existing.1.sum += value;
-            existing.1.count += 1;
-            if value < existing.1.min {
-                existing.1.min = value;
-            }
-            if value > existing.1.max {
-                existing.1.max = value;
-            }
-            if exemplar.is_some() {
-                existing.2 = exemplar;
-            }
-        } else {
-            let num_buckets = self.inner.boundaries.len() + 1;
-            let mut bucket_counts = vec![0u64; num_buckets];
-            bucket_counts[bucket_idx] = 1;
-            data.insert(
-                key,
-                (
-                    owned_attrs(attrs),
-                    HistogramState {
-                        bucket_counts,
-                        sum: value,
-                        count: 1,
-                        min: value,
-                        max: value,
-                    },
-                    exemplar,
-                ),
-            );
-        }
+        self.inner.series.record(
+            attrs,
+            exemplar,
+            |state| {
+                state.bucket_counts[bucket_idx] += 1;
+                state.sum += value;
+                state.count += 1;
+                if value < state.min {
+                    state.min = value;
+                }
+                if value > state.max {
+                    state.max = value;
+                }
+            },
+            || {
+                let mut bucket_counts = vec![0u64; self.inner.boundaries.len() + 1];
+                bucket_counts[bucket_idx] = 1;
+                HistogramState {
+                    bucket_counts,
+                    sum: value,
+                    count: 1,
+                    min: value,
+                    max: value,
+                }
+            },
+        );
     }
 }
