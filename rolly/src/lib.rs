@@ -109,11 +109,19 @@ impl TelemetrySink for NullSink {
 #[cfg(feature = "_bench")]
 #[doc(hidden)]
 pub mod bench {
-    pub use crate::metrics::{
-        counter, gauge, global_registry, histogram, Attrs, Counter, CounterDataPoint, Exemplar,
-        ExemplarValue, Gauge, GaugeDataPoint, Histogram, HistogramDataPoint, MetricSnapshot,
-        MetricsRegistry,
+    pub use crate::metrics::snapshot::{
+        Attrs, CounterDataPoint, Exemplar, ExemplarValue, GaugeDataPoint, HistogramDataPoint,
+        MetricSnapshot,
     };
+    pub use crate::metrics::{
+        counter, gauge, global_registry, histogram, Counter, Gauge, Histogram, MetricsRegistry,
+    };
+
+    /// Collect raw snapshots for benchmarks and wire-format tests.
+    pub fn collect_metrics(registry: &MetricsRegistry) -> Vec<MetricSnapshot> {
+        registry.collect()
+    }
+
     pub fn should_sample(trace_id: [u8; 16], sampling_rate: f64) -> bool {
         crate::otlp_layer::should_sample(trace_id, sampling_rate)
     }
