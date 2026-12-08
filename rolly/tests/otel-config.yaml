@@ -8,6 +8,12 @@ exporters:
   file:
     path: /out/metrics.json
     flush_interval: 100ms
+  file/traces:
+    path: /out/traces.json
+    flush_interval: 100ms
+  file/logs:
+    path: /out/logs.json
+    flush_interval: 100ms
 
 extensions:
   health_check:
@@ -19,3 +25,9 @@ service:
     metrics:
       receivers: [otlp]
       exporters: [file]
+    traces:
+      receivers: [otlp]
+      exporters: [file/traces]
+    logs:
+      receivers: [otlp]
+      exporters: [file/logs]
