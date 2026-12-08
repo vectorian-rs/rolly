@@ -15,12 +15,14 @@ use super::*;
 fn new_spool_directories_and_files_are_private() {
     let dir = TestDir::new("private");
     let mut spool = Spool::open(dir.config()).unwrap();
-    spool.append(TRACES, b"private telemetry", 1).unwrap();
+    spool
+        .append(Signal::Traces, b"private telemetry", 1)
+        .unwrap();
     for path in [
         dir.0.clone(),
-        dir.0.join(SIGNALS[TRACES]),
+        dir.0.join(Signal::Traces.directory_name()),
         dir.0.join(LOCK_FILE),
-        dir.files(TRACES).remove(0),
+        dir.files(Signal::Traces).remove(0),
     ] {
         let mode = fs::metadata(path).unwrap().permissions().mode();
         assert_eq!(mode & 0o077, 0);
@@ -37,12 +39,14 @@ fn mode(path: &Path) -> u32 {
 fn others_may_list_the_spool_directory_but_not_write_to_it() {
     let dir = TestDir::new("shared-root");
     let mut spool = Spool::open(dir.config()).unwrap();
-    spool.append(TRACES, b"private telemetry", 1).unwrap();
+    spool
+        .append(Signal::Traces, b"private telemetry", 1)
+        .unwrap();
     drop(spool);
 
     // The default for `mkdir`, systemd's StateDirectory= and most volumes.
     set_mode(&dir.0, 0o755);
-    assert!(Spool::open(dir.config()).unwrap().has_data(TRACES));
+    assert!(Spool::open(dir.config()).unwrap().has_data(Signal::Traces));
     for writable in [0o775, 0o757] {
         set_mode(&dir.0, writable);
         assert_eq!(
@@ -59,7 +63,7 @@ fn others_may_list_the_spool_directory_but_not_write_to_it() {
 fn refuses_exposed_signal_directories() {
     let dir = TestDir::new("exposed-signal");
     drop(Spool::open(dir.config()).unwrap());
-    let traces = dir.0.join(SIGNALS[TRACES]);
+    let traces = dir.0.join(Signal::Traces.directory_name());
     set_mode(&traces, 0o750);
     assert_eq!(
         Spool::open(dir.config()).unwrap_err().kind(),
@@ -90,19 +94,19 @@ fn refuses_a_lock_file_others_can_open() {
 fn exposed_segments_are_left_unread_and_their_names_unused() {
     let dir = TestDir::new("exposed-segment");
     let mut spool = Spool::open(dir.config()).unwrap();
-    spool.append(LOGS, b"private", 1).unwrap();
+    spool.append(Signal::Logs, b"private", 1).unwrap();
     // The newest segment, so its name is the next one to avoid.
-    spool.append(TRACES, b"maybe tampered", 1).unwrap();
+    spool.append(Signal::Traces, b"maybe tampered", 1).unwrap();
     drop(spool);
-    let exposed = dir.files(TRACES).remove(0);
+    let exposed = dir.files(Signal::Traces).remove(0);
     set_mode(&exposed, 0o644);
 
     let mut spool = Spool::open(dir.config()).unwrap();
     assert_eq!(spool.skipped_segments(), 1);
-    assert!(!spool.has_data(TRACES));
-    assert!(spool.has_data(LOGS));
-    spool.append(TRACES, b"new", 1).unwrap();
-    let (chunk, _) = spool.read(TRACES, usize::MAX).unwrap();
+    assert!(!spool.has_data(Signal::Traces));
+    assert!(spool.has_data(Signal::Logs));
+    spool.append(Signal::Traces, b"new", 1).unwrap();
+    let (chunk, _) = spool.read(Signal::Traces, usize::MAX).unwrap();
     assert_eq!(chunk.unwrap().body, b"new");
     assert_eq!(
         fs::read(&exposed).unwrap()[HEADER_LEN..],
@@ -210,12 +214,12 @@ fn skips_a_symlinked_segment_without_touching_its_target() {
     let target = dir.0.join("target");
     fs::write(&target, b"leave alone").unwrap();
     set_mode(&target, 0o600);
-    let link = segment_path(&dir.0, TRACES, 0, CLOSED);
+    let link = segment_path(&dir.0, Signal::Traces, 0, CLOSED);
     std::os::unix::fs::symlink(&target, &link).unwrap();
 
     let mut spool = Spool::open(dir.config()).unwrap();
     assert_eq!(spool.skipped_segments(), 1);
-    assert!(spool.read(TRACES, usize::MAX).unwrap().0.is_none());
+    assert!(spool.read(Signal::Traces, usize::MAX).unwrap().0.is_none());
     assert_eq!(fs::read_link(link).unwrap(), target);
     assert_eq!(fs::read(target).unwrap(), b"leave alone");
 }
@@ -225,7 +229,7 @@ fn skips_a_symlinked_segment_without_touching_its_target() {
 fn refuses_a_symlinked_signal_directory() {
     let dir = TestDir::new("symlinked-signal");
     drop(Spool::open(dir.config()).unwrap());
-    let traces = dir.0.join(SIGNALS[TRACES]);
+    let traces = dir.0.join(Signal::Traces.directory_name());
     let elsewhere = dir.0.join("elsewhere");
     fs::rename(&traces, &elsewhere).unwrap();
     std::os::unix::fs::symlink(&elsewhere, &traces).unwrap();

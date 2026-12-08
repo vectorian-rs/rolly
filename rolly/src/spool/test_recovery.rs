@@ -18,31 +18,34 @@ fn crc32c_matches_check_value() {
 fn reopen_recovers_active_segment() {
     let dir = TestDir::new("reopen");
     let mut spool = Spool::open(dir.config()).unwrap();
-    spool.append(TRACES, b"a", 1).unwrap();
-    spool.append(TRACES, b"b", 1).unwrap();
+    spool.append(Signal::Traces, b"a", 1).unwrap();
+    spool.append(Signal::Traces, b"b", 1).unwrap();
     drop(spool); // without closing the active segment, like a crash
-    assert!(has_ext(&dir.files(TRACES)[0], ACTIVE));
+    assert!(has_ext(&dir.files(Signal::Traces)[0], ACTIVE));
 
     let mut spool = Spool::open(dir.config()).unwrap();
-    assert!(has_ext(&dir.files(TRACES)[0], CLOSED));
+    assert!(has_ext(&dir.files(Signal::Traces)[0], CLOSED));
     assert_eq!(spool.bytes, 2 * framed(1));
 
     // New records go to a new segment after the recovered one.
-    spool.append(TRACES, b"c", 1).unwrap();
+    spool.append(Signal::Traces, b"c", 1).unwrap();
     assert_eq!(
         drain(&mut spool),
-        vec![(TRACES, body(&["a", "b"])), (TRACES, body(&["c"]))]
+        vec![
+            (Signal::Traces, body(&["a", "b"])),
+            (Signal::Traces, body(&["c"]))
+        ]
     );
 }
 
 /// Read the first chunk, consume it, and return it with what the next
 /// read finds.
 fn read_past_corruption(spool: &mut Spool) -> (Chunk, Option<Chunk>, Discards) {
-    let (chunk, discards) = spool.read(TRACES, usize::MAX).unwrap();
+    let (chunk, discards) = spool.read(Signal::Traces, usize::MAX).unwrap();
     assert_eq!(discards, Discards::default());
     let chunk = chunk.unwrap();
     spool.consume(&chunk).unwrap();
-    let (next, discards) = spool.read(TRACES, usize::MAX).unwrap();
+    let (next, discards) = spool.read(Signal::Traces, usize::MAX).unwrap();
     (chunk, next, discards)
 }
 
@@ -55,11 +58,11 @@ fn torn_tail_is_cut_off_and_reported() {
     for (case, tail) in [("record", torn_record), ("header", partial_header)] {
         let dir = TestDir::new(&format!("torn_{case}"));
         let mut spool = Spool::open(dir.config()).unwrap();
-        spool.append(TRACES, b"one", 1).unwrap();
-        spool.append(TRACES, b"two", 1).unwrap();
+        spool.append(Signal::Traces, b"one", 1).unwrap();
+        spool.append(Signal::Traces, b"two", 1).unwrap();
         drop(spool);
 
-        let path = dir.files(TRACES).remove(0);
+        let path = dir.files(Signal::Traces).remove(0);
         let mut file = File::options().append(true).open(&path).unwrap();
         file.write_all(&tail).unwrap();
         drop(file);
@@ -88,12 +91,12 @@ fn crc_mismatch_stops_the_segment() {
     let dir = TestDir::new("crc_mismatch");
     let mut spool = Spool::open(dir.config()).unwrap();
     for record in ["aaaa", "bbbb", "cccc"] {
-        spool.append(TRACES, record.as_bytes(), 1).unwrap();
+        spool.append(Signal::Traces, record.as_bytes(), 1).unwrap();
     }
     drop(spool);
 
     // Flip the first payload byte of the second record.
-    let path = dir.files(TRACES).remove(0);
+    let path = dir.files(Signal::Traces).remove(0);
     let mut data = fs::read(&path).unwrap();
     data[(HEADER_LEN + 4) + HEADER_LEN] ^= 0xFF;
     fs::write(path, data).unwrap();
@@ -109,13 +112,13 @@ fn crc_mismatch_stops_the_segment() {
 fn a_corrupt_header_does_not_inflate_the_item_count() {
     let dir = TestDir::new("corrupt_items");
     let mut spool = Spool::open(dir.config()).unwrap();
-    spool.append(TRACES, b"aaaa", 1).unwrap();
-    spool.append(TRACES, b"bbbb", 1).unwrap();
+    spool.append(Signal::Traces, b"aaaa", 1).unwrap();
+    spool.append(Signal::Traces, b"bbbb", 1).unwrap();
     drop(spool);
 
     // Turn the second record's item count into u32::MAX; its CRC no
     // longer matches.
-    let path = dir.files(TRACES).remove(0);
+    let path = dir.files(Signal::Traces).remove(0);
     let mut data = fs::read(&path).unwrap();
     let items = HEADER_LEN + 4 + 4;
     data[items..items + 4].copy_from_slice(&u32::MAX.to_le_bytes());
@@ -136,11 +139,11 @@ fn open_checks_records_larger_than_its_read_buffer() {
     for corrupt in [false, true] {
         let dir = TestDir::new(&format!("large_record_{corrupt}"));
         let mut spool = Spool::open(dir.config()).unwrap();
-        spool.append(TRACES, &large, 3).unwrap();
-        spool.append(TRACES, b"small", 1).unwrap();
+        spool.append(Signal::Traces, &large, 3).unwrap();
+        spool.append(Signal::Traces, b"small", 1).unwrap();
         drop(spool);
 
-        let path = dir.files(TRACES).remove(0);
+        let path = dir.files(Signal::Traces).remove(0);
         let size = fs::metadata(&path).unwrap().len();
         if corrupt {
             // Past the first read, so only a streamed checksum notices.
@@ -158,10 +161,10 @@ fn open_checks_records_larger_than_its_read_buffer() {
 fn recovery_never_overwrites_a_skipped_segment() {
     let dir = TestDir::new("recovery-destination");
     let mut spool = Spool::open(dir.config()).unwrap();
-    spool.append(TRACES, b"active", 1).unwrap();
+    spool.append(Signal::Traces, b"active", 1).unwrap();
     drop(spool);
 
-    let active = dir.files(TRACES).remove(0);
+    let active = dir.files(Signal::Traces).remove(0);
     let closed = active.with_extension(CLOSED);
     fs::write(&closed, b"leave alone").unwrap();
     set_mode(&closed, 0o644);
@@ -172,9 +175,14 @@ fn recovery_never_overwrites_a_skipped_segment() {
     assert_eq!(spool.skipped_segments(), 2);
     assert_eq!(fs::read(&closed).unwrap(), b"leave alone");
     assert_eq!(&fs::read(&active).unwrap()[HEADER_LEN..], b"active");
-    spool.append(TRACES, b"new", 1).unwrap();
+    spool.append(Signal::Traces, b"new", 1).unwrap();
     assert_eq!(
-        spool.read(TRACES, usize::MAX).unwrap().0.unwrap().body,
+        spool
+            .read(Signal::Traces, usize::MAX)
+            .unwrap()
+            .0
+            .unwrap()
+            .body,
         b"new"
     );
 }
@@ -183,41 +191,44 @@ fn recovery_never_overwrites_a_skipped_segment() {
 fn a_segment_whose_seq_is_taken_is_kept_and_skipped() {
     let dir = TestDir::new("duplicate-seq");
     let mut spool = Spool::open(dir.config()).unwrap();
-    spool.append(TRACES, b"closed", 1).unwrap();
-    spool.read(TRACES, usize::MAX).unwrap(); // close the segment without consuming it
+    spool.append(Signal::Traces, b"closed", 1).unwrap();
+    spool.read(Signal::Traces, usize::MAX).unwrap(); // close the segment without consuming it
     drop(spool);
-    let closed = dir.files(TRACES).remove(0);
+    let closed = dir.files(Signal::Traces).remove(0);
     let active = closed.with_extension(ACTIVE);
     fs::copy(&closed, &active).unwrap();
 
     let mut spool = Spool::open(dir.config()).unwrap();
     assert_eq!(spool.skipped_segments(), 1);
-    assert_eq!(dir.files(TRACES), [closed, active]);
-    let chunk = spool.read(TRACES, usize::MAX).unwrap().0.unwrap();
+    assert_eq!(dir.files(Signal::Traces), [closed, active]);
+    let chunk = spool.read(Signal::Traces, usize::MAX).unwrap().0.unwrap();
     assert_eq!(chunk.body, b"closed");
     spool.consume(&chunk).unwrap();
-    assert!(!spool.has_data(TRACES));
+    assert!(!spool.has_data(Signal::Traces));
 }
 
 #[test]
 fn vanished_segment_is_dropped_from_index() {
     let dir = TestDir::new("vanished");
     let mut spool = Spool::open(dir.config()).unwrap();
-    spool.append(TRACES, b"gone", 1).unwrap();
-    spool.append(LOGS, b"kept", 1).unwrap();
+    spool.append(Signal::Traces, b"gone", 1).unwrap();
+    spool.append(Signal::Logs, b"kept", 1).unwrap();
 
-    let traces = spool.read(TRACES, usize::MAX).unwrap().0.unwrap();
-    fs::remove_file(&dir.files(TRACES)[0]).unwrap();
+    let traces = spool.read(Signal::Traces, usize::MAX).unwrap().0.unwrap();
+    fs::remove_file(&dir.files(Signal::Traces)[0]).unwrap();
 
     // Its unsent item counts as lost.
     let discards = Discards {
         corrupt: 1,
         ..Discards::default()
     };
-    assert_eq!(spool.read(TRACES, usize::MAX).unwrap(), (None, discards));
-    assert!(!spool.has_data(TRACES));
+    assert_eq!(
+        spool.read(Signal::Traces, usize::MAX).unwrap(),
+        (None, discards)
+    );
+    assert!(!spool.has_data(Signal::Traces));
     assert_eq!(spool.bytes, framed(4));
-    let logs = spool.read(LOGS, usize::MAX).unwrap().0.unwrap();
+    let logs = spool.read(Signal::Logs, usize::MAX).unwrap().0.unwrap();
     assert!(logs.seq > traces.seq);
     assert_eq!(logs.body, b"kept");
 }
@@ -226,7 +237,7 @@ fn vanished_segment_is_dropped_from_index() {
 fn open_skips_foreign_files_and_deletes_empty_segments() {
     let dir = TestDir::new("foreign");
     drop(Spool::open(dir.config()).unwrap());
-    let traces = dir.0.join(SIGNALS[TRACES]);
+    let traces = dir.0.join(Signal::Traces.directory_name());
     ensure_private_dir(&traces.join("00000000000000000005.seg")).unwrap();
     for name in [
         "notes.txt",
@@ -250,6 +261,14 @@ fn open_skips_foreign_files_and_deletes_empty_segments() {
     assert!(traces.join("notes.txt").exists());
 
     // Seqs continue after the highest one seen on disk.
-    spool.append(TRACES, b"x", 1).unwrap();
-    assert_eq!(spool.read(TRACES, usize::MAX).unwrap().0.unwrap().seq, 8);
+    spool.append(Signal::Traces, b"x", 1).unwrap();
+    assert_eq!(
+        spool
+            .read(Signal::Traces, usize::MAX)
+            .unwrap()
+            .0
+            .unwrap()
+            .seq,
+        8
+    );
 }

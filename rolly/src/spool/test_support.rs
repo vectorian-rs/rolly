@@ -5,7 +5,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use super::{Discards, Spool, SpoolConfig, HEADER_LEN, SIGNALS};
+use super::{Discards, Signal, Spool, SpoolConfig, HEADER_LEN, SIGNALS};
 
 /// A unique scratch directory, removed on drop (also when a test fails).
 pub(super) struct TestDir(pub(super) PathBuf);
@@ -25,8 +25,8 @@ impl TestDir {
     }
 
     /// Files in one signal directory, oldest first.
-    pub(super) fn files(&self, signal: usize) -> Vec<PathBuf> {
-        let mut files: Vec<PathBuf> = fs::read_dir(self.0.join(SIGNALS[signal]))
+    pub(super) fn files(&self, signal: Signal) -> Vec<PathBuf> {
+        let mut files: Vec<PathBuf> = fs::read_dir(self.0.join(signal.directory_name()))
             .unwrap()
             .map(|entry| entry.unwrap().path())
             .collect();
@@ -36,7 +36,8 @@ impl TestDir {
 
     /// Sum of all segment file sizes on disk.
     pub(super) fn disk_bytes(&self) -> u64 {
-        (0..SIGNALS.len())
+        SIGNALS
+            .into_iter()
             .flat_map(|signal| self.files(signal))
             .map(|path| fs::metadata(path).unwrap().len())
             .sum()
@@ -51,9 +52,9 @@ impl Drop for TestDir {
 
 /// Read and consume everything, signal by signal, one whole segment at
 /// a time.
-pub(super) fn drain(spool: &mut Spool) -> Vec<(usize, Vec<u8>)> {
+pub(super) fn drain(spool: &mut Spool) -> Vec<(Signal, Vec<u8>)> {
     let mut out = Vec::new();
-    for signal in 0..SIGNALS.len() {
+    for signal in SIGNALS {
         let mut last_seq = None;
         while let (Some(chunk), discards) = spool.read(signal, usize::MAX).unwrap() {
             assert_eq!(discards, Discards::default());
