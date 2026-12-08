@@ -30,6 +30,23 @@ pub(crate) enum Spill {
     HeldBack,
 }
 
+/// Counts payloads if their job is cancelled before ownership is transferred.
+pub(crate) struct PendingLoss(pub(crate) u64);
+
+impl PendingLoss {
+    pub(crate) fn disarm(&mut self) {
+        self.0 = 0;
+    }
+}
+
+impl Drop for PendingLoss {
+    fn drop(&mut self) {
+        if self.0 != 0 {
+            rolly::add_dropped_total(self.0);
+        }
+    }
+}
+
 pub(crate) struct Spooler {
     /// `None` once an I/O error has turned the spool off.
     spool: Mutex<Option<Spool>>,
@@ -145,10 +162,11 @@ impl Spooler {
         lost: u64,
         op: impl FnOnce(&mut Spool) -> io::Result<(T, Discards)> + Send + 'static,
     ) -> Option<T> {
+        let mut pending = PendingLoss(lost);
         let Ok(permit) = self.turn.clone().acquire_owned().await else {
-            rolly::add_dropped_total(lost);
             return None;
         };
+        pending.disarm(); // The blocking task may complete even if its caller stops.
         let spooler = self.clone();
         let task = spawn_blocking(move || {
             let _permit = permit;

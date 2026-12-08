@@ -1,29 +1,64 @@
 //! Shared test helpers for rolly-tokio integration tests.
 
-use std::sync::Arc;
+use std::{future::Future, sync::Arc};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
-/// Spawn a TCP server that accepts HTTP requests, stores bodies, and responds
-/// with the given status line.
+pub type Request = (String, Vec<(String, String)>, Vec<u8>);
+pub const OK: &str = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+
+/// Capture requests and send each scripted raw response, then return HTTP 200.
+#[allow(dead_code)]
+pub fn spawn_request_server(
+    listener: TcpListener,
+    responses: impl IntoIterator<Item = &'static str>,
+) -> tokio::sync::mpsc::UnboundedReceiver<Request> {
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    spawn_server(listener, responses, OK.into(), move |request| {
+        let tx = tx.clone();
+        async move {
+            let _ = tx.send(request);
+        }
+    });
+    rx
+}
+
+/// Record only bodies and respond with the same status on every connection.
 #[allow(dead_code)]
 pub fn spawn_http_server(
     listener: TcpListener,
     status: &'static str,
     bodies: Arc<tokio::sync::Mutex<Vec<Vec<u8>>>>,
 ) {
+    let response = format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+    spawn_server(listener, [], response.into(), move |(_, _, body)| {
+        let bodies = bodies.clone();
+        async move {
+            bodies.lock().await.push(body);
+        }
+    });
+}
+
+fn spawn_server<F>(
+    listener: TcpListener,
+    responses: impl IntoIterator<Item = &'static str>,
+    fallback: Arc<str>,
+    record: impl Fn(Request) -> F + Send + Sync + 'static,
+) where
+    F: Future<Output = ()> + Send + 'static,
+{
+    let mut responses: std::collections::VecDeque<Arc<str>> =
+        responses.into_iter().map(Arc::from).collect();
+    let record = Arc::new(record);
     tokio::spawn(async move {
-        loop {
-            let Ok((mut stream, _)) = listener.accept().await else {
-                break;
-            };
-            let bodies = bodies.clone();
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let response = responses.pop_front().unwrap_or_else(|| fallback.clone());
+            let record = record.clone();
             tokio::spawn(async move {
-                if let Some(body) = read_http_body(&mut stream).await {
-                    bodies.lock().await.push(body);
+                if let Some(request) = read_http_request(&mut stream).await {
+                    record(request).await;
+                    let _ = stream.write_all(response.as_bytes()).await;
                 }
-                let resp = format!("HTTP/1.1 {}\r\nContent-Length: 0\r\n\r\n", status);
-                let _ = stream.write_all(resp.as_bytes()).await;
             });
         }
     });
@@ -37,9 +72,7 @@ pub async fn read_http_body(stream: &mut tokio::net::TcpStream) -> Option<Vec<u8
 
 /// Read a full HTTP request: its path, its headers with lowercase names, and
 /// its body.
-pub async fn read_http_request(
-    stream: &mut tokio::net::TcpStream,
-) -> Option<(String, Vec<(String, String)>, Vec<u8>)> {
+pub async fn read_http_request(stream: &mut tokio::net::TcpStream) -> Option<Request> {
     let mut buf = Vec::with_capacity(8192);
     let mut tmp = [0u8; 4096];
 

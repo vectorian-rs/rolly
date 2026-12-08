@@ -16,7 +16,7 @@ use crate::otlp_trace::{
     StatusCode,
 };
 use crate::resource::resource_attributes;
-use crate::trace_id::{generate_span_id, generate_trace_id};
+use crate::trace_id::{random_bytes, random_span_id, random_trace_id};
 
 /// Maximum events stored per span to prevent unbounded memory growth.
 const MAX_SPAN_EVENTS: usize = 128;
@@ -84,7 +84,7 @@ impl FieldCollector {
             // proto directly — no need to duplicate in the attributes array.
             fields::TRACE_ID => {
                 if let Ok(bytes) = hex_to_bytes_16(value) {
-                    self.trace_id = Some(bytes);
+                    self.trace_id = (bytes != [0; 16]).then_some(bytes);
                 }
             }
             // otel.* fields are semantic control signals consumed by OtlpLayer;
@@ -247,6 +247,8 @@ pub struct OtlpLayerConfig<'a> {
     pub scope_version: &'a str,
 }
 
+pub(crate) struct MissingTraceContext;
+
 /// Custom tracing Layer that encodes spans/events as OTLP protobuf and sends via TelemetrySink.
 pub struct OtlpLayer {
     sink: Arc<dyn crate::TelemetrySink>,
@@ -257,6 +259,7 @@ pub struct OtlpLayer {
     export_logs: bool,
     /// Sampling rate: 1.0 = all, 0.0 = none. Deterministic based on trace_id.
     sampling_rate: f64,
+    fill_id: fn(&mut [u8]) -> Option<()>,
 }
 
 impl OtlpLayer {
@@ -275,6 +278,7 @@ impl OtlpLayer {
             export_traces: config.export_traces,
             export_logs: config.export_logs,
             sampling_rate: config.sampling_rate,
+            fill_id: random_bytes,
         }
     }
 }
@@ -289,9 +293,17 @@ where
         let mut visitor = FieldCollector::new();
         attrs.record(&mut visitor);
 
-        let span_id = generate_span_id();
-
         let parent = span.parent();
+        let parent_failed = parent
+            .as_ref()
+            .is_some_and(|parent| parent.extensions().get::<MissingTraceContext>().is_some());
+        if parent_failed {
+            span.extensions_mut().insert(MissingTraceContext);
+            if self.export_traces {
+                crate::add_dropped_total(1);
+            }
+            return;
+        }
         let parent_fields = parent.as_ref().and_then(|p| {
             p.extensions()
                 .get::<SpanFields>()
@@ -302,9 +314,23 @@ where
         // 1. Inherit from parent span (child spans always share the parent's trace)
         // 2. Use explicit trace_id attribute from span fields
         // 3. Generate a new random trace ID for root spans
-        let trace_id = match parent_fields {
-            Some((parent_trace_id, _, _)) => parent_trace_id,
-            None => visitor.trace_id.unwrap_or_else(|| generate_trace_id(None)),
+        let trace_id = parent_fields
+            .map(|(trace_id, _, _)| trace_id)
+            .or(visitor.trace_id)
+            .or_else(|| random_trace_id(self.fill_id));
+        let (Some(trace_id), Some(span_id)) = (trace_id, random_span_id(self.fill_id)) else {
+            span.extensions_mut().insert(MissingTraceContext);
+            if self.export_traces {
+                crate::add_dropped_total(1);
+            }
+            static WARNED: std::sync::atomic::AtomicBool =
+                std::sync::atomic::AtomicBool::new(false);
+            if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                eprintln!(
+                    "rolly: could not generate trace context; affected spans will not be exported"
+                );
+            }
+            return;
         };
 
         let parent_span_id = parent_fields.map(|(_, id, _)| id).unwrap_or([0u8; 8]);

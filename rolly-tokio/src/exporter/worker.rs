@@ -7,7 +7,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use rolly::spool::SpoolConfig;
 use rolly::Compression;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tokio::task::{Id, JoinError, JoinSet};
 use tokio::time::Instant;
 
@@ -197,6 +197,7 @@ impl Worker {
     pub(super) async fn run(
         mut self,
         mut rx: mpsc::Receiver<Command>,
+        mut shutdown: watch::Receiver<Option<Instant>>,
         flush_interval: Duration,
         disk: Option<SpoolConfig>,
     ) {
@@ -213,34 +214,35 @@ impl Worker {
         interval.tick().await;
 
         loop {
+            if shutdown.borrow().is_some() {
+                self.drain(true).await;
+                break;
+            }
             self.warn_if_full();
             self.dispatch(None, &mut true);
             let probe_at = self.start_replays();
             tokio::select! {
+                biased;
+                _ = shutdown.changed() => {},
                 command = rx.recv() => {
-                    // A flush whose caller stopped waiting, e.g. after a
-                    // timeout, needs no drain. Draining for each would leave
-                    // later commands queued behind a stalled collector.
-                    if matches!(&command, Some(Command::Flush(done)) if done.is_closed()) {
+                    let Some(Command(done)) = command else {
+                        let now = Instant::now();
+                        shared.request_shutdown(now.checked_add(shared.shutdown_timeout).unwrap_or(now));
                         continue;
-                    }
-                    let flush = matches!(command, Some(Command::Flush(_)));
-                    self.drain(!flush).await;
-                    if let Some(Command::Flush(done) | Command::Shutdown(done)) = command {
+                    };
+                    if !done.is_closed() {
+                        self.drain(false).await;
                         let _ = done.send(());
                     }
-                    if !flush {
-                        break;
-                    }
                 }
-                _ = shared.wake.notified() => {}
+                Some(result) = self.jobs.join_next_with_id(), if !self.jobs.is_empty() => {
+                    self.finished(result);
+                }
                 _ = interval.tick() => {
                     self.ready = std::array::from_fn(|s| shared.buffer.queued_len(s) > 0);
                 }
                 _ = tokio::time::sleep_until(probe_at.unwrap_or_else(Instant::now)), if probe_at.is_some() => {}
-                Some(result) = self.jobs.join_next_with_id(), if !self.jobs.is_empty() => {
-                    self.finished(result);
-                }
+                _ = shared.wake.notified() => {}
             }
         }
     }
@@ -343,6 +345,7 @@ impl Worker {
         let endpoint = signal.min(METRICS);
         let disk = self.disk.as_ref().filter(|_| signal != SNAPSHOT);
 
+        let mut pending = crate::spooler::PendingLoss(payloads as u64);
         if let Some(disk) = disk.filter(|disk| {
             let probe = disk.endpoints[endpoint].probe;
             probe.is_some_and(|probe| probe.hold_back)
@@ -351,6 +354,7 @@ impl Worker {
             let spool = disk.spool.clone();
             self.jobs.spawn(async move {
                 let _reservation = reservation;
+                pending.disarm(); // The spool owns drop accounting from here.
                 spool.append(signal, body, payloads, Spill::HeldBack).await;
                 Report::new(signal, Collector::Unknown)
             });
@@ -363,6 +367,7 @@ impl Worker {
             // Budgets are released when the job ends, even on panic.
             let _held: (Option<Reservation>, Option<SnapshotHold>) = (reservation, snapshot);
             let (outcome, retry_at) = uploader.upload(endpoint, body.clone()).await;
+            pending.disarm(); // Completed uploads are reported, even on failure.
             let verdict = outcome.verdict();
             let kept = match spool {
                 Some(spool) if verdict.spillable() => {

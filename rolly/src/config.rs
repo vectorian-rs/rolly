@@ -3,7 +3,7 @@
 mod endpoint;
 mod env;
 
-pub use endpoint::OtlpEndpoint;
+pub use endpoint::{InvalidOtlpEndpoint, OtlpEndpoint};
 
 use std::time::Duration;
 
@@ -31,7 +31,7 @@ pub enum Compression {
 /// let mut config = TelemetryConfig::default();
 /// config.service_name = "my-service".into();
 /// config.service_version = "0.1.0".into();
-/// config.otlp_traces_endpoint = Some("http://collector:4318".into());
+/// config.otlp_traces_endpoint = Some(rolly::OtlpEndpoint::base("http://collector:4318"));
 /// ```
 ///
 /// Even struct update syntax requires the full struct definition, so it
@@ -187,6 +187,20 @@ pub struct LayerConfig {
     pub scope_name: String,
     /// Instrumentation scope version.
     pub scope_version: String,
+}
+
+impl LayerConfig {
+    /// Effective `(service.name, service.version, deployment.environment.name)`
+    /// used by the OTLP layer. The last custom value for a canonical key overrides
+    /// its corresponding field. The legacy `deployment.environment` key is an
+    /// independent custom attribute, not an alias in programmatic configuration.
+    pub fn resource_identity(&self) -> (&str, &str, &str) {
+        let [name, version, environment] = crate::resource::identity(
+            [&self.service_name, &self.service_version, &self.environment],
+            &self.resource_attributes,
+        );
+        (name, version, environment)
+    }
 }
 
 impl Default for LayerConfig {

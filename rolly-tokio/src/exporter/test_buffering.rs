@@ -52,8 +52,7 @@ async fn stalled_collector_keeps_the_newest_payloads_within_budget() {
         ExporterLimits {
             max_buffered_bytes: 6 * COST,
             max_metrics_snapshot_bytes: 4,
-            export_timeout: Duration::from_secs(10),
-            disk: None,
+            ..ExporterLimits::default()
         },
     )
     .unwrap();
@@ -113,7 +112,9 @@ async fn a_panicking_snapshot_upload_releases_the_slot() {
         },
         wake: Notify::new(),
         full: AtomicBool::new(false),
-        export_timeout: Duration::from_secs(1),
+        shutdown_timeout: Duration::from_secs(1),
+        shutdown: tokio::sync::watch::channel(None).0,
+        stopped: tokio::sync::watch::channel(()).1,
     });
     shared.snapshots.replace(vec![1], &shared.wake);
     let (_, hold) = shared.take_snapshot().unwrap();

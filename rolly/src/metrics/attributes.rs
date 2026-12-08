@@ -23,29 +23,53 @@ impl Hasher for IdentityHasher {
 
 pub(super) type IdentityBuildHasher = BuildHasherDefault<IdentityHasher>;
 
-/// Normalize duplicate keys before using attributes as a series identity.
-/// The last value for a key wins. Input sorted by key with unique keys is
-/// borrowed; anything else is sorted once. Borrowing unsorted input would
-/// not save the allocation: `attrs_match` would sort a copy on every call.
+pub(super) const STACK_ATTRS: usize = 16;
+type Pair<'a> = (&'a str, &'a str);
+
+/// Normalize to sorted, unique keys, retaining the last value for each key.
 pub(super) fn unique_attrs<'a, 'b>(
-    attrs: &'a [(&'b str, &'b str)],
-) -> Cow<'a, [(&'b str, &'b str)]> {
+    attrs: &'a [Pair<'b>],
+    stack: &'a mut [Pair<'b>; STACK_ATTRS],
+) -> Cow<'a, [Pair<'b>]> {
     if attrs.windows(2).all(|pair| pair[0].0 < pair[1].0) {
         return Cow::Borrowed(attrs);
     }
 
-    let mut sorted = attrs.to_vec();
-    // Stable sort preserves the input order for equal keys.
-    sorted.sort_by_key(|&(key, _)| key);
-    sorted.dedup_by(|later, earlier| {
-        if later.0 == earlier.0 {
-            *earlier = *later;
-            true
-        } else {
-            false
+    if attrs.len() <= stack.len() {
+        let stack = &mut stack[..attrs.len()];
+        stack.copy_from_slice(attrs);
+        // Stable insertion sort; bounded by STACK_ATTRS and never allocates.
+        for i in 1..stack.len() {
+            let item = stack[i];
+            let mut j = i;
+            while j > 0 && stack[j - 1].0 > item.0 {
+                stack[j] = stack[j - 1];
+                j -= 1;
+            }
+            stack[j] = item;
         }
-    });
+        let len = keep_last(stack);
+        return Cow::Borrowed(&stack[..len]);
+    }
+
+    let mut sorted = attrs.to_vec();
+    sorted.sort_by_key(|&(key, _)| key);
+    let len = keep_last(&mut sorted);
+    sorted.truncate(len);
     Cow::Owned(sorted)
+}
+
+fn keep_last(pairs: &mut [Pair<'_>]) -> usize {
+    let mut unique = 0;
+    for i in 0..pairs.len() {
+        if unique > 0 && pairs[unique - 1].0 == pairs[i].0 {
+            pairs[unique - 1] = pairs[i];
+        } else {
+            pairs[unique] = pairs[i];
+            unique += 1;
+        }
+    }
+    unique
 }
 
 /// Order-independent hash of attribute pairs using commutative wrapping-add of
@@ -83,28 +107,11 @@ pub(super) fn owned_attrs(attrs: &[(&str, &str)]) -> Arc<Vec<(String, String)>> 
     Arc::new(owned)
 }
 
-/// Check whether stored attrs match incoming attrs (order-independent).
-/// Returns false on hash collision (different attr sets with same hash).
-///
-/// Fast path: if incoming is already sorted (common case when callers
-/// are consistent), comparison is O(n) with zero allocation.
+/// Compare canonical attribute sets, distinguishing real hash collisions.
 pub(super) fn attrs_match(stored: &[(String, String)], incoming: &[(&str, &str)]) -> bool {
-    if stored.len() != incoming.len() {
-        return false;
-    }
-    // Try direct comparison first (zero-alloc if incoming is already sorted)
-    let direct_match = stored
-        .iter()
-        .zip(incoming.iter())
-        .all(|((sk, sv), (ik, iv))| sk.as_str() == *ik && sv.as_str() == *iv);
-    if direct_match {
-        return true;
-    }
-    // Fallback: sort incoming for order-independent comparison
-    let mut incoming_sorted: Vec<(&str, &str)> = incoming.to_vec();
-    incoming_sorted.sort();
-    stored
-        .iter()
-        .zip(incoming_sorted.iter())
-        .all(|((sk, sv), (ik, iv))| sk.as_str() == *ik && sv.as_str() == *iv)
+    stored.len() == incoming.len()
+        && stored
+            .iter()
+            .zip(incoming)
+            .all(|((sk, sv), (ik, iv))| sk == ik && sv == iv)
 }

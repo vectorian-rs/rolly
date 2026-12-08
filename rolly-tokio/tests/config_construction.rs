@@ -4,13 +4,13 @@ use std::time::Duration;
 
 use rolly_tokio::{
     spool::SpoolConfig, ExporterConfig, ExporterLimits, LayerConfig, MetricsConfig,
-    MetricsExportConfig, TelemetryConfig,
+    MetricsExportConfig, OtlpEndpoint, TelemetryConfig,
 };
 
 #[test]
 fn downstream_can_customize_each_config() {
     let mut telemetry = TelemetryConfig::default();
-    telemetry.otlp_traces_endpoint = Some("http://localhost:4318".into());
+    telemetry.otlp_traces_endpoint = Some(OtlpEndpoint::base("http://localhost:4318"));
 
     let mut layer = LayerConfig::default();
     layer.export_logs = false;

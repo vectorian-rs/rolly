@@ -82,6 +82,42 @@ fn sampling_rate_zero_keeps_correlated_logs_but_no_traces() {
 }
 
 #[test]
+fn id_generation_failure_drops_the_trace_but_not_logs() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static CALLS: AtomicUsize = AtomicUsize::new(0);
+    let (sink, rx) = mock_sink();
+    let mut layer = OtlpLayer::new(test_config(sink));
+    layer.fill_id = |buf| {
+        let call = CALLS.fetch_add(1, Ordering::Relaxed);
+        if call < 2 {
+            return None;
+        }
+        buf.fill(42);
+        Some(())
+    };
+    let subscriber = tracing_subscriber::registry().with(layer);
+    let before = crate::telemetry_dropped_total();
+    tracing::subscriber::with_default(subscriber, || {
+        tracing::info_span!("failed-root").in_scope(|| {
+            tracing::info_span!("failed-child").in_scope(|| tracing::error!("keep this log"));
+        });
+    });
+    assert_eq!(
+        CALLS.load(Ordering::Relaxed),
+        2,
+        "child must not silently start a new trace"
+    );
+    let MockMessage::Logs(body) = rx.try_recv().unwrap() else {
+        panic!("expected a log");
+    };
+    let request = ExportLogsServiceRequest::decode(body.as_slice()).unwrap();
+    let log = &request.resource_logs[0].scope_logs[0].log_records[0];
+    assert!(log.trace_id.is_empty() && log.span_id.is_empty());
+    assert!(rx.try_recv().is_err());
+    assert!(crate::telemetry_dropped_total() >= before + 2);
+}
+
+#[test]
 fn sampling_rate_one_exports_all() {
     let (sink, rx) = mock_sink();
     let layer = OtlpLayer::new(test_config(sink));

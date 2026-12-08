@@ -17,10 +17,10 @@ fn different_request_ids_produce_different_trace_ids() {
 #[test]
 fn fallback_ids_keep_uuid_v4_version_and_variant() {
     for request_id in [None, Some(""), Some("-")] {
-        let id = generate_trace_id(request_id);
+        let id = generate_trace_id(request_id).unwrap();
         assert_eq!(id[6] >> 4, 4);
         assert_eq!(id[8] >> 6, 0b10);
-        assert_ne!(id, generate_trace_id(request_id));
+        assert_ne!(Some(id), generate_trace_id(request_id));
     }
 }
 
@@ -40,7 +40,7 @@ fn empty_string_treated_as_none() {
 
 #[test]
 fn span_id_is_nonzero() {
-    let id = generate_span_id();
+    let id = generate_span_id().unwrap();
     assert_ne!(id, [0u8; 8]);
 }
 

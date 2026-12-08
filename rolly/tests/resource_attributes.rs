@@ -7,7 +7,6 @@ use opentelemetry_proto::tonic::collector::trace::v1::ExportTraceServiceRequest;
 use opentelemetry_proto::tonic::common::v1::any_value::Value;
 use opentelemetry_proto::tonic::common::v1::KeyValue;
 use opentelemetry_proto::tonic::metrics::v1::{metric::Data, number_data_point};
-use opentelemetry_proto::tonic::resource::v1::Resource;
 use prost::Message;
 use rolly::{build_layer, collect_and_encode_registry, LayerConfig, MetricsExportConfig};
 use rolly::{MetricsRegistry, TelemetrySink};
@@ -31,37 +30,56 @@ impl TelemetrySink for Captured {
     fn send_metrics(&self, _: Vec<u8>) {}
 }
 
-fn assert_environment(resource: &Resource, expected: &str) {
-    let mut environment = resource
-        .attributes
-        .iter()
-        .filter(|attr| attr.key == "deployment.environment.name");
-    let value = environment.next().unwrap().value.as_ref().unwrap();
-    assert_eq!(value.value, Some(Value::StringValue(expected.into())));
-    assert!(environment.next().is_none(), "duplicate environment key");
-    assert!(!resource
-        .attributes
-        .iter()
-        .any(|attr| attr.key == "deployment.environment"));
-}
-
 #[test]
-fn deployment_environment_uses_the_same_wire_key_for_all_signals() {
-    for (custom, expected) in [
-        (vec![], "configured"),
+fn resource_identity_and_duplicate_keys_are_consistent_on_all_signals() {
+    type Pairs<'a> = &'a [(&'a str, &'a str)];
+    let cases: &[(Pairs<'_>, Pairs<'_>)] = &[
         (
-            vec![
-                ("deployment.environment.name".into(), "override".into()),
-                ("service.name".into(), "custom-service".into()),
-                ("region".into(), "first".into()),
-                ("region".into(), "second".into()),
+            &[],
+            &[
+                ("service.name", "app"),
+                ("service.version", "1"),
+                ("deployment.environment.name", "configured"),
             ],
-            "override",
         ),
-    ] {
-        let has_custom = !custom.is_empty();
+        (
+            &[("deployment.environment", "legacy")],
+            &[
+                ("service.name", "app"),
+                ("service.version", "1"),
+                ("deployment.environment.name", "configured"),
+                ("deployment.environment", "legacy"),
+            ],
+        ),
+        (
+            &[
+                ("deployment.environment.name", "first"),
+                ("deployment.environment", "legacy"),
+                ("deployment.environment.name", "override"),
+                ("service.name", "custom"),
+                ("service.version", "2"),
+                ("region", "first"),
+                ("region", "second"),
+            ],
+            &[
+                ("service.name", "custom"),
+                ("service.version", "2"),
+                ("deployment.environment.name", "override"),
+                ("deployment.environment", "legacy"),
+                ("region", "second"),
+            ],
+        ),
+    ];
+    for &(custom, expected) in cases {
+        let custom: Vec<(String, String)> = custom
+            .iter()
+            .map(|&(key, value)| (key.into(), value.into()))
+            .collect();
+        let expected = expected.iter().copied().collect::<BTreeMap<_, _>>();
         let sink = Arc::new(Captured::default());
         let mut layer = LayerConfig::default();
+        layer.service_name = "app".into();
+        layer.service_version = "1".into();
         layer.environment = "configured".into();
         layer.resource_attributes = custom.clone();
         let subscriber = tracing_subscriber::registry().with(build_layer(&layer, sink.clone()));
@@ -74,26 +92,35 @@ fn deployment_environment_uses_the_same_wire_key_for_all_signals() {
 
         let registry = MetricsRegistry::new();
         registry.counter("requests", "").add(1, &[]);
-        let mut config = MetricsExportConfig::new("example");
+        let mut config = MetricsExportConfig::new("app");
+        config.service_version = "1".into();
         config.environment = "configured".into();
         config.resource_attributes = custom;
         let bytes = collect_and_encode_registry(&registry, &config).unwrap();
         let metrics = ExportMetricsServiceRequest::decode(bytes.as_slice()).unwrap();
 
+        assert_eq!(
+            layer.resource_identity(),
+            (
+                expected["service.name"],
+                expected["service.version"],
+                expected["deployment.environment.name"]
+            )
+        );
         for resource in [
             &traces.resource_spans[0].resource,
             &logs.resource_logs[0].resource,
             &metrics.resource_metrics[0].resource,
         ] {
             let resource = resource.as_ref().unwrap();
-            assert_environment(resource, expected);
             let attrs = unique_attributes(&resource.attributes);
-            if has_custom {
+            assert_eq!(attrs.len(), expected.len());
+            for (&key, &value) in &expected {
                 assert_eq!(
-                    attrs["service.name"],
-                    &Value::StringValue("custom-service".into())
+                    attrs[key],
+                    &Value::StringValue(value.into()),
+                    "wrong value for {key}"
                 );
-                assert_eq!(attrs["region"], &Value::StringValue("second".into()));
             }
         }
     }

@@ -1,0 +1,36 @@
+# Migrate Rolly 0.16 to 1.0
+
+Upgrade `rolly` and `rolly-tokio` together. The core is runtime independent; use the Tokio crate for built-in OTLP/HTTP Protobuf transport. The old `rolly-monoio` 0.16 release remains on crates.io and is not part of 1.0.
+
+## Application settings
+
+Load your application config file as usual. Rolly takes settings as Rust values and does not parse the file. Start with `TelemetryConfig::default()`, then assign fields; the config types are `#[non_exhaustive]`, so external struct literals (even with `..Default::default()`) no longer compile.
+
+```rust
+use rolly_tokio::{OtlpEndpoint, TelemetryConfig};
+
+let mut config = TelemetryConfig::default();
+config.service_name = "orders".into();
+config.otlp_traces_endpoint =
+    Some(OtlpEndpoint::try_base("http://collector:4318")?);
+config.otlp_logs_endpoint =
+    Some(OtlpEndpoint::try_full("https://collector.example.net/custom/logs")?);
+// None disables a signal.
+config.otlp_metrics_endpoint = None;
+# Ok::<(), rolly_tokio::InvalidOtlpEndpoint>(())
+```
+
+The global endpoint fields now hold `Option<OtlpEndpoint>`, not `Option<String>`. A base gets the signal's standard path appended; a full URL is used as given (no path sends to `/`). To migrate existing base-URL values, use `old.map(OtlpEndpoint::try_base).transpose()?`. Read the original value with `url()` (don't log it; it may contain credentials); use `is_full()` to check its interpretation. `start_metrics` and the low-level `ExporterConfig::*_url` fields still take complete URLs, with no path appended.
+
+## Export and shutdown
+
+- Inside Tokio, call `guard.shutdown().await` before stopping the runtime. `Drop` only schedules a best-effort drain. `ExporterLimits::shutdown_timeout` sets the whole drain budget (5 seconds by default); `export_timeout` is per upload. An acknowledged shutdown does not guarantee delivery.
+- Replace `ExporterConfig::channel_capacity` with `ExporterLimits::max_buffered_bytes`; it bounds queued and in-flight payloads, not the number of messages. Configure disk via `SpoolConfig::new(dir)`.
+- Replace numeric spool signal IDs with `rolly::spool::Signal`.
+- Remove `MetricsExportConfig::start_time`; the registry supplies the start time. Global metrics default to 60 seconds; set `metrics_flush_interval` if you need the former 10-second cadence. App-owned registries opt into exemplars with `MetricsRegistry::with_exemplars()`.
+- Use `collect_and_encode_registry` for custom OTLP metrics exporters; raw snapshots and test messages are not stable APIs. Set units and cardinality together with `InstrumentOptions`.
+- Trace sampling no longer suppresses OTLP log records. Trace and span ID generation returns `Option` when an ID cannot be generated.
+- Rename queries for `deployment.environment` to `deployment.environment.name`. Add the old key as a separate resource attribute if dashboards still need it. The canonical custom key overrides the typed field.
+- To inspect the HTTP client error, use the standard error source chain. The public error no longer exposes a reqwest type.
+
+The public APIs of the core and Tokio crates follow SemVer; `_bench` is excluded. Production deployments should test their Collector, credentials, spool settings and termination grace period before rolling out.

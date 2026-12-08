@@ -64,6 +64,48 @@ async fn an_unavailable_collector_spools_then_replays_in_order() {
 }
 
 #[tokio::test]
+async fn shutdown_expiry_preserves_unacknowledged_spool_data() {
+    use crate::test_http::TempDir;
+    use rolly::spool::Spool;
+    use tokio::{net::TcpListener, time::timeout};
+
+    let dir = TempDir::new("shutdown-replay");
+    let spool_config = SpoolConfig::new(dir.0.clone());
+    let body = [0x0a, 0x00];
+    {
+        let mut spool = Spool::open(spool_config.clone()).unwrap();
+        spool.append(Signal::Traces, &body, 1).unwrap();
+    }
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (config, mut limits) = spooling_exporter(
+        &format!("http://{}", listener.local_addr().unwrap()),
+        &dir.0,
+    );
+    limits.export_timeout = Duration::from_secs(2);
+    limits.shutdown_timeout = Duration::from_millis(100);
+    let exporter = Exporter::start_with_limits(config, limits).unwrap();
+    let (_stalled, _) = timeout(Duration::from_secs(3), listener.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    exporter.shutdown().await;
+    let reopened = timeout(Duration::from_secs(2), async {
+        loop {
+            match Spool::open(spool_config.clone()) {
+                Ok(spool) => break spool,
+                Err(error) if error.kind() == std::io::ErrorKind::ResourceBusy => {
+                    tokio::task::yield_now().await
+                }
+                Err(error) => panic!("spool did not reopen: {error}"),
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert!(reopened.has_data(Signal::Traces));
+}
+
+#[tokio::test]
 async fn replayed_batches_carry_headers_and_are_gzipped_from_uncompressed_spool() {
     use crate::test_http::{collector, gunzip, header, TempDir};
     use std::sync::atomic::Ordering;

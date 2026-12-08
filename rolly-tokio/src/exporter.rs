@@ -7,12 +7,13 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use rolly::spool::{Signal, SpoolConfig};
-use tokio::sync::{mpsc, oneshot, Notify};
+use tokio::sync::{mpsc, oneshot, watch, Notify};
+use tokio::time::Instant;
 
 use crate::buffer::{lock, Buffer, PAYLOAD_OVERHEAD};
 use crate::delivery;
 pub use rolly::BackpressureStrategy;
-use rolly::{Compression, OtlpHeaders};
+use rolly::{Compression, OtlpEndpoint, OtlpHeaders};
 
 use self::worker::Worker;
 
@@ -118,6 +119,9 @@ pub struct ExporterLimits {
     /// Maximum time spent on one export, including compression, all attempts
     /// and delays. Must be nonzero and at most one hour.
     pub export_timeout: Duration,
+    /// Total time for shutdown, including queued and in-flight work. Defaults
+    /// to 5 seconds. Must be nonzero and at most one hour.
+    pub shutdown_timeout: Duration,
     /// Opt-in disk spool. Batches that fail because the collector looks
     /// unavailable or does not answer are kept on disk, within a size and age
     /// limit that drops the oldest data first, and are replayed once the
@@ -132,6 +136,7 @@ impl Default for ExporterLimits {
             max_buffered_bytes: 8 * 1024 * 1024,
             max_metrics_snapshot_bytes: 4 * 1024 * 1024,
             export_timeout: Duration::from_secs(10),
+            shutdown_timeout: Duration::from_secs(5),
             disk: None,
         }
     }
@@ -160,8 +165,9 @@ struct Shared {
     /// Set when the buffer drops payloads. The worker prints the warning:
     /// writing to stderr could block the producer.
     full: AtomicBool,
-    /// The deadline of one export, including retries.
-    export_timeout: Duration,
+    shutdown_timeout: Duration,
+    shutdown: watch::Sender<Option<Instant>>,
+    stopped: watch::Receiver<()>,
 }
 
 struct SnapshotSlot {
@@ -191,10 +197,7 @@ type Ack = oneshot::Sender<()>;
 // Control callers may wait for a slot, but no telemetry producer uses this queue.
 const CONTROL_CAPACITY: usize = 8;
 
-enum Command {
-    Flush(Ack),
-    Shutdown(Ack),
-}
+struct Command(Ack);
 
 impl Exporter {
     /// Start the exporter with the default memory budgets and export deadline.
@@ -230,32 +233,42 @@ impl Exporter {
                 "export_timeout must be at most one hour",
             ));
         }
-        for (url, message) in [
+        for (url, signal, message) in [
             (
                 &config.traces_url,
+                "traces",
                 "invalid traces endpoint: expected an absolute HTTP(S) URL",
             ),
             (
                 &config.logs_url,
+                "logs",
                 "invalid logs endpoint: expected an absolute HTTP(S) URL",
             ),
             (
                 &config.metrics_url,
+                "metrics",
                 "invalid metrics endpoint: expected an absolute HTTP(S) URL",
             ),
         ] {
-            if url
-                .as_deref()
-                .is_some_and(|url| !delivery::valid_endpoint(url))
-            {
-                return Err(StartError::InvalidConfig(message));
+            if let Some(url) = url {
+                OtlpEndpoint::validate_url(url).map_err(|_| StartError::InvalidConfig(message))?;
+                if reqwest::Url::parse(url).is_ok_and(|url| url.path() == "/") {
+                    eprintln!("rolly-tokio: {signal} endpoint has no non-root path; sending to /");
+                }
             }
         }
 
+        if limits.shutdown_timeout.is_zero() || limits.shutdown_timeout > MAX_EXPORT_TIMEOUT {
+            return Err(StartError::InvalidConfig(
+                "shutdown_timeout must be nonzero and at most one hour",
+            ));
+        }
         let headers = delivery::headers(&config.headers).map_err(StartError::InvalidConfig)?;
         let client = delivery::client(headers)
             .map_err(|error| StartError::HttpClient(HttpClientError(error)))?;
         let urls = [config.traces_url, config.logs_url, config.metrics_url];
+        let (shutdown, shutdown_rx) = watch::channel(None);
+        let (running, stopped) = watch::channel(());
         let shared = Arc::new(Shared {
             enabled: std::array::from_fn(|i| urls[i].is_some()),
             buffer: Arc::new(Buffer::new(
@@ -269,7 +282,9 @@ impl Exporter {
             },
             wake: Notify::new(),
             full: AtomicBool::new(false),
-            export_timeout: limits.export_timeout,
+            shutdown_timeout: limits.shutdown_timeout,
+            shutdown,
+            stopped,
         });
         let (tx, rx) = mpsc::channel(CONTROL_CAPACITY);
         let worker = Worker::new(
@@ -280,7 +295,25 @@ impl Exporter {
             config.max_concurrent_exports.max(1),
             limits.export_timeout,
         );
-        tokio::spawn(worker.run(rx, config.flush_interval, limits.disk));
+        let mut deadline_rx = shutdown_rx.clone();
+        tokio::spawn(async move {
+            let _running = running;
+            let deadline = async move {
+                let at = deadline_rx
+                    .wait_for(Option::is_some)
+                    .await
+                    .ok()
+                    .and_then(|value| *value);
+                if let Some(at) = at {
+                    tokio::time::sleep_until(at).await;
+                }
+            };
+            tokio::select! {
+                biased;
+                _ = deadline => eprintln!("rolly-tokio: shutdown deadline expired; discarding unfinished telemetry"),
+                _ = worker.run(rx, shutdown_rx, config.flush_interval, limits.disk) => {},
+            }
+        });
         Ok(Self {
             transport: Transport::Http(tx, shared),
         })
@@ -360,49 +393,51 @@ impl Exporter {
     /// to it is skipped. Waits for control queue capacity if other requests
     /// are pending.
     pub async fn flush(&self) {
-        self.control(false).await;
-    }
-
-    /// How long dropping a [`crate::TelemetryGuard`] waits for this exporter
-    /// to drain: one export deadline, plus a second to hand off the request.
-    pub(crate) fn drop_wait(&self) -> Duration {
-        match &self.transport {
-            Transport::Http(_, shared) => {
-                shared.export_timeout.saturating_add(Duration::from_secs(1))
-            }
-            #[cfg(any(test, feature = "_bench"))]
-            Transport::Test(_) => Duration::from_secs(1),
-        }
-    }
-
-    /// Signal the exporter to stop after attempting delivery of queued data.
-    pub async fn shutdown(&self) {
-        self.control(true).await;
-    }
-
-    async fn control(&self, shutdown: bool) {
         let (done, rx) = oneshot::channel();
         let sent = match &self.transport {
-            Transport::Http(tx, _) => tx
-                .send(if shutdown {
-                    Command::Shutdown(done)
-                } else {
-                    Command::Flush(done)
-                })
-                .await
-                .is_ok(),
+            Transport::Http(tx, _) => tx.send(Command(done)).await.is_ok(),
             #[cfg(any(test, feature = "_bench"))]
-            Transport::Test(tx) => tx
-                .send(if shutdown {
-                    ExportMessage::Shutdown(done)
-                } else {
-                    ExportMessage::Flush(done)
-                })
-                .await
-                .is_ok(),
+            Transport::Test(tx) => tx.send(ExportMessage::Flush(done)).await.is_ok(),
         };
         if sent {
             let _ = rx.await;
+        }
+    }
+
+    pub(crate) fn shutdown_deadline(&self) -> Instant {
+        let duration = match &self.transport {
+            Transport::Http(_, shared) => shared.shutdown_timeout,
+            #[cfg(any(test, feature = "_bench"))]
+            Transport::Test(_) => Duration::from_secs(1),
+        };
+        let now = Instant::now();
+        now.checked_add(duration).unwrap_or(now)
+    }
+
+    /// Stop the exporter after attempting delivery, within
+    /// [`ExporterLimits::shutdown_timeout`]. At expiry, queued and unfinished
+    /// live payloads are counted as dropped; existing spool data is preserved.
+    pub async fn shutdown(&self) {
+        self.shutdown_at(self.shutdown_deadline()).await;
+    }
+
+    pub(crate) async fn shutdown_at(&self, deadline: Instant) {
+        match &self.transport {
+            Transport::Http(_, shared) => {
+                let deadline = shared.request_shutdown(deadline);
+                let mut stopped = shared.stopped.clone();
+                let _ = tokio::time::timeout_at(deadline, stopped.changed()).await;
+            }
+            #[cfg(any(test, feature = "_bench"))]
+            Transport::Test(tx) => {
+                let (done, rx) = oneshot::channel();
+                let _ = tokio::time::timeout_at(deadline, async {
+                    if tx.send(ExportMessage::Shutdown(done)).await.is_ok() {
+                        let _ = rx.await;
+                    }
+                })
+                .await;
+            }
         }
     }
 }
@@ -474,6 +509,17 @@ impl std::error::Error for HttpClientError {
 }
 
 impl Shared {
+    fn request_shutdown(&self, deadline: Instant) -> Instant {
+        self.shutdown.send_if_modified(|current| {
+            if current.is_some_and(|at| at <= deadline) {
+                return false;
+            }
+            *current = Some(deadline);
+            true
+        });
+        self.shutdown.borrow().unwrap_or(deadline)
+    }
+
     /// Queue a payload; returns how many payloads were dropped.
     fn push(&self, signal: usize, data: Vec<u8>) -> u64 {
         if !self.enabled[signal] {

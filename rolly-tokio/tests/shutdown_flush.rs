@@ -143,7 +143,7 @@ async fn telemetry_guard_shutdown_drains_on_current_thread_runtime() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn dropping_a_guard_inside_a_local_set_waits_for_the_drain() {
+async fn dropping_a_guard_inside_a_local_set_schedules_the_drain() {
     local_set_guard(false).await;
 }
 
@@ -195,17 +195,22 @@ async fn local_set_guard(explicit: bool) {
     })
     .await
     .expect("guard did not finish draining");
-    // Both paths must have finished the upload before returning.
-    let body = received
-        .try_recv()
-        .expect("guard returned before the upload");
+    let body = if explicit {
+        received
+            .try_recv()
+            .expect("shutdown returned before upload")
+    } else {
+        tokio::time::timeout(Duration::from_secs(2), received)
+            .await
+            .expect("drop did not schedule an upload")
+            .unwrap()
+    };
     assert_eq!(body, b"local-set-drain");
 }
 
-/// The README pattern: the guard is dropped as `#[tokio::main]` returns, and
-/// the runtime shuts down right after. The final batch must still arrive.
+/// The README pattern: drain explicitly before the runtime stops.
 #[test]
-fn dropping_a_guard_at_the_end_of_tokio_main_delivers_before_the_runtime_stops() {
+fn shutdown_before_tokio_main_returns_delivers_the_final_batch() {
     use rolly_tokio::TelemetryGuard;
     use std::io::{Read, Write};
 
@@ -236,8 +241,8 @@ fn dropping_a_guard_at_the_end_of_tokio_main_delivers_before_the_runtime_stops()
         .unwrap();
     runtime.block_on(async {
         let exporter = drain_only_exporter(addr);
-        let _guard = TelemetryGuard::from(exporter.clone());
         exporter.send_traces(b"main-exit".to_vec());
+        TelemetryGuard::from(exporter).shutdown().await;
     });
     drop(runtime);
     // Never connected means never drained: fail instead of waiting forever.
@@ -260,7 +265,7 @@ fn dropping_a_guard_outside_tokio_is_bounded_when_the_exporter_cannot_run() {
         let mut config = ExporterConfig::default();
         config.traces_url = Some("http://127.0.0.1:1/v1/traces".into());
         let mut limits = ExporterLimits::default();
-        limits.export_timeout = Duration::from_millis(200);
+        limits.shutdown_timeout = Duration::from_millis(200);
         TelemetryGuard::from(TokioExporter::start_with_limits(config, limits).unwrap())
     });
     // `runtime` is idle from here on, so the exporter never answers.
@@ -269,4 +274,52 @@ fn dropping_a_guard_outside_tokio_is_bounded_when_the_exporter_cannot_run() {
     let waited = start.elapsed();
     assert!(waited < Duration::from_secs(5), "Drop waited {waited:?}");
     drop(runtime);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn dropping_guard_does_not_block_the_only_worker() {
+    use rolly_tokio::{ExporterConfig, TelemetryGuard, TokioExporter};
+    tokio::spawn(async {
+        let exporter = TokioExporter::start(ExporterConfig::default()).unwrap();
+        let started = std::time::Instant::now();
+        drop(TelemetryGuard::from(exporter));
+        assert!(started.elapsed() < Duration::from_millis(100));
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn shutdown_deadline_covers_multiple_stalled_waves() {
+    use rolly_tokio::{ExporterConfig, ExporterLimits, TokioExporter};
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut config = ExporterConfig::default();
+    config.logs_url = Some(format!("http://{}/logs", listener.local_addr().unwrap()));
+    config.batch_size = 1;
+    config.max_concurrent_exports = 1;
+    let mut limits = ExporterLimits::default();
+    limits.export_timeout = Duration::from_millis(150);
+    limits.shutdown_timeout = Duration::from_millis(350);
+    let server = tokio::spawn(async move {
+        let mut stalled = Vec::new();
+        while let Ok((stream, _)) = listener.accept().await {
+            stalled.push(stream);
+        }
+    });
+    let exporter = TokioExporter::start_with_limits(config, limits).unwrap();
+    for _ in 0..6 {
+        exporter.send_logs(vec![0x0a, 0x00]);
+    }
+    let before = rolly_tokio::telemetry_dropped_total();
+    tokio::time::timeout(Duration::from_millis(650), exporter.shutdown())
+        .await
+        .expect("six upload deadlines must not extend shutdown");
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while rolly_tokio::telemetry_dropped_total() < before + 4 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("unfinished live payloads should be counted");
+    server.abort();
 }

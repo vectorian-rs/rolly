@@ -3,6 +3,22 @@
 use crate::constants::resource::DEPLOYMENT_ENVIRONMENT_NAME;
 use crate::otlp_trace::{AnyValue, KeyValue};
 
+const IDENTITY_KEYS: [&str; 3] = [
+    "service.name",
+    "service.version",
+    DEPLOYMENT_ENVIRONMENT_NAME,
+];
+
+pub(crate) fn identity<'a>(defaults: [&'a str; 3], custom: &'a [(String, String)]) -> [&'a str; 3] {
+    std::array::from_fn(|i| {
+        custom
+            .iter()
+            .rev()
+            .find(|(key, _)| key == IDENTITY_KEYS[i])
+            .map_or(defaults[i], |(_, value)| value.as_str())
+    })
+}
+
 pub(crate) fn resource_attributes(
     service_name: &str,
     service_version: &str,
@@ -17,12 +33,19 @@ pub(crate) fn resource_attributes(
     }
 
     let mut attrs = Vec::with_capacity(3 + custom.len());
-    attrs.push(attribute("service.name", service_name));
-    attrs.push(attribute("service.version", service_version));
-    attrs.push(attribute(DEPLOYMENT_ENVIRONMENT_NAME, environment));
+    let effective = identity([service_name, service_version, environment], custom);
+    attrs.extend(
+        IDENTITY_KEYS
+            .into_iter()
+            .zip(effective)
+            .map(|(key, value)| attribute(key, value)),
+    );
     // An explicit custom value overrides a built-in value. For duplicate
     // custom keys, retain the last value without emitting a duplicate key.
     for (key, value) in custom {
+        if IDENTITY_KEYS.contains(&key.as_str()) {
+            continue;
+        }
         if let Some(existing) = attrs.iter_mut().find(|attr| attr.key == *key) {
             existing.value = AnyValue::String(value.clone());
         } else {

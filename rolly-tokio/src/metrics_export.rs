@@ -102,7 +102,9 @@ impl Default for MetricsConfig {
 /// [`MetricsRegistry::new()`] for no exemplars, or opt in using
 /// [`MetricsRegistry::with_exemplars()`] with a compatible tracing layer.
 ///
-/// Pass the full metrics URL (including `/v1/metrics`), and call
+/// Pass the full metrics URL (normally ending in `/v1/metrics`). No path is
+/// appended. To build it from a base URL, resolve an [`rolly::OtlpEndpoint`]
+/// with `/v1/metrics` before calling this function. Call
 /// [`TelemetryGuard::shutdown`] to collect once more and drain the exporter.
 pub fn start_metrics(
     metrics_url: impl Into<String>,
