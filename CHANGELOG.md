@@ -29,7 +29,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - App-owned registries no longer capture exemplars by default. Use `MetricsRegistry::with_exemplars()` to restore capture when a rolly tracing layer is present. The global registry is unchanged.
 - `MetricSnapshot` variants now carry a `unit` string (empty for instruments with no unit).
 - **Breaking:** `MetricsExportConfig::start_time` is removed. Cumulative points use the registry's creation time as `start_time_unix_nano`.
-- **Breaking:** `TelemetryConfig`, `ExporterConfig` and `MetricsConfig` have new public fields for headers and compression. Struct literals that list every field need them, or `..Default::default()`.
 
 ### Fixed
 - `try_init_global` no longer doubles the slash when an endpoint ends in `/`.
