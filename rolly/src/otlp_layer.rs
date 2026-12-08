@@ -549,17 +549,7 @@ where
 }
 
 #[cfg(test)]
-mod test_fields;
-#[cfg(test)]
-mod test_logs;
-#[cfg(test)]
-mod test_sampling;
-#[cfg(test)]
-mod test_spans;
-#[cfg(test)]
-mod test_support;
-#[cfg(test)]
-mod test_trace_context;
+mod tests;
 
 #[cfg(kani)]
 mod kani_proofs {

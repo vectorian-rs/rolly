@@ -1,23 +1,12 @@
 use tracing_subscriber::layer::SubscriberExt;
 
-use super::test_support::{mock_sink, MockMessage};
-use super::*;
+use super::{mock_sink, test_config, MockMessage};
+use crate::otlp_layer::*;
 
 #[test]
 fn otlp_layer_constructs_without_panic() {
     let (sink, _rx) = mock_sink();
-    let _layer = OtlpLayer::new(OtlpLayerConfig {
-        sink,
-        service_name: "test-svc",
-        service_version: "0.0.1",
-        environment: "test",
-        resource_attributes: &[],
-        export_traces: true,
-        export_logs: true,
-        sampling_rate: 1.0,
-        scope_name: "rolly",
-        scope_version: "test",
-    });
+    let _layer = OtlpLayer::new(test_config(sink));
 }
 
 #[test]
@@ -28,16 +17,8 @@ fn custom_resource_attributes_appear_in_trace() {
         ("region".to_string(), "us-east-1".to_string()),
     ];
     let layer = OtlpLayer::new(OtlpLayerConfig {
-        sink,
-        service_name: "test-svc",
-        service_version: "0.0.1",
-        environment: "test",
         resource_attributes: &custom_attrs,
-        export_traces: true,
-        export_logs: true,
-        sampling_rate: 1.0,
-        scope_name: "rolly",
-        scope_version: "test",
+        ..test_config(sink)
     });
     let subscriber = tracing_subscriber::registry().with(layer);
     let _guard = tracing::subscriber::set_default(subscriber);
@@ -74,18 +55,7 @@ fn custom_resource_attributes_appear_in_trace() {
 #[test]
 fn layer_captures_span_and_sends_trace_on_close() {
     let (sink, rx) = mock_sink();
-    let layer = OtlpLayer::new(OtlpLayerConfig {
-        sink,
-        service_name: "test-svc",
-        service_version: "0.0.1",
-        environment: "test",
-        resource_attributes: &[],
-        export_traces: true,
-        export_logs: true,
-        sampling_rate: 1.0,
-        scope_name: "rolly",
-        scope_version: "test",
-    });
+    let layer = OtlpLayer::new(test_config(sink));
     let subscriber = tracing_subscriber::registry().with(layer);
     let _guard = tracing::subscriber::set_default(subscriber);
 
@@ -117,16 +87,8 @@ fn layer_captures_span_and_sends_trace_on_close() {
 fn layer_skips_trace_export_when_disabled() {
     let (sink, rx) = mock_sink();
     let layer = OtlpLayer::new(OtlpLayerConfig {
-        sink,
-        service_name: "test-svc",
-        service_version: "0.0.1",
-        environment: "test",
-        resource_attributes: &[],
         export_traces: false,
-        export_logs: true,
-        sampling_rate: 1.0,
-        scope_name: "rolly",
-        scope_version: "test",
+        ..test_config(sink)
     });
     let subscriber = tracing_subscriber::registry().with(layer);
     let _guard = tracing::subscriber::set_default(subscriber);
@@ -154,16 +116,8 @@ fn layer_skips_trace_export_when_disabled() {
 fn span_kind_from_otel_kind_attr() {
     let (sink, rx) = mock_sink();
     let layer = OtlpLayer::new(OtlpLayerConfig {
-        sink,
-        service_name: "test-svc",
-        service_version: "0.0.1",
-        environment: "test",
-        resource_attributes: &[],
-        export_traces: true,
         export_logs: false,
-        sampling_rate: 1.0,
-        scope_name: "rolly",
-        scope_version: "test",
+        ..test_config(sink)
     });
     let subscriber = tracing_subscriber::registry().with(layer);
     let _guard = tracing::subscriber::set_default(subscriber);
@@ -195,16 +149,8 @@ fn span_kind_from_otel_kind_attr() {
 fn span_status_from_otel_status_attrs() {
     let (sink, rx) = mock_sink();
     let layer = OtlpLayer::new(OtlpLayerConfig {
-        sink,
-        service_name: "test-svc",
-        service_version: "0.0.1",
-        environment: "test",
-        resource_attributes: &[],
-        export_traces: true,
         export_logs: false,
-        sampling_rate: 1.0,
-        scope_name: "rolly",
-        scope_version: "test",
+        ..test_config(sink)
     });
     let subscriber = tracing_subscriber::registry().with(layer);
     let _guard = tracing::subscriber::set_default(subscriber);
@@ -248,16 +194,8 @@ fn span_status_from_otel_status_attrs() {
 fn deferred_status_recording() {
     let (sink, rx) = mock_sink();
     let layer = OtlpLayer::new(OtlpLayerConfig {
-        sink,
-        service_name: "test-svc",
-        service_version: "0.0.1",
-        environment: "test",
-        resource_attributes: &[],
-        export_traces: true,
         export_logs: false,
-        sampling_rate: 1.0,
-        scope_name: "rolly",
-        scope_version: "test",
+        ..test_config(sink)
     });
     let subscriber = tracing_subscriber::registry().with(layer);
     let _guard = tracing::subscriber::set_default(subscriber);
@@ -295,16 +233,8 @@ fn deferred_status_recording() {
 fn default_span_kind_is_internal_and_no_status() {
     let (sink, rx) = mock_sink();
     let layer = OtlpLayer::new(OtlpLayerConfig {
-        sink,
-        service_name: "test-svc",
-        service_version: "0.0.1",
-        environment: "test",
-        resource_attributes: &[],
-        export_traces: true,
         export_logs: false,
-        sampling_rate: 1.0,
-        scope_name: "rolly",
-        scope_version: "test",
+        ..test_config(sink)
     });
     let subscriber = tracing_subscriber::registry().with(layer);
     let _guard = tracing::subscriber::set_default(subscriber);
@@ -348,16 +278,8 @@ fn all_span_kind_variants_parse() {
     ] {
         let (sink, rx) = mock_sink();
         let layer = OtlpLayer::new(OtlpLayerConfig {
-            sink,
-            service_name: "test-svc",
-            service_version: "0.0.1",
-            environment: "test",
-            resource_attributes: &[],
-            export_traces: true,
             export_logs: false,
-            sampling_rate: 1.0,
-            scope_name: "rolly",
-            scope_version: "test",
+            ..test_config(sink)
         });
         let subscriber = tracing_subscriber::registry().with(layer);
         let _guard = tracing::subscriber::set_default(subscriber);

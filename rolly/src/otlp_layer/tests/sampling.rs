@@ -1,7 +1,7 @@
 use tracing_subscriber::layer::SubscriberExt;
 
-use super::test_support::{mock_sink, MockMessage};
-use super::*;
+use super::{mock_sink, test_config, MockMessage};
+use crate::otlp_layer::*;
 
 #[test]
 fn should_sample_rate_1_always_samples() {
@@ -55,16 +55,8 @@ fn should_sample_respects_rate_approximately() {
 fn sampling_rate_zero_drops_all_traces_and_logs() {
     let (sink, rx) = mock_sink();
     let layer = OtlpLayer::new(OtlpLayerConfig {
-        sink,
-        service_name: "test-svc",
-        service_version: "0.0.1",
-        environment: "test",
-        resource_attributes: &[],
-        export_traces: true,
-        export_logs: true,
         sampling_rate: 0.0,
-        scope_name: "rolly",
-        scope_version: "test",
+        ..test_config(sink)
     });
     let subscriber = tracing_subscriber::registry().with(layer);
     let _guard = tracing::subscriber::set_default(subscriber);
@@ -84,18 +76,7 @@ fn sampling_rate_zero_drops_all_traces_and_logs() {
 #[test]
 fn sampling_rate_one_exports_all() {
     let (sink, rx) = mock_sink();
-    let layer = OtlpLayer::new(OtlpLayerConfig {
-        sink,
-        service_name: "test-svc",
-        service_version: "0.0.1",
-        environment: "test",
-        resource_attributes: &[],
-        export_traces: true,
-        export_logs: true,
-        sampling_rate: 1.0,
-        scope_name: "rolly",
-        scope_version: "test",
-    });
+    let layer = OtlpLayer::new(test_config(sink));
     let subscriber = tracing_subscriber::registry().with(layer);
     let _guard = tracing::subscriber::set_default(subscriber);
 
@@ -117,16 +98,8 @@ fn sampling_rate_one_exports_all() {
 fn child_spans_inherit_parent_sampling_decision() {
     let (sink, rx) = mock_sink();
     let layer = OtlpLayer::new(OtlpLayerConfig {
-        sink,
-        service_name: "test-svc",
-        service_version: "0.0.1",
-        environment: "test",
-        resource_attributes: &[],
-        export_traces: true,
-        export_logs: true,
         sampling_rate: 0.0,
-        scope_name: "rolly",
-        scope_version: "test",
+        ..test_config(sink)
     });
     let subscriber = tracing_subscriber::registry().with(layer);
     let _guard = tracing::subscriber::set_default(subscriber);
