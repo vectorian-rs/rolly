@@ -38,6 +38,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 - A panicking metrics upload no longer stops metrics export for the rest of the process.
 - Metrics collection recovers from a poisoned lock instead of panicking, including in `TelemetryGuard::drop`.
+- Dropping `TelemetryGuard` inside a Tokio `LocalSet` no longer panics. Inside Tokio, dropping the guard starts a best-effort drain without waiting for exports; use `shutdown().await` to wait.
 - Very large metrics or USE intervals (such as `Duration::MAX`) no longer panic.
 - Oversized metrics snapshots print a one-time warning with the size and the limit.
 - Restarting an exporter over the same registry no longer resets cumulative counters and histograms: their start time no longer moves with the exporter.

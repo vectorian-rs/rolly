@@ -141,3 +141,66 @@ async fn telemetry_guard_shutdown_drains_on_current_thread_runtime() {
         count
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dropping_a_guard_inside_a_local_set_starts_a_drain() {
+    local_set_guard(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn explicitly_shutting_down_a_guard_inside_a_local_set_waits_for_the_drain() {
+    local_set_guard(true).await;
+}
+
+async fn local_set_guard(explicit: bool) {
+    use rolly_tokio::{ExporterConfig, TelemetryGuard, TokioExporter};
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (sent, mut received) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let body = common::read_http_body(&mut stream).await.unwrap();
+        sent.send(body).unwrap();
+        stream
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+            .await
+            .unwrap();
+    });
+
+    let body = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                // The batch is too small to send before the timer ticks; it
+                // should be sent by the guard, not by periodic flushing.
+                let exporter = TokioExporter::start(ExporterConfig {
+                    traces_url: Some(format!("http://{addr}/v1/traces")),
+                    batch_size: 64,
+                    flush_interval: Duration::from_secs(3_600),
+                    ..ExporterConfig::default()
+                })
+                .unwrap();
+                exporter.send_traces(b"local-set-drain".to_vec());
+                let guard = TelemetryGuard::from(exporter);
+                if explicit {
+                    guard.shutdown().await;
+                } else {
+                    drop(guard);
+                }
+            })
+            .await;
+
+        if explicit {
+            // Explicit shutdown must have finished the upload before returning.
+            received
+                .try_recv()
+                .expect("shutdown returned before upload")
+        } else {
+            // Drop schedules the drain on the runtime, not on the LocalSet.
+            received.await.unwrap()
+        }
+    })
+    .await
+    .expect("guard did not drain queued telemetry");
+    assert_eq!(body, b"local-set-drain");
+}

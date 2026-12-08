@@ -45,7 +45,7 @@ tracing::info_span!("process_job", job_id = 42).in_scope(|| {
 });
 ```
 
-Set any endpoint to `None` to disable that signal. Hold the guard until shutdown — it flushes pending telemetry on drop. For deterministic drain, call `guard.shutdown().await` instead.
+Set any endpoint to `None` to disable that signal. Hold the guard until shutdown and call `guard.shutdown().await` before stopping the Tokio runtime to wait for pending export attempts. Dropping the guard inside Tokio only starts a best-effort drain.
 
 ## Composable Setup (no global subscriber)
 
