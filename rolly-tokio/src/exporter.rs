@@ -213,6 +213,7 @@ impl Exporter {
 
     /// Create a test exporter with a specific channel capacity.
     #[cfg(any(test, feature = "_bench"))]
+    #[doc(hidden)]
     pub fn start_test_with_capacity(
         capacity: usize,
         _strategy: BackpressureStrategy,

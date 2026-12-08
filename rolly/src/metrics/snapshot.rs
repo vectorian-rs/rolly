@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 /// Snapshot of a single histogram data point.
 pub struct HistogramDataPoint {
-    pub attrs: Arc<Vec<(String, String)>>,
+    pub attrs: Attrs,
     pub bucket_counts: Vec<u64>,
     /// Sum of all observations. Each observation is finite, but the running
     /// sum can overflow to ±infinity; it then stays non-finite, and the OTLP
