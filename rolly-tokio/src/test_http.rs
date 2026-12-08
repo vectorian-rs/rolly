@@ -80,12 +80,14 @@ pub(crate) async fn accept_request(listener: &TcpListener) -> (TcpStream, (Strin
 }
 
 /// A collector that answers with `status_when_down` until `up` is set, then
-/// accepts each request and records it in `delivered`.
+/// accepts each request and records it in `delivered`. The path and headers
+/// of every request, accepted or not, go to `headers`.
 pub(crate) struct Collector {
     pub(crate) base: String,
     pub(crate) up: std::sync::Arc<std::sync::atomic::AtomicBool>,
     pub(crate) attempts: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     pub(crate) delivered: tokio::sync::mpsc::UnboundedReceiver<(String, Vec<u8>)>,
+    pub(crate) headers: tokio::sync::mpsc::UnboundedReceiver<(String, Vec<(String, String)>)>,
 }
 
 pub(crate) async fn collector(status_when_down: &'static str) -> Collector {
@@ -106,6 +108,7 @@ pub(crate) async fn collector_asking_to_wait(
     let up = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let attempts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let (tx, delivered) = tokio::sync::mpsc::unbounded_channel();
+    let (headers_tx, headers) = tokio::sync::mpsc::unbounded_channel();
     let (server_up, server_attempts) = (up.clone(), attempts.clone());
     let down = reply(
         status_when_down,
@@ -115,10 +118,11 @@ pub(crate) async fn collector_asking_to_wait(
     tokio::spawn(async move {
         loop {
             let (mut stream, _) = listener.accept().await.unwrap();
-            let request = read_request(&mut stream).await;
+            let (path, request_headers, body) = read_request_with_headers(&mut stream).await;
+            let _ = headers_tx.send((path.clone(), request_headers));
             server_attempts.fetch_add(1, Ordering::SeqCst);
             if server_up.load(Ordering::SeqCst) {
-                let _ = tx.send(request);
+                let _ = tx.send((path, body));
                 let _ = stream.write_all(OK).await;
             } else {
                 let _ = stream.write_all(&down).await;
@@ -130,6 +134,7 @@ pub(crate) async fn collector_asking_to_wait(
         up,
         attempts,
         delivered,
+        headers,
     }
 }
 

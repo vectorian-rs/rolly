@@ -466,33 +466,54 @@ async fn exporter_limits_concurrent_exports() {
 }
 
 #[tokio::test]
-async fn exporter_sends_configured_headers_with_gzip_bodies() {
-    use crate::test_http::{gunzip, header, read_request_with_headers, OK};
-    use tokio::io::AsyncWriteExt;
+async fn exporter_sends_configured_headers_with_gzip_bodies_for_every_signal() {
+    use crate::test_http::{collector, gunzip, header};
+    use std::sync::atomic::Ordering;
 
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let server = tokio::spawn(async move {
-        let (mut stream, _) = listener.accept().await.unwrap();
-        let request = read_request_with_headers(&mut stream).await;
-        stream.write_all(OK).await.unwrap();
-        request
-    });
+    let mut collector = collector("503 Service Unavailable").await;
+    collector.up.store(true, Ordering::SeqCst);
+    let base = &collector.base;
     let exporter = Exporter::start(ExporterConfig {
+        metrics_url: Some(format!("{base}/v1/metrics")),
         headers: vec![("x-honeycomb-team".into(), "secret-token".into())],
         compression: Compression::Gzip,
-        ..test_config(Some(format!("http://{addr}/v1/traces")), None)
+        ..test_config(
+            Some(format!("{base}/v1/traces")),
+            Some(format!("{base}/v1/logs")),
+        )
     })
     .unwrap();
 
-    exporter.send_traces(vec![0x0A, 0x00]);
+    exporter.send_traces(vec![1; 8]);
+    exporter.send_logs(vec![2; 8]);
+    exporter.send_metrics(vec![3; 8]);
     exporter.flush().await;
-    let (path, headers, body) = server.await.unwrap();
-    assert_eq!(path, "/v1/traces");
-    assert_eq!(header(&headers, "x-honeycomb-team"), Some("secret-token"));
-    assert_eq!(header(&headers, "content-encoding"), Some("gzip"));
-    assert_eq!(gunzip(&body), [0x0A, 0x00]);
     exporter.shutdown().await;
+
+    let mut bodies = std::collections::BTreeMap::new();
+    while let Ok((path, body)) = collector.delivered.try_recv() {
+        bodies.insert(path, gunzip(&body));
+    }
+    assert_eq!(
+        bodies,
+        [
+            ("/v1/logs".to_string(), vec![2; 8]),
+            ("/v1/metrics".to_string(), vec![3; 8]),
+            ("/v1/traces".to_string(), vec![1; 8]),
+        ]
+        .into()
+    );
+    let mut requests = 0;
+    while let Ok((path, headers)) = collector.headers.try_recv() {
+        requests += 1;
+        assert_eq!(
+            header(&headers, "x-honeycomb-team"),
+            Some("secret-token"),
+            "{path}"
+        );
+        assert_eq!(header(&headers, "content-encoding"), Some("gzip"), "{path}");
+    }
+    assert_eq!(requests, 3);
 }
 
 #[tokio::test]
