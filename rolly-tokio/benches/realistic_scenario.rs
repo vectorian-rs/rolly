@@ -692,7 +692,7 @@ fn metric_recording_under_load(c: &mut Criterion) {
 
     group.bench_function("collect_100_series", |b| {
         b.iter(|| {
-            black_box(metrics.registry.collect());
+            black_box(collect_metrics(&metrics.registry));
         });
     });
 

@@ -25,6 +25,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - App-owned registries no longer capture exemplars by default. Use `MetricsRegistry::with_exemplars()` to restore capture when a rolly tracing layer is present. The global registry is unchanged.
 - `MetricSnapshot` variants now carry a `unit` string (empty for instruments with no unit).
 - **Breaking:** `MetricsExportConfig::start_time` is removed. Cumulative points use the registry's creation time as `start_time_unix_nano`.
+- **Breaking:** `MetricsRegistry::collect` and raw snapshot types are internal. Custom OTLP exporters can use `collect_and_encode_registry`; benchmarks can use `rolly::bench::collect_metrics` with `_bench`. Tokio's `ExportMessage` is now exposed only through `rolly_tokio::bench` with `_bench`.
 
 ### Fixed
 - Metric exemplars are attached only when the nearest rolly span was sampled. An unsampled span no longer gives metrics an exemplar pointing at a trace that is never exported.

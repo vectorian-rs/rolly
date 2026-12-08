@@ -1,6 +1,6 @@
 //! Trace context capture for metric exemplars.
 
-use super::{Exemplar, ExemplarValue};
+use super::snapshot::{Exemplar, ExemplarValue};
 
 /// Read the trace context of the nearest span (current span first, then its
 /// ancestors) that carries rolly `SpanFields`.

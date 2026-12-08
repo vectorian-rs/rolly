@@ -15,6 +15,7 @@ pub use rolly::BackpressureStrategy;
 use self::worker::Worker;
 
 /// Messages exposed by the test/benchmark exporter.
+#[cfg(any(test, feature = "_bench"))]
 #[derive(Debug)]
 pub enum ExportMessage {
     Traces(Bytes),
@@ -205,6 +206,7 @@ impl Exporter {
 
     /// Create an exporter for testing that doesn't spawn the HTTP loop.
     #[cfg(any(test, feature = "_bench"))]
+    #[doc(hidden)]
     pub fn start_test() -> (Self, mpsc::Receiver<ExportMessage>) {
         Self::start_test_with_capacity(64, BackpressureStrategy::Drop)
     }
