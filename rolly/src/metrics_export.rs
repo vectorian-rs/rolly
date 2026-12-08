@@ -1,6 +1,6 @@
 //! Collect registry snapshots and encode them for OTLP export.
 
-use crate::otlp_trace::{AnyValue, KeyValue};
+use crate::resource::resource_attributes;
 use crate::{constants, metrics, otlp_layer, otlp_metrics, MetricsRegistry};
 
 /// Configuration for metrics export encoding.
@@ -17,11 +17,12 @@ use crate::{constants, metrics, otlp_layer, otlp_metrics, MetricsRegistry};
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct MetricsExportConfig {
-    /// Service name, version, environment, plus any custom attributes.
-    /// Converted to OTel KeyValue internally.
+    /// Service name for the OTLP resource.
     pub service_name: String,
     pub service_version: String,
     pub environment: String,
+    /// Extra OTLP resource attributes. An explicit `deployment.environment.name`
+    /// overrides `environment`.
     pub resource_attributes: Vec<(String, String)>,
     /// Instrumentation scope name.
     pub scope_name: String,
@@ -64,26 +65,12 @@ pub fn collect_and_encode_registry(
         return None;
     }
 
-    let mut resource_attrs = vec![
-        KeyValue {
-            key: "service.name".to_string(),
-            value: AnyValue::String(config.service_name.clone()),
-        },
-        KeyValue {
-            key: "service.version".to_string(),
-            value: AnyValue::String(config.service_version.clone()),
-        },
-        KeyValue {
-            key: "deployment.environment".to_string(),
-            value: AnyValue::String(config.environment.clone()),
-        },
-    ];
-    for (k, v) in &config.resource_attributes {
-        resource_attrs.push(KeyValue {
-            key: k.clone(),
-            value: AnyValue::String(v.clone()),
-        });
-    }
+    let resource_attrs = resource_attributes(
+        &config.service_name,
+        &config.service_version,
+        &config.environment,
+        &config.resource_attributes,
+    );
 
     Some(otlp_metrics::encode_export_metrics_request(
         &resource_attrs,

@@ -66,7 +66,7 @@ pub struct TelemetryConfig {
     /// Only active on Linux; no-op on other platforms.
     pub use_metrics_interval: Option<Duration>,
     /// How often to flush aggregated metrics to the OTLP endpoint.
-    /// Defaults to 10 seconds if None.
+    /// Defaults to 60 seconds if None.
     pub metrics_flush_interval: Option<Duration>,
     /// Probabilistic trace sampling rate: 1.0 = export all traces, 0.01 = export 1%.
     /// Sampling is deterministic based on trace_id, so the same trace always gets the
@@ -76,8 +76,9 @@ pub struct TelemetryConfig {
     /// What to do when the export channel is full.
     /// Defaults to `BackpressureStrategy::Drop`.
     pub backpressure_strategy: BackpressureStrategy,
-    /// Custom OTel resource attributes appended after the standard three
-    /// (service.name, service.version, deployment.environment).
+    /// Custom OTel resource attributes, in addition to `service.name`,
+    /// `service.version`, and `deployment.environment.name`. An explicit
+    /// `deployment.environment.name` here overrides `environment`.
     pub resource_attributes: Vec<(String, String)>,
     /// HTTP headers sent with every OTLP request, for all three signals, such
     /// as an API key for a hosted backend. Header values are never logged.
@@ -177,7 +178,8 @@ pub struct LayerConfig {
     pub service_version: String,
     /// Deployment environment for OTLP resource attributes.
     pub environment: String,
-    /// Custom resource attributes.
+    /// Custom resource attributes. An explicit `deployment.environment.name`
+    /// overrides `environment`.
     pub resource_attributes: Vec<(String, String)>,
     /// Probabilistic trace sampling rate (0.0–1.0). Defaults to 1.0.
     pub sampling_rate: f64,

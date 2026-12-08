@@ -5,7 +5,7 @@ use std::sync::{OnceLock, RwLock};
 
 use super::instruments::InstrumentMeta;
 use super::snapshot::MetricSnapshot;
-use super::{read_lock, write_lock, Counter, Gauge, Histogram};
+use super::{read_lock, write_lock, Counter, Gauge, Histogram, InstrumentOptions};
 
 const DEFAULT_MAX_CARDINALITY: usize = 2000;
 
@@ -117,7 +117,7 @@ impl MetricsRegistry {
 
     /// Get or create a counter by name.
     pub fn counter(&self, name: &str, description: &str) -> Counter {
-        self.counter_with_max_cardinality(name, description, self.default_max_cardinality)
+        self.counter_with_options(name, description, InstrumentOptions::default())
     }
 
     /// Get or create a counter by name with a per-metric cardinality limit.
@@ -127,21 +127,33 @@ impl MetricsRegistry {
         description: &str,
         max_cardinality: usize,
     ) -> Counter {
-        self.register_counter(name, description, "", max_cardinality)
+        self.counter_with_options(
+            name,
+            description,
+            InstrumentOptions::default().with_max_cardinality(max_cardinality),
+        )
     }
 
     /// Get or create a counter with an OTLP unit (for example `s` for seconds).
     pub fn counter_with_unit(&self, name: &str, description: &str, unit: &str) -> Counter {
-        self.register_counter(name, description, unit, self.default_max_cardinality)
+        self.counter_with_options(
+            name,
+            description,
+            InstrumentOptions::default().with_unit(unit),
+        )
     }
 
-    fn register_counter(
+    /// Get or create a counter with custom unit and cardinality options.
+    pub fn counter_with_options(
         &self,
         name: &str,
         description: &str,
-        unit: &str,
-        max_cardinality: usize,
+        options: InstrumentOptions<'_>,
     ) -> Counter {
+        let unit = options.unit;
+        let max_cardinality = options
+            .max_cardinality
+            .unwrap_or(self.default_max_cardinality);
         self.get_or_register(
             &self.counters,
             MetricKind::Counter,
@@ -153,7 +165,7 @@ impl MetricsRegistry {
 
     /// Get or create a gauge by name.
     pub fn gauge(&self, name: &str, description: &str) -> Gauge {
-        self.gauge_with_max_cardinality(name, description, self.default_max_cardinality)
+        self.gauge_with_options(name, description, InstrumentOptions::default())
     }
 
     /// Get or create a gauge by name with a per-metric cardinality limit.
@@ -163,21 +175,33 @@ impl MetricsRegistry {
         description: &str,
         max_cardinality: usize,
     ) -> Gauge {
-        self.register_gauge(name, description, "", max_cardinality)
+        self.gauge_with_options(
+            name,
+            description,
+            InstrumentOptions::default().with_max_cardinality(max_cardinality),
+        )
     }
 
     /// Get or create a gauge with an OTLP unit (for example `s` for seconds).
     pub fn gauge_with_unit(&self, name: &str, description: &str, unit: &str) -> Gauge {
-        self.register_gauge(name, description, unit, self.default_max_cardinality)
+        self.gauge_with_options(
+            name,
+            description,
+            InstrumentOptions::default().with_unit(unit),
+        )
     }
 
-    fn register_gauge(
+    /// Get or create a gauge with custom unit and cardinality options.
+    pub fn gauge_with_options(
         &self,
         name: &str,
         description: &str,
-        unit: &str,
-        max_cardinality: usize,
+        options: InstrumentOptions<'_>,
     ) -> Gauge {
+        let unit = options.unit;
+        let max_cardinality = options
+            .max_cardinality
+            .unwrap_or(self.default_max_cardinality);
         self.get_or_register(
             &self.gauges,
             MetricKind::Gauge,
@@ -190,12 +214,7 @@ impl MetricsRegistry {
     /// Get or create a histogram by name.
     /// Boundaries are sorted and deduplicated at creation time.
     pub fn histogram(&self, name: &str, description: &str, boundaries: &[f64]) -> Histogram {
-        self.histogram_with_max_cardinality(
-            name,
-            description,
-            boundaries,
-            self.default_max_cardinality,
-        )
+        self.histogram_with_options(name, description, boundaries, InstrumentOptions::default())
     }
 
     /// Get or create a histogram by name with a per-metric cardinality limit.
@@ -207,7 +226,12 @@ impl MetricsRegistry {
         boundaries: &[f64],
         max_cardinality: usize,
     ) -> Histogram {
-        self.register_histogram(name, description, "", boundaries, max_cardinality)
+        self.histogram_with_options(
+            name,
+            description,
+            boundaries,
+            InstrumentOptions::default().with_max_cardinality(max_cardinality),
+        )
     }
 
     /// Get or create a histogram with an OTLP unit (for example `s` for seconds).
@@ -218,23 +242,27 @@ impl MetricsRegistry {
         unit: &str,
         boundaries: &[f64],
     ) -> Histogram {
-        self.register_histogram(
+        self.histogram_with_options(
             name,
             description,
-            unit,
             boundaries,
-            self.default_max_cardinality,
+            InstrumentOptions::default().with_unit(unit),
         )
     }
 
-    fn register_histogram(
+    /// Get or create a histogram with custom unit and cardinality options.
+    /// Boundaries are sorted and deduplicated at creation time.
+    pub fn histogram_with_options(
         &self,
         name: &str,
         description: &str,
-        unit: &str,
         boundaries: &[f64],
-        max_cardinality: usize,
+        options: InstrumentOptions<'_>,
     ) -> Histogram {
+        let unit = options.unit;
+        let max_cardinality = options
+            .max_cardinality
+            .unwrap_or(self.default_max_cardinality);
         self.get_or_register(
             &self.histograms,
             MetricKind::Histogram,

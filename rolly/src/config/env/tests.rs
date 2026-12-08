@@ -152,10 +152,13 @@ fn resource_attributes_fill_service_fields_and_the_rest_in_order() {
 }
 
 #[test]
-fn legacy_environment_key_is_accepted() {
+fn legacy_environment_key_sets_environment_and_is_kept() {
     let (config, _) = read_vars(&[("OTEL_RESOURCE_ATTRIBUTES", "deployment.environment=staging")]);
     assert_eq!(config.environment, "staging");
-    assert!(config.resource_attributes.is_empty());
+    assert_eq!(
+        config.resource_attributes,
+        pairs(&[("deployment.environment", "staging")])
+    );
 }
 
 #[test]

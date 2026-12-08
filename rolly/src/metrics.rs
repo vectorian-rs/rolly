@@ -11,6 +11,32 @@ use std::sync::{Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 pub use instruments::{Counter, Gauge, Histogram};
 pub use registry::{global_registry, MetricsRegistry};
 
+/// Registration options shared by counters, gauges, and histograms.
+///
+/// By default the instrument has no unit and uses the registry's cardinality limit.
+/// Options apply to the first registration of a name and instrument type.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct InstrumentOptions<'a> {
+    unit: &'a str,
+    max_cardinality: Option<usize>,
+}
+
+impl<'a> InstrumentOptions<'a> {
+    /// Set the OTLP unit metadata (for example `s` for seconds).
+    /// Recorded values and histogram boundaries are not converted.
+    pub fn with_unit(mut self, unit: &'a str) -> Self {
+        self.unit = unit;
+        self
+    }
+
+    /// Set the maximum number of distinct attribute sets for this instrument.
+    /// Once full, new series are dropped, but existing series still update.
+    pub fn with_max_cardinality(mut self, limit: usize) -> Self {
+        self.max_cardinality = Some(limit);
+        self
+    }
+}
+
 // Recover from lock poisoning instead of cascading panics.
 // An observability library must never crash the application.
 fn lock<T>(lock: &Mutex<T>) -> MutexGuard<'_, T> {

@@ -1,6 +1,23 @@
 use super::test_support::test_config;
 use super::*;
 
+#[test]
+fn http_client_start_error_preserves_the_transport_cause() {
+    use std::error::Error;
+
+    let cause = reqwest::Client::builder()
+        .user_agent("\n")
+        .build()
+        .unwrap_err();
+    let error = StartError::HttpClient(HttpClientError(cause));
+    let wrapper = error
+        .source()
+        .unwrap()
+        .downcast_ref::<HttpClientError>()
+        .unwrap();
+    assert!(wrapper.source().unwrap().is::<reqwest::Error>());
+}
+
 #[tokio::test]
 async fn exporter_sends_to_correct_url_paths() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};

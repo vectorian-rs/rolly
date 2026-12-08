@@ -70,8 +70,14 @@ pub(super) fn read(lookup: impl Fn(&str) -> Option<String>) -> (TelemetryConfig,
                     match key.as_str() {
                         "service.name" => config.service_name = value,
                         "service.version" => config.service_version = value,
-                        "deployment.environment.name" | "deployment.environment" => {
+                        crate::constants::resource::DEPLOYMENT_ENVIRONMENT_NAME => {
                             config.environment = value
+                        }
+                        // The legacy key also sets the environment, and is
+                        // sent as written so queries on it keep working.
+                        "deployment.environment" => {
+                            config.environment = value.clone();
+                            config.resource_attributes.push((key, value));
                         }
                         _ => config.resource_attributes.push((key, value)),
                     }

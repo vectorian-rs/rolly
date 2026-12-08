@@ -167,6 +167,23 @@ latency.observe(0.042, &[("method", "GET"), ("route", "/api/users")]);
 
 Attribute order does not matter. Instruments in the global registry can capture an **exemplar** with `trace_id` + `span_id` from an active sampled rolly span.
 
+To set both an OTLP unit and a limit on distinct attribute sets, use an app-owned registry's `*_with_options` methods:
+
+```rust
+use rolly::{InstrumentOptions, MetricsRegistry};
+
+let registry = MetricsRegistry::new();
+let latency = registry.histogram_with_options(
+    "http.server.request.duration",
+    "Request latency",
+    &[0.005, 0.05, 0.5],
+    InstrumentOptions::default().with_unit("s").with_max_cardinality(200),
+);
+latency.observe(0.042, &[("http.route", "/api/users")]);
+```
+
+If no limit is set, the instrument uses the registry's default. Re-registering a name with different options keeps the original instrument and its settings.
+
 ### Standalone metrics with Tokio
 
 Use an app-owned registry to export metrics without touching your tracing subscriber:
@@ -192,6 +209,8 @@ guard.shutdown().await;
 ```
 
 Units are OTLP instrument metadata, not point attributes; rolly does not convert values or bucket boundaries. App-owned registries disable exemplars by default; use `MetricsRegistry::with_exemplars()` to opt in when a rolly layer provides the trace context.
+
+Both global-init and standalone metrics export every **60 seconds** by default. To retain the former 10-second global cadence, set `config.metrics_flush_interval = Some(Duration::from_secs(10))` on your `TelemetryConfig`. This does not change USE polling or the per-upload timeout.
 
 ### Tokio export limits and delivery
 
@@ -250,6 +269,10 @@ Where no container may run as root, as under OpenShift's default `restricted-v2`
 On platforms without Unix modes, configure equivalent permissions yourself.
 
 ## OTel Semantic Fields
+
+All three signals now emit the resource attribute `deployment.environment.name` instead of `deployment.environment`. Update dashboards, alerts, and Collector rules that query the legacy key. If you need both temporarily, add `deployment.environment` explicitly to `resource_attributes`, or set it in `OTEL_RESOURCE_ATTRIBUTES`, where it also sets `environment`; an explicit `deployment.environment.name` overrides the configured `environment` value.
+
+For new instrumentation, `constants::fields` provides `HTTP_REQUEST_METHOD`, `HTTP_RESPONSE_STATUS_CODE`, `URL_PATH`, and `URL_FULL`. Legacy constants retain their values and are not rewritten on export. Choose a URL field based on what you actually record; a path is not a full URL.
 
 The tracing layer recognizes standard OTel control fields:
 

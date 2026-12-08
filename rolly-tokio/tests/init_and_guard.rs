@@ -108,6 +108,32 @@ fn try_init_global_returns_err_when_subscriber_already_set() {
     let _ = subscriber;
 }
 
+#[test]
+fn global_init_rejects_zero_intervals_as_invalid_config() {
+    use rolly_tokio::{try_init_global, InitError, TelemetryConfig};
+
+    for (use_metrics_interval, metrics_flush_interval, expected) in [
+        (
+            Some(Duration::ZERO),
+            None,
+            "use_metrics_interval must be > 0",
+        ),
+        (
+            None,
+            Some(Duration::ZERO),
+            "metrics_flush_interval must be > 0",
+        ),
+    ] {
+        let mut config = TelemetryConfig::default();
+        config.use_metrics_interval = use_metrics_interval;
+        config.metrics_flush_interval = metrics_flush_interval;
+        let Err(InitError::InvalidConfig(message)) = try_init_global(config) else {
+            panic!("expected a global configuration error");
+        };
+        assert_eq!(message, expected);
+    }
+}
+
 // ─── spawn_metrics_loop ───
 
 #[tokio::test]
