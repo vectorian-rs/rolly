@@ -347,3 +347,11 @@ fn typed_signals_keep_their_directories_and_recover_separately() {
         assert!(!spool.has_data(signal));
     }
 }
+
+#[test]
+fn all_lists_every_signal_in_order_with_its_directory() {
+    assert_eq!(Signal::ALL, [Signal::Traces, Signal::Logs, Signal::Metrics]);
+    assert!(Signal::ALL.is_sorted());
+    let names: Vec<_> = Signal::ALL.iter().map(|s| s.directory_name()).collect();
+    assert_eq!(names, ["traces", "logs", "metrics"]);
+}

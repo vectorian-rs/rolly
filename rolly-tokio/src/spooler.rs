@@ -104,13 +104,15 @@ impl Spooler {
         payloads: usize,
         spill: Spill,
     ) -> bool {
+        // Resolve the slot here, not under the spool lock on the blocking pool.
+        let signal = SIGNALS[signal];
         let items = u32::try_from(payloads).unwrap_or(u32::MAX);
         let lost = match spill {
             Spill::HeldBack => payloads as u64,
             Spill::UploadFailed => 0,
         };
         self.blocking(lost, move |spool| {
-            let discards = spool.append(SIGNALS[signal], &body, items)?;
+            let discards = spool.append(signal, &body, items)?;
             Ok((discards.oversized == 0, discards))
         })
         .await
@@ -120,7 +122,8 @@ impl Spooler {
     /// The oldest spooled batches of `signal` within the age limit, merged
     /// up to `max_bytes` (zero: exactly one), if any.
     pub(crate) async fn read(self: &Arc<Self>, signal: usize, max_bytes: usize) -> Option<Chunk> {
-        self.blocking(0, move |spool| spool.read(SIGNALS[signal], max_bytes))
+        let signal = SIGNALS[signal];
+        self.blocking(0, move |spool| spool.read(signal, max_bytes))
             .await
             .flatten()
     }

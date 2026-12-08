@@ -20,6 +20,12 @@ pub(super) const SIGNALS: [Signal; 3] = [Signal::Traces, Signal::Logs, Signal::M
 pub(super) const TRACES: usize = 0;
 const LOGS: usize = 1;
 const METRICS: usize = 2;
+// A mismatch would spool one signal's batches into another's directory.
+const _: () = assert!(
+    matches!(SIGNALS[TRACES], Signal::Traces)
+        && matches!(SIGNALS[LOGS], Signal::Logs)
+        && matches!(SIGNALS[METRICS], Signal::Metrics)
+);
 
 /// Messages exposed by the test/benchmark exporter.
 #[derive(Debug)]

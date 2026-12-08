@@ -51,7 +51,9 @@ use self::fs::{
 use self::record::{count_items, read_records, HEADER_LEN};
 
 /// The telemetry signal a spooled record belongs to.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+///
+/// Ordered as declared: traces, logs, metrics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[non_exhaustive]
 pub enum Signal {
     /// Trace spans.
@@ -63,6 +65,10 @@ pub enum Signal {
 }
 
 impl Signal {
+    /// Every signal, in order. New signals may be added; iterate over this
+    /// instead of listing the variants, so a drain covers all of them.
+    pub const ALL: &'static [Signal] = &SIGNALS;
+
     /// The lowercase name of this signal's directory in the spool.
     pub const fn directory_name(self) -> &'static str {
         match self {
@@ -277,7 +283,7 @@ impl Spool {
         // Sorting puts a closed segment before an active one with the same
         // seq (false < true), so a duplicate seq, which only foreign files
         // can cause, never makes `recover` rename over a closed segment.
-        found.sort_unstable_by_key(|&(seq, active, signal)| (seq, active, signal.index()));
+        found.sort_unstable();
         let next_seq = match last_seq {
             None => 0,
             Some(max) => max.checked_add(1).ok_or_else(seq_exhausted)?,
