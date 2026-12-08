@@ -247,19 +247,12 @@ fn exemplar_resets_on_collect() {
     c.add(1, &[]);
 
     // Inject a fake exemplar directly.
-    {
-        let counters = read_lock(&registry.counters);
-        let counter = counters.get("reset_test").unwrap();
-        let mut data = counter.inner.data.lock().unwrap_or_else(|p| p.into_inner());
-        for entry in data.values_mut() {
-            entry.2 = Some(Exemplar {
-                trace_id: [0xAA; 16],
-                span_id: [0xBB; 8],
-                time_unix_nano: 123_456,
-                value: ExemplarValue::Int(1),
-            });
-        }
-    }
+    c.seed_test_exemplar(Exemplar {
+        trace_id: [0xAA; 16],
+        span_id: [0xBB; 8],
+        time_unix_nano: 123_456,
+        value: ExemplarValue::Int(1),
+    });
 
     // First collect should yield the exemplar.
     let snap1 = registry.collect();
