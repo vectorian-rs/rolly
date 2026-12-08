@@ -22,11 +22,7 @@ async fn histogram_arrives_at_collector_with_unit_buckets_counts_and_instance_id
     let duration =
         registry.histogram_with_unit("request.duration", "Request duration", "s", &[0.125, 0.5]);
     // Use a unique instance ID so stale file output can never satisfy the test.
-    let instance_id = format!(
-        "roundtrip-{}-{:?}",
-        std::process::id(),
-        std::time::SystemTime::now()
-    );
+    let instance_id = unique_marker();
     let mut config = MetricsConfig::default();
     assert_eq!(config.interval, Duration::from_secs(60));
     config.service_name = "roundtrip-test".into();
@@ -40,24 +36,12 @@ async fn histogram_arrives_at_collector_with_unit_buckets_counts_and_instance_id
         duration.observe(value, &[]);
     }
     // Assert periodic delivery before shutdown can send the final snapshot.
-    let file =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/collector-output/metrics.json");
-    let metric = tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            let contents = std::fs::read_to_string(&file).unwrap_or_default();
-            if let Some(metric) = find_metric(&contents, &instance_id) {
-                break metric;
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-    })
-    .await
-    .unwrap_or_else(|_| {
-        panic!(
-            "no request.duration for {instance_id} in {}",
-            file.display()
-        )
-    });
+    let metric = poll_output(
+        "metrics.json",
+        &format!("no request.duration for {instance_id}"),
+        |contents| find_metric(contents, &instance_id),
+    )
+    .await;
 
     assert_eq!(metric["unit"], "s");
     let histogram = &metric["histogram"];
@@ -91,11 +75,7 @@ async fn traces_and_logs_arrive_at_collector_with_unique_resource_keys() {
     use tracing_subscriber::layer::SubscriberExt;
 
     wait_for_collector().await;
-    let marker = format!(
-        "roundtrip-{}-{:?}",
-        std::process::id(),
-        std::time::SystemTime::now()
-    );
+    let marker = unique_marker();
     let mut exporter_config = ExporterConfig::default();
     exporter_config.traces_url = Some("http://127.0.0.1:14318/v1/traces".into());
     exporter_config.logs_url = Some("http://127.0.0.1:14318/v1/logs".into());
@@ -120,13 +100,11 @@ async fn traces_and_logs_arrive_at_collector_with_unique_resource_keys() {
         ("traces.json", "resourceSpans", "collector-smoke-span"),
         ("logs.json", "resourceLogs", "collector-smoke-log"),
     ] {
-        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../target/collector-output")
-            .join(file);
-        let attributes = tokio::time::timeout(Duration::from_secs(5), async {
-            loop {
-                let contents = std::fs::read_to_string(&path).unwrap_or_default();
-                if let Some(attributes) = contents
+        let attributes = poll_output(
+            file,
+            &format!("missing {message} for {marker}"),
+            |contents| {
+                contents
                     .lines()
                     .filter(|line| line.contains(&marker) && line.contains(message))
                     .filter_map(|line| serde_json::from_str::<Value>(line).ok())
@@ -135,14 +113,9 @@ async fn traces_and_logs_arrive_at_collector_with_unique_resource_keys() {
                             .as_array()
                             .cloned()
                     })
-                {
-                    break attributes;
-                }
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
-        })
-        .await
-        .unwrap_or_else(|_| panic!("missing {message} for {marker} in {}", path.display()));
+            },
+        )
+        .await;
         let service: Vec<_> = attributes
             .iter()
             .filter(|attribute| attribute["key"] == "service.name")
@@ -153,6 +126,33 @@ async fn traces_and_logs_arrive_at_collector_with_unique_resource_keys() {
             format!("final-{marker}")
         );
     }
+}
+
+/// A marker unique to this run, so stale file output can never satisfy a test.
+fn unique_marker() -> String {
+    format!(
+        "roundtrip-{}-{:?}",
+        std::process::id(),
+        std::time::SystemTime::now()
+    )
+}
+
+/// Poll a Collector output file until `find` matches, for up to 5 seconds.
+async fn poll_output<T>(file: &str, missing: &str, find: impl Fn(&str) -> Option<T>) -> T {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../target/collector-output")
+        .join(file);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let contents = std::fs::read_to_string(&path).unwrap_or_default();
+            if let Some(found) = find(&contents) {
+                break found;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{missing} in {}", path.display()))
 }
 
 async fn wait_for_collector() {

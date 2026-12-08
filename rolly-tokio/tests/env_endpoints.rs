@@ -35,8 +35,14 @@ async fn otel_env_uses_exact_signal_urls_and_appends_only_to_the_generic_url() {
     let (path_tx, mut path_rx) = tokio::sync::mpsc::unbounded_channel();
     let server = tokio::spawn(async move {
         loop {
-            let (mut stream, _) = listener.accept().await.unwrap();
-            let (path, headers, body) = common::read_http_request(&mut stream).await.unwrap();
+            // A connection that fails before a full request is not an export;
+            // skip it rather than stop serving the child's other requests.
+            let Ok((mut stream, _)) = listener.accept().await else {
+                continue;
+            };
+            let Some((path, headers, body)) = common::read_http_request(&mut stream).await else {
+                continue;
+            };
             assert_eq!(
                 common::header(&headers, "content-type"),
                 Some("application/x-protobuf")

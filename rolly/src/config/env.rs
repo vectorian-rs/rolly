@@ -92,7 +92,7 @@ pub(super) fn read(lookup: impl Fn(&str) -> Option<String>) -> (TelemetryConfig,
     }
 
     let generic = get("OTEL_EXPORTER_OTLP_ENDPOINT").and_then(|url| {
-        if valid_url(&url) {
+        if url_path(&url).is_some() {
             Some(OtlpEndpoint::base(url))
         } else {
             warnings.push(format!(
@@ -109,8 +109,8 @@ pub(super) fn read(lookup: impl Fn(&str) -> Option<String>) -> (TelemetryConfig,
     for (endpoint, variable) in endpoints.into_iter().zip(SIGNAL_ENDPOINTS) {
         *endpoint = generic.clone();
         if let Some(url) = get(variable) {
-            if valid_url(&url) {
-                if has_no_path(&url) {
+            if let Some(path) = url_path(&url) {
+                if path.is_empty() || path == "/" {
                     // Used as-is, so requests go to `/`, which collectors
                     // usually answer with 404: most likely a base URL.
                     warnings.push(format!(
@@ -186,20 +186,21 @@ fn parse_list(value: &str) -> Option<Vec<(String, String)>> {
         .collect()
 }
 
-/// Whether `url` follows [`URL_RULES`]: an http(s) scheme, optional
-/// userinfo, a host (or bracketed IPv6 literal), an optional nonzero port,
-/// and an optional path and query.
-fn valid_url(url: &str) -> bool {
+/// The path of `url` (empty if it has none, never including the query) if
+/// `url` follows [`URL_RULES`]: an http(s) scheme, optional userinfo, a host
+/// (or bracketed IPv6 literal), an optional nonzero port, and an optional
+/// path and query. `None` if it does not.
+fn url_path(url: &str) -> Option<&str> {
     if url.contains(|c: char| c.is_whitespace() || c.is_control() || c == '#' || c == '\\') {
-        return false;
+        return None;
     }
-    let Some((scheme, rest)) = url.split_once("://") else {
-        return false;
-    };
+    let (scheme, rest) = url.split_once("://")?;
     if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
-        return false;
+        return None;
     }
-    let authority = rest.split(['/', '?']).next().unwrap_or_default();
+    let authority_end = rest.find(['/', '?']).unwrap_or(rest.len());
+    let (authority, path_and_query) = rest.split_at(authority_end);
+    let path = &path_and_query[..path_and_query.find('?').unwrap_or(path_and_query.len())];
     let host_port = authority
         .rsplit_once('@')
         .map_or(authority, |(_, host)| host);
@@ -207,7 +208,7 @@ fn valid_url(url: &str) -> bool {
         // An IPv6 literal.
         Some(bracketed) => match bracketed.split_once(']') {
             Some((host, port)) => (host.parse::<std::net::Ipv6Addr>().is_ok(), port),
-            None => return false,
+            None => return None,
         },
         None => {
             let (host, port) = host_port.split_at(host_port.find(':').unwrap_or(host_port.len()));
@@ -224,14 +225,7 @@ fn valid_url(url: &str) -> bool {
         }
         None => port.is_empty(),
     };
-    host_ok && port_ok
-}
-
-/// Whether a URL that passed [`valid_url`] has an empty or `/` path.
-fn has_no_path(url: &str) -> bool {
-    let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
-    let rest = &rest[..rest.find(['?', '#']).unwrap_or(rest.len())];
-    rest.find('/').is_none_or(|slash| &rest[slash..] == "/")
+    (host_ok && port_ok).then_some(path)
 }
 
 fn percent_decode(text: &str) -> Option<String> {

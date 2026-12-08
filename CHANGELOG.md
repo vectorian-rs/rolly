@@ -25,7 +25,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Breaking:** Global metrics now export every 60 seconds by default, matching standalone metrics. Set `metrics_flush_interval` to 10 seconds to retain the previous cadence. USE polling and upload deadlines are unchanged.
 - **Breaking:** `TelemetryConfig`'s OTLP endpoint fields hold `OtlpEndpoint` values. Use `.into()` for a base URL or `OtlpEndpoint::full(url)` for an exact signal URL. `OtlpEndpoint::url()` and `is_full()` read them back.
 - Resource and metric point attribute keys are unique on the wire; the last value for a repeated key wins. A `service.name`, `service.version` or `deployment.environment.name` in `resource_attributes` now replaces the configured value instead of being sent alongside it, and the startup log shows the value sent. Duplicate metric attribute keys are normalized before series lookup and cardinality accounting.
-- `HttpClientError` and `StartError::HttpClient` no longer repeat the transport error in their messages; it is available through `Error::source()`, so error-chain reports print it once.
+- `InitError`, `StartError::HttpClient` and `HttpClientError` no longer repeat their cause in their messages; it is available through `Error::source()`, so error-chain reports print each cause once. The `init_global_once` panic message includes the whole chain.
 - `OtlpEndpoint::resolve` puts exactly one `/` between a base URL and the signal path, whether or not the path starts with one.
 - Requires Rust 1.99.1 or newer, declared as the workspace `rust-version`. Development and CI use the pinned 1.99.1 toolchain.
 - `rolly-tokio` requires Tokio 1.41 or newer.

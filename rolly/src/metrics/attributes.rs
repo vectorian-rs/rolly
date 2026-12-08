@@ -24,18 +24,13 @@ impl Hasher for IdentityHasher {
 pub(super) type IdentityBuildHasher = BuildHasherDefault<IdentityHasher>;
 
 /// Normalize duplicate keys before using attributes as a series identity.
-/// The last value for a key wins. Sorted and small unique inputs borrow the
-/// original slice; large unsorted inputs sort once rather than scan quadratically.
+/// The last value for a key wins. Input sorted by key with unique keys is
+/// borrowed; anything else is sorted once. Borrowing unsorted input would
+/// not save the allocation: `attrs_match` would sort a copy on every call.
 pub(super) fn unique_attrs<'a, 'b>(
     attrs: &'a [(&'b str, &'b str)],
 ) -> Cow<'a, [(&'b str, &'b str)]> {
-    if attrs.windows(2).all(|pair| pair[0].0 < pair[1].0)
-        || (attrs.len() <= 8
-            && attrs
-                .iter()
-                .enumerate()
-                .all(|(i, (key, _))| !attrs[..i].iter().any(|(earlier, _)| earlier == key)))
-    {
+    if attrs.windows(2).all(|pair| pair[0].0 < pair[1].0) {
         return Cow::Borrowed(attrs);
     }
 

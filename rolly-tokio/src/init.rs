@@ -22,14 +22,28 @@ pub enum InitError {
     Exporter(StartError),
 }
 
+/// Each layer shows only its own text; the cause is in `source()`, so
+/// error-chain reports print every cause once.
 impl std::fmt::Display for InitError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::SubscriberAlreadySet(e) => write!(f, "global subscriber already set: {}", e),
+            Self::SubscriberAlreadySet(_) => f.write_str("global subscriber already set"),
             Self::InvalidConfig(msg) => write!(f, "invalid telemetry config: {msg}"),
-            Self::Exporter(e) => write!(f, "failed to start exporter: {}", e),
+            Self::Exporter(_) => f.write_str("failed to start exporter"),
         }
     }
+}
+
+/// `error` and each of its causes, joined with `: `.
+pub(crate) fn error_chain(error: &dyn std::error::Error) -> String {
+    let mut text = error.to_string();
+    let mut cause = error.source();
+    while let Some(error) = cause {
+        text.push_str(": ");
+        text.push_str(&error.to_string());
+        cause = error.source();
+    }
+    text
 }
 
 impl std::error::Error for InitError {
@@ -78,7 +92,7 @@ pub fn init_global_once(config: TelemetryConfig) -> TelemetryGuard {
             );
             TelemetryGuard::new(None, Vec::new(), None)
         }
-        Err(e) => panic!("failed to initialize telemetry: {}", e),
+        Err(e) => panic!("failed to initialize telemetry: {}", error_chain(&e)),
     }
 }
 
@@ -125,18 +139,9 @@ pub fn try_init_global_with_limits(
     let exporter = if export_traces || export_logs || export_metrics {
         Some(TokioExporter::start_with_limits(
             ExporterConfig {
-                traces_url: config
-                    .otlp_traces_endpoint
-                    .as_ref()
-                    .map(|endpoint| endpoint.resolve("/v1/traces")),
-                logs_url: config
-                    .otlp_logs_endpoint
-                    .as_ref()
-                    .map(|endpoint| endpoint.resolve("/v1/logs")),
-                metrics_url: config
-                    .otlp_metrics_endpoint
-                    .as_ref()
-                    .map(|endpoint| endpoint.resolve("/v1/metrics")),
+                traces_url: signal_url(&config.otlp_traces_endpoint, "/v1/traces"),
+                logs_url: signal_url(&config.otlp_logs_endpoint, "/v1/logs"),
+                metrics_url: signal_url(&config.otlp_metrics_endpoint, "/v1/metrics"),
                 backpressure_strategy: config.backpressure_strategy,
                 headers: config.otlp_headers.clone(),
                 compression: config.otlp_compression,
@@ -220,4 +225,8 @@ pub fn try_init_global_with_limits(
     };
 
     Ok(TelemetryGuard::new(exporter, task_handles, metrics_flush))
+}
+
+fn signal_url(endpoint: &Option<rolly::OtlpEndpoint>, path: &str) -> Option<String> {
+    endpoint.as_ref().map(|endpoint| endpoint.resolve(path))
 }
