@@ -26,6 +26,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `MetricSnapshot` variants now carry a `unit` string (empty for instruments with no unit).
 - **Breaking:** `MetricsExportConfig::start_time` is removed. Cumulative points use the registry's creation time as `start_time_unix_nano`.
 
+### Fixed
+- Metric exemplars are attached only when the nearest rolly span was sampled. An unsampled span no longer gives metrics an exemplar pointing at a trace that is never exported.
+- Two distinct attribute sets whose hashes collide are now kept as separate series in counters, gauges and histograms. Previously the second set's updates were silently dropped. Both sets count against the cardinality limit.
+- A histogram sum that overflows to infinity from finite observations is now left out of the OTLP data point instead of being exported as `±Inf`; count, buckets, min and max are still sent. `HistogramDataPoint::sum` keeps its type and documents this.
+- The histogram bucket Kani proof now checks the bucket function production uses, including inclusive upper bounds.
+
 ### Removed
 - `rolly-monoio` is no longer part of the workspace and is not released. Its source is parked in `rnd/rolly-monoio`; the published 0.16 crate stays on crates.io.
 

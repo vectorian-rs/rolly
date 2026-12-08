@@ -737,3 +737,57 @@ fn histogram_with_exemplar_decodes_via_prost() {
         other => panic!("expected Histogram, got {:?}", other),
     }
 }
+
+/// Observe `values` in a fresh registry histogram (bounds `[1.0]`), encode it,
+/// and decode the single data point with the reference protobuf types.
+fn decode_histogram_point(
+    values: &[f64],
+) -> opentelemetry_proto::tonic::metrics::v1::HistogramDataPoint {
+    use opentelemetry_proto::tonic::metrics::v1::metric::Data;
+    use rolly::{collect_and_encode_registry, MetricsExportConfig, MetricsRegistry};
+
+    let registry = MetricsRegistry::new();
+    let histogram = registry.histogram("h", "test", &[1.0]);
+    for &value in values {
+        histogram.observe(value, &[]);
+    }
+    let config = MetricsExportConfig {
+        service_name: "app".into(),
+        service_version: "test".into(),
+        environment: "test".into(),
+        resource_attributes: vec![],
+        scope_name: "test".into(),
+        scope_version: "test".into(),
+    };
+    let payload = collect_and_encode_registry(&registry, &config).unwrap();
+    let request = ExportMetricsServiceRequest::decode(payload.as_slice()).unwrap();
+    match request.resource_metrics[0].scope_metrics[0].metrics[0]
+        .data
+        .as_ref()
+    {
+        Some(Data::Histogram(h)) => h.data_points[0].clone(),
+        other => panic!("expected Histogram, got {:?}", other),
+    }
+}
+
+#[test]
+fn overflowed_histogram_sum_is_omitted() {
+    let dp = decode_histogram_point(&[f64::MAX, f64::MAX]);
+    assert_eq!(dp.sum, None, "an infinite sum must not be exported");
+    assert_eq!(dp.count, 2);
+    assert_eq!(dp.bucket_counts, vec![0, 2]);
+    assert_eq!(dp.min, Some(f64::MAX));
+    assert_eq!(dp.max, Some(f64::MAX));
+}
+
+#[test]
+fn finite_and_zero_histogram_sums_are_encoded() {
+    let finite = decode_histogram_point(&[0.25, 2.0]);
+    assert_eq!(finite.sum, Some(2.25));
+    assert_eq!(finite.count, 2);
+    assert_eq!(finite.bucket_counts, vec![1, 1]);
+
+    let zero = decode_histogram_point(&[0.0]);
+    assert_eq!(zero.sum, Some(0.0), "a zero sum is still present");
+    assert_eq!(zero.count, 1);
+}

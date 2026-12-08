@@ -380,3 +380,242 @@ fn histogram_cardinality_limit() {
         _ => panic!("expected Histogram"),
     }
 }
+
+// --- Exemplars follow the span's sampling decision ---
+
+const EXEMPLAR_TRACE_HEX: &str = "aabbccdd11223344aabbccdd11223344";
+const EXEMPLAR_TRACE_ID: [u8; 16] = [
+    0xaa, 0xbb, 0xcc, 0xdd, 0x11, 0x22, 0x33, 0x44, 0xaa, 0xbb, 0xcc, 0xdd, 0x11, 0x22, 0x33, 0x44,
+];
+
+/// Record one counter increment inside `info_span!("outer") > info_span!("inner")`
+/// under a rolly layer, and return the exemplar it captured.
+///
+/// With `skip_inner`, the rolly layer is filtered off the inner span, so it has
+/// no `SpanFields` and exemplar capture has to fall back to the outer span.
+fn exemplar_in_nested_span(
+    sampling_rate: f64,
+    export_traces: bool,
+    skip_inner: bool,
+) -> Option<Exemplar> {
+    use crate::otlp_layer::{OtlpLayer, OtlpLayerConfig};
+    use tracing_subscriber::layer::{Layer, SubscriberExt};
+
+    let registry = MetricsRegistry::with_exemplars();
+    let counter = registry.counter("exemplar_sampling", "test");
+    let layer = OtlpLayer::new(OtlpLayerConfig {
+        sink: std::sync::Arc::new(crate::NullSink),
+        service_name: "test",
+        service_version: "0.0.1",
+        environment: "test",
+        resource_attributes: &[],
+        export_traces,
+        export_logs: false,
+        sampling_rate,
+        scope_name: "rolly",
+        scope_version: "test",
+    })
+    .with_filter(tracing_subscriber::filter::filter_fn(move |meta| {
+        !(skip_inner && meta.name() == "inner")
+    }));
+    tracing::subscriber::with_default(tracing_subscriber::registry().with(layer), || {
+        let outer = tracing::info_span!("outer", trace_id = EXEMPLAR_TRACE_HEX);
+        let _outer = outer.enter();
+        let inner = tracing::info_span!("inner");
+        let _inner = inner.enter();
+        counter.add(1, &[]);
+    });
+
+    match registry.collect().pop() {
+        Some(MetricSnapshot::Counter {
+            mut data_points, ..
+        }) => {
+            assert_eq!(data_points.len(), 1, "the metric is recorded either way");
+            data_points.pop().unwrap().2
+        }
+        _ => panic!("expected Counter"),
+    }
+}
+
+#[test]
+fn unsampled_span_does_not_attach_exemplar() {
+    assert!(exemplar_in_nested_span(0.0, true, false).is_none());
+}
+
+#[test]
+fn sampled_span_attaches_exemplar() {
+    let exemplar = exemplar_in_nested_span(1.0, true, false).expect("sampled span");
+    assert_eq!(exemplar.trace_id, EXEMPLAR_TRACE_ID);
+    assert_ne!(exemplar.span_id, [0u8; 8]);
+}
+
+#[test]
+fn exemplar_falls_back_to_sampled_ancestor() {
+    let exemplar = exemplar_in_nested_span(1.0, true, true).expect("sampled ancestor");
+    assert_eq!(exemplar.trace_id, EXEMPLAR_TRACE_ID);
+    assert_ne!(exemplar.span_id, [0u8; 8]);
+}
+
+#[test]
+fn exemplar_ancestor_fallback_respects_sampling() {
+    assert!(exemplar_in_nested_span(0.0, true, true).is_none());
+}
+
+#[test]
+fn metrics_only_layer_still_attaches_exemplar() {
+    // Traces are not exported, but the layer still records sampled span context.
+    let exemplar = exemplar_in_nested_span(1.0, false, false).expect("metrics-only");
+    assert_eq!(exemplar.trace_id, EXEMPLAR_TRACE_ID);
+}
+
+// --- Histogram bucket selection ---
+
+#[test]
+fn bucket_index_uses_inclusive_upper_bounds() {
+    use super::instruments::bucket_index;
+
+    assert_eq!(bucket_index(&[1.0, 5.0], 5.0), 1, "exact upper bound");
+    assert_eq!(bucket_index(&[1.0, 5.0], 1.0), 0, "exact first bound");
+    assert_eq!(bucket_index(&[1.0, 5.0], 0.5), 0, "below the first bound");
+    assert_eq!(bucket_index(&[1.0, 5.0], 3.0), 1, "between bounds");
+    assert_eq!(bucket_index(&[1.0, 5.0], 5.5), 2, "above the last bound");
+    assert_eq!(bucket_index(&[], 42.0), 0, "no bounds");
+}
+
+// --- Attribute sets with colliding hashes stay distinct ---
+
+const COLLIDING_A: &[(&str, &str)] = &[("a", "d"), ("e", "e")];
+const COLLIDING_B: &[(&str, &str)] = &[("a", "e"), ("e", "d")];
+/// `COLLIDING_A` reordered; must coalesce with it.
+const COLLIDING_A_REORDERED: &[(&str, &str)] = &[("e", "e"), ("a", "d")];
+
+#[test]
+fn colliding_attribute_sets_share_a_hash() {
+    use super::attributes::attrs_hash_unordered;
+    assert_eq!(
+        attrs_hash_unordered(COLLIDING_A),
+        attrs_hash_unordered(COLLIDING_B)
+    );
+}
+
+/// Sorted attrs → value, so assertions don't depend on snapshot order.
+fn points_by_attrs<V: Copy>(
+    points: &[(Attrs, V, Option<Exemplar>)],
+) -> Vec<(Vec<(String, String)>, V)> {
+    let mut out: Vec<_> = points.iter().map(|(a, v, _)| ((**a).clone(), *v)).collect();
+    out.sort_by(|x, y| x.0.cmp(&y.0));
+    out
+}
+
+fn owned(attrs: &[(&str, &str)]) -> Vec<(String, String)> {
+    let mut v: Vec<_> = attrs
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+    v.sort();
+    v
+}
+
+#[test]
+fn counter_keeps_colliding_series_separate() {
+    let registry = MetricsRegistry::new();
+    let c = registry.counter("collide_counter", "test");
+    c.add(1, COLLIDING_A);
+    c.add(10, COLLIDING_B);
+    c.add(2, COLLIDING_A_REORDERED);
+    c.add(20, COLLIDING_B);
+
+    match &registry.collect()[0] {
+        MetricSnapshot::Counter { data_points, .. } => assert_eq!(
+            points_by_attrs(data_points),
+            vec![(owned(COLLIDING_A), 3), (owned(COLLIDING_B), 30)]
+        ),
+        _ => panic!("expected Counter"),
+    }
+}
+
+#[test]
+fn gauge_keeps_colliding_series_separate() {
+    let registry = MetricsRegistry::new();
+    let g = registry.gauge("collide_gauge", "test");
+    g.set(1.0, COLLIDING_A);
+    g.set(10.0, COLLIDING_B);
+    g.set(2.0, COLLIDING_A_REORDERED);
+    g.set(20.0, COLLIDING_B);
+
+    match &registry.collect()[0] {
+        MetricSnapshot::Gauge { data_points, .. } => assert_eq!(
+            points_by_attrs(data_points),
+            vec![(owned(COLLIDING_A), 2.0), (owned(COLLIDING_B), 20.0)]
+        ),
+        _ => panic!("expected Gauge"),
+    }
+}
+
+#[test]
+fn histogram_keeps_colliding_series_separate() {
+    let registry = MetricsRegistry::new();
+    let h = registry.histogram("collide_histogram", "test", &[5.0]);
+    h.observe(1.0, COLLIDING_A);
+    h.observe(10.0, COLLIDING_B);
+    h.observe(2.0, COLLIDING_A_REORDERED);
+
+    match &registry.collect()[0] {
+        MetricSnapshot::Histogram { data_points, .. } => {
+            let mut points: Vec<_> = data_points
+                .iter()
+                .map(|dp| {
+                    (
+                        (*dp.attrs).clone(),
+                        dp.count,
+                        dp.sum,
+                        dp.bucket_counts.clone(),
+                    )
+                })
+                .collect();
+            points.sort_by(|x, y| x.0.cmp(&y.0));
+            assert_eq!(
+                points,
+                vec![
+                    (owned(COLLIDING_A), 2, 3.0, vec![2, 0]),
+                    (owned(COLLIDING_B), 1, 10.0, vec![0, 1]),
+                ]
+            );
+        }
+        _ => panic!("expected Histogram"),
+    }
+}
+
+#[test]
+fn colliding_series_count_against_cardinality_limit() {
+    let registry = MetricsRegistry::new();
+    let c = registry.counter_with_max_cardinality("collide_limited", "test", 1);
+    c.add(1, COLLIDING_A);
+    c.add(1, COLLIDING_B); // distinct series over the limit: dropped
+    c.add(4, COLLIDING_A); // existing series still updates at the limit
+
+    match &registry.collect()[0] {
+        MetricSnapshot::Counter { data_points, .. } => {
+            assert_eq!(points_by_attrs(data_points), vec![(owned(COLLIDING_A), 5)])
+        }
+        _ => panic!("expected Counter"),
+    }
+}
+
+#[test]
+fn colliding_series_updates_at_cardinality_limit() {
+    let registry = MetricsRegistry::new();
+    let c = registry.counter_with_max_cardinality("collide_at_limit", "test", 2);
+    c.add(1, COLLIDING_A);
+    c.add(1, COLLIDING_B); // fills the limit via the collision list
+    c.add(1, &[("k", "new")]); // new series over the limit: dropped
+    c.add(5, COLLIDING_B); // collided series still updates at the limit
+
+    match &registry.collect()[0] {
+        MetricSnapshot::Counter { data_points, .. } => assert_eq!(
+            points_by_attrs(data_points),
+            vec![(owned(COLLIDING_A), 1), (owned(COLLIDING_B), 6)]
+        ),
+        _ => panic!("expected Counter"),
+    }
+}

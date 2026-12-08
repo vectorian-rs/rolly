@@ -204,7 +204,7 @@ Performance optimization is half the story. The other half is confidence that th
 
 We applied four complementary verification tools, each targeting a different class of bug:
 
-### Kani Model Checking — 19 Proof Harnesses
+### Kani Model Checking — 20 Proof Harnesses
 
 [Kani](https://model-checking.github.io/kani/) is a model checker for Rust that uses bounded model checking (CBMC) to exhaustively verify properties over all possible inputs within a bound.
 
@@ -228,11 +228,11 @@ We wrote 19 proof harnesses across four source files:
 - `hex_nibble` produces valid hex for all 256 byte values
 - `hex_to_bytes_16` rejects inputs that aren't exactly 32 characters
 
-**`src/metrics/kani_proofs.rs`** (4 harnesses) — proves the attribute hashing and histogram bucket logic:
+**`src/metrics/kani_proofs.rs`** (5 harnesses) — proves the attribute hashing and histogram bucket logic:
 - `attrs_hash` never panics for any attribute slice
 - Hash is order-independent (commutativity of `wrapping_add`)
 - Empty attributes hash to zero
-- Histogram `partition_point` always returns a valid bucket index
+- `bucket_index`, which `Histogram::observe` uses, always returns a valid bucket and places a value equal to a boundary in the bucket that boundary closes (inclusive upper bounds)
 
 ### TLA+ Specifications — 2 Concurrency Models
 
@@ -321,7 +321,7 @@ rolly v0.9.0 is feature-complete:
 - Non-blocking export with configurable backpressure
 - Automatic exemplar capture linking metrics to traces
 - Tower middleware for Axum with RED metrics and W3C traceparent propagation
-- 19 Kani proofs, 2 TLA+ specs, 9 proptests, 3 fuzz targets
+- 20 Kani proofs, 2 TLA+ specs, 9 proptests, 3 fuzz targets
 - E2e tests against Vector validating the full pipeline
 - 3x faster than OpenTelemetry SDK on the metrics hot path
 

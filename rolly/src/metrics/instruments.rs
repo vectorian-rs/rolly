@@ -1,6 +1,6 @@
 //! Instrument storage, updates, and per-instrument snapshots.
 
-use std::collections::HashMap;
+use std::collections::{hash_map, HashMap};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -55,11 +55,66 @@ impl InstrumentMeta {
 /// latest exemplar not yet collected.
 type Entry<P> = (Attrs, P, Option<Exemplar>);
 
+/// Data points keyed by the order-independent attribute hash.
+///
+/// The hash is not collision-free. A distinct attribute set whose hash slot is
+/// already taken goes to `collided`, so both series are kept. Collisions are
+/// rare, so that list is scanned linearly and stays empty in practice.
+struct SeriesData<P> {
+    by_hash: HashMap<u64, Entry<P>, IdentityBuildHasher>,
+    collided: Vec<(u64, Entry<P>)>,
+}
+
+impl<P> SeriesData<P> {
+    fn new() -> Self {
+        Self {
+            by_hash: HashMap::with_hasher(IdentityBuildHasher::default()),
+            collided: Vec::new(),
+        }
+    }
+
+    /// Number of distinct attribute sets (counted against the cardinality limit).
+    fn len(&self) -> usize {
+        self.by_hash.len() + self.collided.len()
+    }
+
+    /// The data point for exactly `attrs` (order-independent), if recorded.
+    fn get_mut(&mut self, key: u64, attrs: &[(&str, &str)]) -> Option<&mut Entry<P>> {
+        match self.by_hash.get_mut(&key) {
+            Some(entry) if attrs_match(&entry.0, attrs) => Some(entry),
+            // Slot taken by a different set: look among the collisions.
+            Some(_) => self
+                .collided
+                .iter_mut()
+                .find(|(k, entry)| *k == key && attrs_match(&entry.0, attrs))
+                .map(|(_, entry)| entry),
+            // Collisions are only stored behind an occupied slot.
+            None => None,
+        }
+    }
+
+    /// Insert a data point for a set that `get_mut` did not find.
+    fn insert(&mut self, key: u64, entry: Entry<P>) {
+        match self.by_hash.entry(key) {
+            hash_map::Entry::Vacant(slot) => {
+                slot.insert(entry);
+            }
+            hash_map::Entry::Occupied(_) => self.collided.push((key, entry)),
+        }
+    }
+
+    fn values_mut(&mut self) -> impl Iterator<Item = &mut Entry<P>> {
+        self.by_hash
+            .values_mut()
+            .chain(self.collided.iter_mut().map(|(_, entry)| entry))
+    }
+}
+
 /// Attribute-keyed data points behind a single instrument.
 struct Series<P> {
     meta: InstrumentMeta,
     overflow_warned: AtomicBool,
-    data: Mutex<HashMap<u64, Entry<P>, IdentityBuildHasher>>,
+    data: Mutex<SeriesData<P>>,
 }
 
 impl<P> Series<P> {
@@ -67,13 +122,13 @@ impl<P> Series<P> {
         Self {
             meta,
             overflow_warned: AtomicBool::new(false),
-            data: Mutex::new(HashMap::with_hasher(IdentityBuildHasher::default())),
+            data: Mutex::new(SeriesData::new()),
         }
     }
 
     /// Apply `update` to the data point for `attrs`, or insert `init()` for a
     /// new attribute set. New sets beyond the cardinality limit are dropped
-    /// (with a one-time warning), as are sets whose hash collides with another.
+    /// (with a one-time warning); existing sets keep updating at the limit.
     fn record(
         &self,
         attrs: &[(&str, &str)],
@@ -83,7 +138,14 @@ impl<P> Series<P> {
     ) {
         let key = attrs_hash_unordered(attrs); // 0 for no attributes
         let mut data = lock(&self.data);
-        if !data.contains_key(&key) && data.len() >= self.meta.max_cardinality {
+        if let Some(existing) = data.get_mut(key, attrs) {
+            update(&mut existing.1);
+            if exemplar.is_some() {
+                existing.2 = exemplar;
+            }
+            return;
+        }
+        if data.len() >= self.meta.max_cardinality {
             if !self.overflow_warned.swap(true, Ordering::Relaxed) {
                 tracing::warn!(
                     metric = self.meta.name,
@@ -93,18 +155,7 @@ impl<P> Series<P> {
             }
             return;
         }
-        if let Some(existing) = data.get_mut(&key) {
-            // Verify attrs match (detect hash collision)
-            if !attrs_match(&existing.0, attrs) {
-                return;
-            }
-            update(&mut existing.1);
-            if exemplar.is_some() {
-                existing.2 = exemplar;
-            }
-        } else {
-            data.insert(key, (owned_attrs(attrs), init(), exemplar));
-        }
+        data.insert(key, (owned_attrs(attrs), init(), exemplar));
     }
 
     /// Build one point per attribute set, consuming each pending exemplar.
@@ -114,7 +165,7 @@ impl<P> Series<P> {
         mut point: impl FnMut(&Attrs, &P, Option<Exemplar>) -> T,
     ) -> Option<Vec<T>> {
         let mut data = lock(&self.data);
-        if data.is_empty() {
+        if data.len() == 0 {
             return None;
         }
         Some(
@@ -228,6 +279,16 @@ impl Gauge {
 
 // --- Histogram ---
 
+/// Index of the bucket that counts `value`, in `0..=boundaries.len()`.
+///
+/// OTel explicit-bucket histograms use inclusive upper bounds: a value equal
+/// to a boundary belongs to the bucket that boundary closes, so with bounds
+/// `[1.0, 5.0]` the value `5.0` lands in bucket 1, `(1.0, 5.0]`.
+/// `boundaries` must be sorted ascending.
+pub(super) fn bucket_index(boundaries: &[f64], value: f64) -> usize {
+    boundaries.partition_point(|&b| b < value)
+}
+
 struct HistogramState {
     bucket_counts: Vec<u64>,
     sum: f64,
@@ -296,9 +357,7 @@ impl Histogram {
         }
         let exemplar =
             capture_exemplar(self.meta().capture_exemplars, ExemplarValue::Double(value));
-        // OTel explicit-bucket histograms use inclusive upper bounds:
-        // value exactly equal to a boundary stays in the lower bucket.
-        let bucket_idx = self.inner.boundaries.partition_point(|&b| b < value);
+        let bucket_idx = bucket_index(&self.inner.boundaries, value);
         self.inner.series.record(
             attrs,
             exemplar,
