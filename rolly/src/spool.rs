@@ -34,17 +34,21 @@
 //! The spool does blocking file I/O and has no runtime of its own; the
 //! runtime crates decide where to run it.
 
+mod fs;
+mod record;
+
 use std::collections::BTreeMap;
-use std::ffi::OsStr;
-use std::fs::{self, File, OpenOptions, TryLockError};
-use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
+use std::fs::{self as std_fs, File};
+use std::io::{self, BufReader, Seek, SeekFrom};
 use std::ops::AddAssign;
-#[cfg(unix)]
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
-#[cfg(windows)]
-use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::{Duration, Instant, SystemTime};
+
+use self::fs::{
+    close_segment, ensure_private_dir, is_exposed, lock_dir, parse_segment_name, prepare_spool_dir,
+    private_file_options, segment_path, ACTIVE, CLOSED,
+};
+use self::record::{count_items, read_records, HEADER_LEN};
 
 /// Signal directory names. A signal is identified by its index here.
 pub const SIGNALS: [&str; 3] = ["traces", "logs", "metrics"];
@@ -63,18 +67,6 @@ const SEGMENT_AGE: Duration = Duration::from_secs(30);
 
 const DEFAULT_MAX_BYTES: u64 = 64 * 1024 * 1024;
 const DEFAULT_MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
-
-/// Framing before each payload: u32 length, u32 items, u32 CRC-32C.
-const HEADER_LEN: usize = 12;
-/// Read buffer for checking segments at open; payloads stream through it.
-const COUNT_BUFFER: usize = 64 * 1024;
-const LOCK_FILE: &str = ".lock";
-/// How often, and how far apart, `open` tries a lock that looks held.
-const LOCK_RETRIES: u32 = 20;
-const LOCK_RETRY_DELAY: Duration = Duration::from_millis(5);
-/// File extensions of closed and active segments.
-const CLOSED: &str = "seg";
-const ACTIVE: &str = "tmp";
 
 // ── Public types ────────────────────────────────────────────────────────
 
@@ -250,7 +242,7 @@ impl Spool {
         for (signal, name) in SIGNALS.iter().enumerate() {
             let dir = config.dir.join(name);
             ensure_private_dir(&dir)?;
-            for entry in fs::read_dir(&dir)?.flatten() {
+            for entry in std_fs::read_dir(&dir)?.flatten() {
                 if let Some((seq, active)) = parse_segment_name(&entry.file_name()) {
                     last_seq = last_seq.max(Some(seq));
                     match entry.metadata() {
@@ -456,14 +448,14 @@ impl Spool {
     fn recover(&mut self, seq: u64, signal: usize, active: bool) -> bool {
         let ext = if active { ACTIVE } else { CLOSED };
         let mut path = segment_path(&self.config.dir, signal, seq, ext);
-        let Ok(meta) = fs::metadata(&path) else {
+        let Ok(meta) = std_fs::metadata(&path) else {
             return false;
         };
         if !meta.is_file() {
             return false;
         }
         if meta.len() == 0 {
-            let _ = fs::remove_file(&path);
+            let _ = std_fs::remove_file(&path);
             return true;
         }
         if active {
@@ -556,15 +548,7 @@ impl Spool {
         let Some(info) = self.segments.get_mut(&active.seq) else {
             return Err(io::Error::other("spool lost track of its active segment"));
         };
-        // `append` checked that the length fits in a u32. A failed write may
-        // leave a torn record, which readers report as corrupt.
-        let mut header = [0; HEADER_LEN];
-        header[..4].copy_from_slice(&(record.len() as u32).to_le_bytes());
-        header[4..8].copy_from_slice(&items.to_le_bytes());
-        let crc = crc32c(&[&header[4..8], record]);
-        header[8..].copy_from_slice(&crc.to_le_bytes());
-        active.file.write_all(&header)?;
-        active.file.write_all(record)?;
+        record::write_record(&mut active.file, record, items)?;
         let framed = (HEADER_LEN + record.len()) as u64;
         info.bytes += framed;
         info.unconsumed += u64::from(items);
@@ -591,361 +575,22 @@ impl Spool {
         let Some((info, path)) = self.forget(seq) else {
             return Ok(0);
         };
-        match fs::remove_file(path) {
+        match std_fs::remove_file(path) {
             Err(err) if err.kind() != io::ErrorKind::NotFound => Err(err),
             _ => Ok(info.unconsumed),
         }
     }
 }
 
-// ── Files ───────────────────────────────────────────────────────────────
-
-/// Walk from the root down so an untrusted ancestor cannot redirect checks
-/// or directory creation. Use the checked absolute path throughout.
-fn prepare_spool_dir(path: &Path) -> io::Result<PathBuf> {
-    if path
-        .components()
-        .any(|c| c == std::path::Component::ParentDir)
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "spool path must not contain '..'",
-        ));
-    }
-    // Strip trailing separators and dots: metadata for `link/` or
-    // `link/.` can describe the target rather than the link itself.
-    let path: PathBuf = std::path::absolute(path)?.components().collect();
-    let ancestors: Vec<_> = path.ancestors().skip(1).collect();
-    for ancestor in ancestors.into_iter().rev() {
-        ensure_dir(ancestor, Rule::Ancestor)?;
-    }
-    ensure_dir(&path, Rule::Listed)?;
-    Ok(path)
-}
-
-/// Close a segment without replacing a file that recovery skipped (or
-/// any other existing destination, including a dangling symlink).
-fn close_segment(from: &Path, to: &Path) -> io::Result<()> {
-    // All spool writers hold the directory lock, and on Unix the
-    // validated directories prevent untrusted users replacing entries.
-    match fs::symlink_metadata(to) {
-        Ok(_) => Err(io::Error::new(
-            io::ErrorKind::AlreadyExists,
-            format!("spool segment {} already exists", to.display()),
-        )),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => fs::rename(from, to),
-        Err(error) => Err(error),
-    }
-}
-
-fn ensure_private_dir(path: &Path) -> io::Result<()> {
-    ensure_dir(path, Rule::Private)
-}
-
-/// Check each entry without following links. Create only this directory,
-/// never missing parents through an unchecked path.
-fn ensure_dir(path: &Path, rule: Rule) -> io::Result<()> {
-    let meta = match fs::symlink_metadata(path) {
-        Ok(meta) => meta,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {
-            let builder = fs::DirBuilder::new();
-            #[cfg(unix)]
-            let builder = {
-                let mut builder = builder;
-                builder.mode(0o700);
-                builder
-            };
-            match builder.create(path) {
-                Ok(()) => {}
-                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
-                Err(err) => return Err(err),
-            }
-            fs::symlink_metadata(path)?
-        }
-        Err(err) => return Err(err),
-    };
-    reject_link(path, &meta)?;
-    if !meta.is_dir() {
-        return Err(io::Error::new(
-            io::ErrorKind::NotADirectory,
-            format!("spool path {} must be a directory", path.display()),
-        ));
-    }
-    #[cfg(unix)]
-    require_safe(path, &meta, rule)?;
-    #[cfg(not(unix))]
-    let _ = rule;
-    Ok(())
-}
-
-fn is_link(meta: &fs::Metadata) -> bool {
-    #[cfg(windows)]
-    {
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
-        meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
-    }
-    #[cfg(not(windows))]
-    {
-        meta.file_type().is_symlink()
-    }
-}
-
-fn reject_link(path: &Path, meta: &fs::Metadata) -> io::Result<()> {
-    if is_link(meta) {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            format!(
-                "spool path {} must not be a symlink or reparse point",
-                path.display()
-            ),
-        ));
-    }
-    Ok(())
-}
-
-/// Whether a segment file breaks the rules on [`SpoolConfig::dir`], from
-/// metadata that does not follow symlinks. Directories named like segments
-/// are left to `recover`.
-#[cfg(unix)]
-fn is_exposed(meta: &fs::Metadata) -> bool {
-    !meta.is_dir() && !is_safe(meta, Rule::Private)
-}
-
-#[cfg(not(unix))]
-fn is_exposed(meta: &fs::Metadata) -> bool {
-    is_link(meta)
-}
-
-/// Ownership and access requirements for spool paths on Unix.
-#[derive(Clone, Copy)]
-enum Rule {
-    /// Signal directories, segment files and the lock file: owned by the
-    /// effective user, no access for group or other users.
-    Private,
-    /// The spool directory: owned by the effective user or root, not
-    /// writable by group or other users.
-    Listed,
-    /// A directory above the spool directory: as `Listed`, or sticky.
-    Ancestor,
-}
-
-#[cfg(unix)]
-fn require_safe(path: &Path, meta: &fs::Metadata, rule: Rule) -> io::Result<()> {
-    if is_safe(meta, rule) {
-        return Ok(());
-    }
-    let requirement = match rule {
-        Rule::Private => "be owned by this user and not be accessible to group or other users",
-        Rule::Listed => "belong to this user or root and not be writable by group or other users",
-        Rule::Ancestor => {
-            "belong to this user or root and not be writable by group or other users \
-             unless sticky"
-        }
-    };
-    Err(io::Error::new(
-        io::ErrorKind::PermissionDenied,
-        format!(
-            "spool path {} must not be a symlink, and must {requirement}",
-            path.display()
-        ),
-    ))
-}
-
-#[cfg(unix)]
-fn is_safe(meta: &fs::Metadata, rule: Rule) -> bool {
-    const STICKY: u32 = 0o1000;
-    let mode = meta.mode();
-    let shared_write = mode & 0o022 != 0;
-    let allowed = match rule {
-        Rule::Private => is_user(meta) && mode & 0o077 == 0,
-        Rule::Listed => owned_by_user_or_root(meta) && !shared_write,
-        Rule::Ancestor => owned_by_user_or_root(meta) && (!shared_write || mode & STICKY != 0),
-    };
-    allowed && !meta.file_type().is_symlink()
-}
-
-#[cfg(unix)]
-fn is_user(meta: &fs::Metadata) -> bool {
-    // SAFETY: geteuid has no preconditions and cannot fail.
-    meta.uid() == unsafe { libc::geteuid() }
-}
-
-#[cfg(unix)]
-fn owned_by_user_or_root(meta: &fs::Metadata) -> bool {
-    meta.uid() == 0 || is_user(meta)
-}
-
-fn private_file_options() -> OpenOptions {
-    let options = OpenOptions::new();
-    #[cfg(unix)]
-    let options = {
-        let mut options = options;
-        options.mode(0o600);
-        options
-    };
-    options
-}
-
-fn lock_dir(dir: &Path) -> io::Result<File> {
-    let path = dir.join(LOCK_FILE);
-    let mut options = private_file_options();
-    #[cfg(unix)]
-    options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-    #[cfg(windows)]
-    options.custom_flags(0x0020_0000); // FILE_FLAG_OPEN_REPARSE_POINT
-    let file = options
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(&path)?;
-    let meta = file.metadata()?;
-    reject_link(&path, &meta)?;
-    if !meta.is_file() {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "spool lock must be a regular file",
-        ));
-    }
-    // Anyone who can open the lock could hold it and keep the spool closed.
-    #[cfg(unix)]
-    require_safe(&path, &meta, Rule::Private)?;
-    // A child process being spawned shares the lock until it starts its
-    // program, so a lock just released (by a Spool that was dropped) can
-    // look held for a moment. Retry briefly before giving up.
-    for _ in 0..LOCK_RETRIES {
-        match file.try_lock() {
-            Ok(()) => return Ok(file),
-            Err(TryLockError::WouldBlock) => std::thread::sleep(LOCK_RETRY_DELAY),
-            Err(TryLockError::Error(err)) => return Err(err),
-        }
-    }
-    Err(io::Error::new(
-        io::ErrorKind::ResourceBusy,
-        format!(
-            "spool directory {} is in use by another Spool",
-            dir.display()
-        ),
-    ))
-}
-
 fn seq_exhausted() -> io::Error {
     io::Error::other("spool segment numbers exhausted")
 }
 
-/// `<dir>/<signal>/<seq>.<ext>`. 20 digits fit any u64, so file names
-/// sort like their numbers.
-fn segment_path(dir: &Path, signal: usize, seq: u64, ext: &str) -> PathBuf {
-    dir.join(SIGNALS[signal]).join(format!("{seq:020}.{ext}"))
-}
-
-/// Parse a segment file name into (seq, active). `None` for anything else.
-fn parse_segment_name(name: &OsStr) -> Option<(u64, bool)> {
-    let (stem, ext) = name.to_str()?.split_once('.')?;
-    let active = match ext {
-        CLOSED => false,
-        ACTIVE => true,
-        _ => return None,
-    };
-    if stem.len() != 20 || !stem.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    Some((stem.parse().ok()?, active))
-}
-
-/// Count the items of the records in a segment of `size` bytes, up to the
-/// first torn or corrupt one, so a damaged header cannot inflate the count.
-/// Payloads are checksummed as they stream past, never held whole.
-fn count_items(path: &Path, size: u64) -> u64 {
-    let Ok(file) = File::open(path) else {
-        return 0;
-    };
-    let mut reader = BufReader::with_capacity(COUNT_BUFFER, file);
-    let mut header = [0u8; HEADER_LEN];
-    let (mut pos, mut count) = (0u64, 0u64);
-    while size - pos >= HEADER_LEN as u64 && reader.read_exact(&mut header).is_ok() {
-        let (len, items, crc) = parse_header(&header);
-        let end = pos + HEADER_LEN as u64 + u64::from(len);
-        if end > size {
-            break;
-        }
-        let mut actual = crc32c(&[&header[4..8]]);
-        let mut left = len as usize;
-        while left > 0 {
-            let piece = match reader.fill_buf() {
-                Ok(buf) if !buf.is_empty() => &buf[..buf.len().min(left)],
-                _ => return count,
-            };
-            actual = crc32c::crc32c_append(actual, piece);
-            let n = piece.len();
-            reader.consume(n);
-            left -= n;
-        }
-        if actual != crc {
-            break;
-        }
-        pos = end;
-        count += u64::from(items);
-    }
-    count
-}
-
-// ── Records ─────────────────────────────────────────────────────────────
-
-/// Split a header into (payload length, items, CRC-32C).
-fn parse_header(header: &[u8; HEADER_LEN]) -> (u32, u32, u32) {
-    let field =
-        |i: usize| u32::from_le_bytes([header[i], header[i + 1], header[i + 2], header[i + 3]]);
-    (field(0), field(4), field(8))
-}
-
-/// Add records from `reader`, positioned at `chunk.end` of a segment of
-/// `size` bytes, to `chunk` until the body would exceed `max_bytes` (the
-/// first record is always taken) or the segment ends. Returns true if it
-/// stopped at a torn or corrupt record.
-fn read_records(
-    reader: &mut impl Read,
-    size: u64,
-    chunk: &mut Chunk,
-    max_bytes: usize,
-) -> io::Result<bool> {
-    while chunk.end < size {
-        let mut header = [0; HEADER_LEN];
-        match reader.read_exact(&mut header) {
-            Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => return Ok(true),
-            result => result?,
-        }
-        let (len, items, crc) = parse_header(&header);
-        if chunk.records != 0 && (max_bytes == 0 || chunk.body.len() + len as usize > max_bytes) {
-            break;
-        }
-        let start = chunk.body.len();
-        // Bounded by what the segment holds, so a corrupt length cannot make
-        // this allocate more.
-        let left = size.saturating_sub(chunk.end + HEADER_LEN as u64);
-        chunk.body.reserve(u64::from(len).min(left) as usize);
-        reader
-            .by_ref()
-            .take(u64::from(len))
-            .read_to_end(&mut chunk.body)?;
-        let payload = &chunk.body[start..];
-        if payload.len() != len as usize || crc32c(&[&header[4..8], payload]) != crc {
-            chunk.body.truncate(start);
-            return Ok(true);
-        }
-        chunk.items += u64::from(items);
-        chunk.records += 1;
-        chunk.end += (HEADER_LEN + len as usize) as u64;
-    }
-    Ok(false)
-}
-
-/// CRC-32C (Castagnoli) of the concatenated `parts`.
-fn crc32c(parts: &[&[u8]]) -> u32 {
-    parts
-        .iter()
-        .fold(0, |crc, part| crc32c::crc32c_append(crc, part))
-}
-
 #[cfg(test)]
-mod tests;
+mod test_filesystem;
+#[cfg(test)]
+mod test_recovery;
+#[cfg(test)]
+mod test_storage;
+#[cfg(test)]
+mod test_support;

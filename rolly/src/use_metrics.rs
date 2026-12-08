@@ -129,5 +129,15 @@ fn read_rss_pages() -> Option<u64> {
     Some(rss)
 }
 
+/// Poll USE metrics once.
+///
+/// Reads `/proc/self/stat` and `/proc/self/statm` synchronously, updates
+/// `state`, and emits metric-shaped `tracing::info!` events. The caller
+/// owns scheduling. Only meaningful on Linux; returns immediately on
+/// other platforms.
+pub fn collect_use_metrics(state: &mut UseMetricsState) {
+    poll_once(state);
+}
+
 #[cfg(test)]
 mod tests;

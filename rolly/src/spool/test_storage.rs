@@ -1,0 +1,317 @@
+use super::test_support::{body, drain, framed, has_ext, TestDir};
+use super::*;
+
+#[test]
+fn config_defaults() {
+    let config = SpoolConfig::new("/tmp/x");
+    assert_eq!(config.max_bytes, 64 * 1024 * 1024);
+    assert_eq!(config.max_age, Duration::from_secs(86_400));
+}
+
+#[test]
+fn round_trip_across_signals() {
+    let dir = TestDir::new("round_trip");
+    let mut spool = Spool::open(dir.config()).unwrap();
+    assert!(spool.segments.is_empty());
+
+    let writes = [
+        (TRACES, "t1"),
+        (LOGS, "l1"),
+        (TRACES, "t2"),
+        (METRICS, "m1"),
+        (LOGS, "l2"),
+    ];
+    for (signal, record) in writes {
+        let discards = spool.append(signal, record.as_bytes(), 1).unwrap();
+        assert_eq!(discards, Discards::default());
+    }
+    assert_eq!(spool.bytes, 5 * framed(2));
+    assert_eq!(dir.disk_bytes(), spool.bytes);
+
+    assert_eq!(
+        drain(&mut spool),
+        vec![
+            (TRACES, body(&["t1", "t2"])),
+            (LOGS, body(&["l1", "l2"])),
+            (METRICS, body(&["m1"])),
+        ]
+    );
+    assert!(spool.segments.is_empty());
+    assert_eq!(spool.bytes, 0);
+    assert_eq!(dir.disk_bytes(), 0);
+}
+
+#[test]
+fn size_rotation_replays_in_order() {
+    let dir = TestDir::new("size_rotation");
+    let mut spool = Spool::open(dir.config()).unwrap();
+    spool.segment_bytes = 3 * framed(2); // three records per segment
+
+    let written: Vec<Vec<u8>> = (0..10u8).map(|i| vec![i; 2]).collect();
+    for record in &written {
+        spool.append(TRACES, record, 1).unwrap();
+    }
+    assert_eq!(dir.files(TRACES).len(), 4);
+
+    let segments = drain(&mut spool);
+    assert_eq!(segments.len(), 4);
+    let replayed: Vec<u8> = segments.into_iter().flat_map(|(_, body)| body).collect();
+    assert_eq!(replayed, written.concat());
+}
+
+#[test]
+fn age_rotation_starts_new_segment() {
+    let dir = TestDir::new("age_rotation");
+    let mut spool = Spool::open(dir.config()).unwrap();
+    spool.segment_age = Duration::ZERO;
+
+    for record in ["a", "b", "c"] {
+        spool.append(LOGS, record.as_bytes(), 1).unwrap();
+    }
+    assert_eq!(dir.files(LOGS).len(), 3);
+    assert_eq!(
+        drain(&mut spool),
+        vec![
+            (LOGS, body(&["a"])),
+            (LOGS, body(&["b"])),
+            (LOGS, body(&["c"])),
+        ]
+    );
+}
+
+#[test]
+fn read_limits_chunks_and_resumes_after_consume() {
+    let dir = TestDir::new("chunks");
+    let mut spool = Spool::open(dir.config()).unwrap();
+    for record in ["aa", "bb", "cc"] {
+        spool.append(TRACES, record.as_bytes(), 1).unwrap();
+    }
+
+    let (first, _) = spool.read(TRACES, 4).unwrap();
+    let first = first.unwrap();
+    assert_eq!((first.body.as_slice(), first.items), (&b"aabb"[..], 2));
+    // Not consumed yet, so the same records come back.
+    assert_eq!(spool.read(TRACES, 4).unwrap().0.as_ref(), Some(&first));
+
+    spool.consume(&first).unwrap();
+    // At least one record, even if it is larger than the limit.
+    let (rest, _) = spool.read(TRACES, 1).unwrap();
+    let rest = rest.unwrap();
+    assert_eq!((rest.body.as_slice(), rest.items), (&b"cc"[..], 1));
+
+    // Consuming a stale chunk changes nothing.
+    spool.consume(&first).unwrap();
+    assert_eq!(spool.read(TRACES, 1).unwrap().0.as_ref(), Some(&rest));
+
+    // The fully consumed segment is deleted.
+    spool.consume(&rest).unwrap();
+    assert!(spool.segments.is_empty());
+    assert!(dir.files(TRACES).is_empty());
+}
+
+#[test]
+fn zero_byte_limit_reads_only_one_record_even_when_empty() {
+    let dir = TestDir::new("read_one_empty");
+    let mut spool = Spool::open(dir.config()).unwrap();
+    spool.append(TRACES, b"", 1).unwrap();
+    spool.append(TRACES, b"", 1).unwrap();
+    let chunk = spool.read(TRACES, 0).unwrap().0.unwrap();
+    assert_eq!(chunk.records, 1);
+    assert_eq!(chunk.items, 1);
+    spool.consume(&chunk).unwrap();
+    assert_eq!(spool.read(TRACES, 0).unwrap().0.unwrap().items, 1);
+}
+
+#[test]
+fn signals_are_read_independently() {
+    let dir = TestDir::new("independent");
+    let mut spool = Spool::open(dir.config()).unwrap();
+    spool.append(TRACES, b"t1", 1).unwrap();
+    spool.append(LOGS, b"l1", 1).unwrap();
+    assert!(spool.has_data(TRACES) && spool.has_data(LOGS));
+    assert!(!spool.has_data(METRICS));
+
+    // Unsent older traces do not hold logs back.
+    let logs = spool.read(LOGS, usize::MAX).unwrap().0.unwrap();
+    assert_eq!(logs.body, b"l1");
+    spool.consume(&logs).unwrap();
+    assert!(!spool.has_data(LOGS));
+    assert_eq!(drain(&mut spool), vec![(TRACES, body(&["t1"]))]);
+}
+
+#[test]
+fn byte_cap_evicts_oldest_segments() {
+    let dir = TestDir::new("byte_cap");
+    let mut config = dir.config();
+    config.max_bytes = 600;
+    let mut spool = Spool::open(config).unwrap();
+    spool.segment_bytes = 200; // two 100-byte records per segment
+    let record = |i: u8| vec![i; 100 - HEADER_LEN];
+
+    for i in 0..6 {
+        let discards = spool.append(TRACES, &record(i), 1).unwrap();
+        assert_eq!(discards, Discards::default());
+    }
+    assert_eq!(spool.bytes, 600);
+
+    // Full: the oldest segment (records 0 and 1) makes room.
+    let discards = spool.append(LOGS, &record(6), 1).unwrap();
+    assert_eq!(
+        discards,
+        Discards {
+            full: 2,
+            ..Discards::default()
+        }
+    );
+    assert_eq!(spool.bytes, 500);
+    assert_eq!(dir.disk_bytes(), 500);
+
+    // A record that can never fit is discarded without touching disk.
+    let discards = spool.append(TRACES, &[0; 601 - HEADER_LEN], 3).unwrap();
+    assert_eq!(
+        discards,
+        Discards {
+            oversized: 3,
+            ..Discards::default()
+        }
+    );
+    assert_eq!(spool.bytes, 500);
+    assert_eq!(dir.disk_bytes(), 500);
+
+    assert_eq!(
+        drain(&mut spool),
+        vec![
+            (TRACES, [record(2), record(3)].concat()),
+            (TRACES, [record(4), record(5)].concat()),
+            (LOGS, record(6)),
+        ]
+    );
+
+    // A record of exactly max_bytes fits, evicting everything else,
+    // including the active segments of other signals.
+    spool.append(TRACES, &record(7), 1).unwrap();
+    spool.append(LOGS, &record(8), 1).unwrap();
+    let discards = spool.append(METRICS, &[9; 600 - HEADER_LEN], 1).unwrap();
+    assert_eq!(discards.full, 2);
+    assert_eq!(spool.bytes, 600);
+    assert_eq!(dir.disk_bytes(), 600);
+
+    // The next append evicts the full-size record; LOGS starts afresh.
+    let discards = spool.append(LOGS, &record(10), 1).unwrap();
+    assert_eq!(discards.full, 1);
+    assert_eq!(drain(&mut spool), vec![(LOGS, record(10))]);
+}
+
+#[test]
+fn eviction_counts_only_unconsumed_items() {
+    let dir = TestDir::new("evict_consumed");
+    let mut config = dir.config();
+    config.max_bytes = 3 * framed(2);
+    let mut spool = Spool::open(config).unwrap();
+    // Keep all three records in one segment.
+    spool.segment_bytes = SEGMENT_BYTES;
+    for record in ["t1", "t2", "t3"] {
+        spool.append(TRACES, record.as_bytes(), 10).unwrap();
+    }
+    let (chunk, _) = spool.read(TRACES, 2).unwrap();
+    spool.consume(&chunk.unwrap()).unwrap();
+
+    let discards = spool.append(LOGS, b"l1", 1).unwrap();
+    assert_eq!(discards.full, 20);
+    assert_eq!(drain(&mut spool), vec![(LOGS, body(&["l1"]))]);
+}
+
+/// Write two traces records and one logs record, then backdate the
+/// traces segment by two hours. `max_age` is one hour.
+fn spool_with_old_traces(dir: &TestDir) -> Spool {
+    let mut config = dir.config();
+    config.max_age = Duration::from_secs(3600);
+    let mut spool = Spool::open(config.clone()).unwrap();
+    spool.append(TRACES, b"old1", 1).unwrap();
+    spool.append(TRACES, b"old2", 1).unwrap();
+    spool.append(LOGS, b"fresh", 1).unwrap();
+    drop(spool);
+
+    let traces = dir.files(TRACES).remove(0);
+    let file = File::options().append(true).open(&traces).unwrap();
+    file.set_modified(SystemTime::now() - Duration::from_secs(7200))
+        .unwrap();
+    drop(file);
+
+    // The index takes modified times from disk on open.
+    Spool::open(config).unwrap()
+}
+
+#[test]
+fn read_deletes_expired_segments_first() {
+    let dir = TestDir::new("expire");
+    let mut spool = spool_with_old_traces(&dir);
+
+    let (chunk, discards) = spool.read(LOGS, usize::MAX).unwrap();
+    assert_eq!(
+        discards,
+        Discards {
+            expired: 2,
+            ..Discards::default()
+        }
+    );
+    assert!(dir.files(TRACES).is_empty());
+    assert_eq!(chunk.unwrap().body, b"fresh");
+}
+
+#[test]
+fn append_expires_old_segments() {
+    let dir = TestDir::new("append_expire");
+    let mut spool = spool_with_old_traces(&dir);
+
+    let discards = spool.append(METRICS, b"new", 1).unwrap();
+    assert_eq!(discards.expired, 2);
+    assert_eq!(
+        drain(&mut spool),
+        vec![(LOGS, body(&["fresh"])), (METRICS, body(&["new"]))]
+    );
+}
+
+#[test]
+fn segments_shrink_with_a_small_spool() {
+    let dir = TestDir::new("small_segments");
+    let spool = Spool::open(SpoolConfig {
+        max_bytes: 800,
+        ..dir.config()
+    })
+    .unwrap();
+    assert_eq!(spool.segment_bytes, 100);
+    drop(spool);
+    assert_eq!(
+        Spool::open(dir.config()).unwrap().segment_bytes,
+        SEGMENT_BYTES
+    );
+}
+
+#[test]
+fn read_closes_the_active_segment() {
+    let dir = TestDir::new("read_closes");
+    let mut spool = Spool::open(dir.config()).unwrap();
+    spool.append(TRACES, b"first", 1).unwrap();
+
+    let first = spool.read(TRACES, usize::MAX).unwrap().0.unwrap();
+    assert_eq!(first.body, b"first");
+    assert!(has_ext(&dir.files(TRACES)[0], CLOSED));
+
+    spool.append(TRACES, b"second", 1).unwrap();
+    assert_eq!(dir.files(TRACES).len(), 2);
+
+    spool.consume(&first).unwrap();
+    let second = spool.read(TRACES, usize::MAX).unwrap().0.unwrap();
+    assert!(second.seq > first.seq);
+    assert_eq!(second.body, b"second");
+}
+
+#[test]
+fn unknown_signal_is_rejected() {
+    let dir = TestDir::new("unknown_signal");
+    let mut spool = Spool::open(dir.config()).unwrap();
+    let err = spool.append(SIGNALS.len(), b"x", 1).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    assert!(spool.segments.is_empty());
+}
