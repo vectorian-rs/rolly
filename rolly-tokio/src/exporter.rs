@@ -11,6 +11,7 @@ use tokio::sync::{mpsc, oneshot, Notify};
 use crate::buffer::{lock, Buffer, PAYLOAD_OVERHEAD};
 use crate::delivery;
 pub use rolly::BackpressureStrategy;
+use rolly::{Compression, OtlpHeaders};
 
 use self::worker::Worker;
 
@@ -25,6 +26,8 @@ pub enum ExportMessage {
 }
 
 /// Configuration for the exporter.
+///
+/// The `Debug` output shows header names but not their values.
 #[derive(Debug, Clone)]
 pub struct ExporterConfig {
     pub traces_url: Option<String>,
@@ -37,6 +40,13 @@ pub struct ExporterConfig {
     pub flush_interval: Duration,
     pub max_concurrent_exports: usize,
     pub backpressure_strategy: BackpressureStrategy,
+    /// HTTP headers sent with every request, to every endpoint, such as an
+    /// API key. Checked by [`OtlpHeaders::validate`] when the exporter
+    /// starts. Values are never logged.
+    pub headers: OtlpHeaders,
+    /// Compression for request bodies, applied once per request, within its
+    /// export deadline. Spooled data is stored uncompressed.
+    pub compression: Compression,
 }
 
 impl Default for ExporterConfig {
@@ -49,6 +59,8 @@ impl Default for ExporterConfig {
             flush_interval: Duration::from_secs(1),
             max_concurrent_exports: 4,
             backpressure_strategy: BackpressureStrategy::Drop,
+            headers: OtlpHeaders::new(),
+            compression: Compression::None,
         }
     }
 }
@@ -66,7 +78,8 @@ pub struct ExporterLimits {
     /// Maximum size of each full cumulative snapshot. At most one is pending
     /// and one is in flight, with a separate budget from ordinary payloads.
     pub max_metrics_snapshot_bytes: usize,
-    /// Maximum time spent on one export, including all attempts and delays.
+    /// Maximum time spent on one export, including compression, all attempts
+    /// and delays.
     pub export_timeout: Duration,
     /// Opt-in disk spool. Batches that fail because the collector looks
     /// unavailable or does not answer are kept on disk, within a size and age
@@ -173,7 +186,8 @@ impl Exporter {
             ));
         }
 
-        let client = delivery::client().map_err(StartError::HttpClient)?;
+        let headers = delivery::headers(&config.headers).map_err(StartError::InvalidConfig)?;
+        let client = delivery::client(headers).map_err(StartError::HttpClient)?;
         let urls = [config.traces_url, config.logs_url, config.metrics_url];
         let shared = Arc::new(Shared {
             enabled: std::array::from_fn(|i| urls[i].is_some()),
@@ -193,6 +207,7 @@ impl Exporter {
         let worker = Worker::new(
             client,
             urls,
+            config.compression,
             shared.clone(),
             config.max_concurrent_exports.max(1),
             limits.export_timeout,

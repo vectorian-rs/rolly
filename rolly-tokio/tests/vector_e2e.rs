@@ -125,6 +125,7 @@ async fn vector_e2e_traces_logs_metrics() {
         sampling_rate: Some(1.0),
         backpressure_strategy: rolly::BackpressureStrategy::Drop,
         resource_attributes: vec![],
+        ..rolly_tokio::TelemetryConfig::default()
     });
 
     // ── Send traces ──────────────────────────────────────────────────

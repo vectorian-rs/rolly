@@ -1,15 +1,30 @@
 //! Public configuration for the telemetry stack and tracing layers.
 
+mod env;
+
 use std::time::Duration;
 
-use crate::{constants, BackpressureStrategy};
+use crate::{constants, BackpressureStrategy, OtlpHeaders};
+
+/// Compression applied to OTLP/HTTP request bodies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub enum Compression {
+    /// Send bodies uncompressed.
+    #[default]
+    None,
+    /// Gzip bodies and send `Content-Encoding: gzip`.
+    Gzip,
+}
 
 /// Configuration for the telemetry stack.
 ///
 /// Construct with struct literal + `..Default::default()` to be forward-compatible
 /// when new fields are added:
 ///
-/// ```ignore
+/// ```
+/// use rolly::TelemetryConfig;
+///
 /// let config = TelemetryConfig {
 ///     service_name: "my-service".into(),
 ///     service_version: "0.1.0".into(),
@@ -17,6 +32,8 @@ use crate::{constants, BackpressureStrategy};
 ///     ..Default::default()
 /// };
 /// ```
+///
+/// The `Debug` output shows header names but not their values.
 #[derive(Debug, Clone)]
 pub struct TelemetryConfig {
     pub service_name: String,
@@ -51,6 +68,58 @@ pub struct TelemetryConfig {
     /// Custom OTel resource attributes appended after the standard three
     /// (service.name, service.version, deployment.environment).
     pub resource_attributes: Vec<(String, String)>,
+    /// HTTP headers sent with every OTLP request, for all three signals, such
+    /// as an API key for a hosted backend. Header values are never logged.
+    pub otlp_headers: OtlpHeaders,
+    /// Compression for OTLP request bodies. Defaults to none.
+    pub otlp_compression: Compression,
+}
+
+impl TelemetryConfig {
+    /// The defaults, overridden by the standard OpenTelemetry environment
+    /// variables that are set and not empty:
+    ///
+    /// | Variable | Sets |
+    /// |----------|------|
+    /// | `OTEL_SERVICE_NAME` | `service_name` |
+    /// | `OTEL_RESOURCE_ATTRIBUTES` | `service.name`, `service.version` and `deployment.environment.name` (or `deployment.environment`) set the matching fields; other keys go to `resource_attributes` |
+    /// | `OTEL_EXPORTER_OTLP_ENDPOINT` | the endpoint of all three signals |
+    /// | `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`, `_LOGS_`, `_METRICS_` | the endpoint of one signal; must end in `/v1/traces`, `/v1/logs` or `/v1/metrics` |
+    /// | `OTEL_EXPORTER_OTLP_HEADERS` | `otlp_headers` |
+    /// | `OTEL_EXPORTER_OTLP_COMPRESSION` | `otlp_compression`: `gzip` or `none` |
+    ///
+    /// Endpoints must be `http://` or `https://` URLs with a host, an
+    /// optional port and path, and no query or fragment: rolly appends the
+    /// signal path to them.
+    ///
+    /// Lists use the OpenTelemetry format: `key1=value1,key2=value2`, with
+    /// percent-encoded values. A signal-specific endpoint overrides the
+    /// generic one, and `OTEL_SERVICE_NAME` overrides `service.name`.
+    /// Without an endpoint variable, export stays off.
+    ///
+    /// Invalid values are ignored with a warning on stderr that never
+    /// includes a header value or an endpoint URL. So are variables rolly does not support:
+    /// a protocol other than `http/protobuf`, signal-specific headers or
+    /// compression, and timeouts (use the Tokio exporter's
+    /// `ExporterLimits::export_timeout` instead).
+    ///
+    /// Fields listed explicitly in a struct literal take precedence:
+    ///
+    /// ```
+    /// use rolly::TelemetryConfig;
+    ///
+    /// let config = TelemetryConfig {
+    ///     service_version: "1.2.3".into(),
+    ///     ..TelemetryConfig::from_env()
+    /// };
+    /// ```
+    pub fn from_env() -> Self {
+        let (config, warnings) = env::read(|name| std::env::var(name).ok());
+        for warning in warnings {
+            eprintln!("rolly: {warning}");
+        }
+        config
+    }
 }
 
 impl Default for TelemetryConfig {
@@ -68,6 +137,8 @@ impl Default for TelemetryConfig {
             sampling_rate: None,
             backpressure_strategy: BackpressureStrategy::Drop,
             resource_attributes: Vec::new(),
+            otlp_headers: OtlpHeaders::new(),
+            otlp_compression: Compression::None,
         }
     }
 }

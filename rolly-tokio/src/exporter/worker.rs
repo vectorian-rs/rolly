@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use rolly::spool::{SpoolConfig, METRICS, SIGNALS};
+use rolly::Compression;
 use tokio::sync::mpsc;
 use tokio::task::{Id, JoinError, JoinSet};
 use tokio::time::Instant;
@@ -107,6 +108,7 @@ impl Drop for Worker {
 struct Uploader {
     client: reqwest::Client,
     urls: Arc<[Option<String>; SIGNALS.len()]>,
+    compression: Compression,
     timeout: Duration,
 }
 
@@ -114,7 +116,7 @@ impl Uploader {
     /// Send `body` to the endpoint of `signal`, which must be configured.
     async fn upload(&self, signal: usize, body: Bytes) -> (Outcome, Option<Instant>) {
         let url = self.urls[signal].as_deref().unwrap();
-        delivery::upload(&self.client, url, body, self.timeout).await
+        delivery::upload(&self.client, url, body, self.compression, self.timeout).await
     }
 }
 
@@ -170,6 +172,7 @@ impl Worker {
     pub(super) fn new(
         client: reqwest::Client,
         urls: [Option<String>; SIGNALS.len()],
+        compression: Compression,
         shared: Arc<Shared>,
         concurrency: usize,
         timeout: Duration,
@@ -178,6 +181,7 @@ impl Worker {
             uploader: Uploader {
                 client,
                 urls: Arc::new(urls),
+                compression,
                 timeout,
             },
             concurrency,
