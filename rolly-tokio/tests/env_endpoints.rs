@@ -30,14 +30,40 @@ async fn otel_env_uses_exact_signal_urls_and_appends_only_to_the_generic_url() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let exe = std::env::current_exe().unwrap();
+    // Serve every request until the child exits: how many batches each
+    // signal sends depends on timing, so count distinct paths instead.
+    let (path_tx, mut path_rx) = tokio::sync::mpsc::unbounded_channel();
+    let server = tokio::spawn(async move {
+        loop {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let (path, headers, body) = common::read_http_request(&mut stream).await.unwrap();
+            assert_eq!(
+                common::header(&headers, "content-type"),
+                Some("application/x-protobuf")
+            );
+            assert!(!body.is_empty());
+            path_tx.send(path).unwrap();
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .await
+                .unwrap();
+        }
+    });
     let child = tokio::task::spawn_blocking(move || {
-        std::process::Command::new(exe)
-            .args([
-                "--exact",
-                "otel_env_uses_exact_signal_urls_and_appends_only_to_the_generic_url",
-                "--nocapture",
-            ])
-            .env_clear()
+        let mut command = std::process::Command::new(exe);
+        command.args([
+            "--exact",
+            "otel_env_uses_exact_signal_urls_and_appends_only_to_the_generic_url",
+            "--nocapture",
+        ]);
+        // Remove only inherited OTEL_* variables; the rest (PATH, coverage
+        // and platform variables) must reach the child.
+        for (name, _) in std::env::vars_os() {
+            if name.to_string_lossy().starts_with("OTEL_") {
+                command.env_remove(name);
+            }
+        }
+        command
             .env(CHILD, "1")
             .env(
                 "OTEL_EXPORTER_OTLP_ENDPOINT",
@@ -52,34 +78,28 @@ async fn otel_env_uses_exact_signal_urls_and_appends_only_to_the_generic_url() {
             .unwrap()
     });
 
-    let paths = timeout(Duration::from_secs(10), async {
-        let mut paths = BTreeSet::new();
-        for _ in 0..3 {
-            let (mut stream, _) = listener.accept().await.unwrap();
-            let (path, headers, body) = common::read_http_request(&mut stream).await.unwrap();
-            assert_eq!(
-                common::header(&headers, "content-type"),
-                Some("application/x-protobuf")
-            );
-            assert!(!body.is_empty());
-            paths.insert(path);
-            stream
-                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-                .await
-                .unwrap();
-        }
-        paths
-    })
-    .await;
-    let output = child.await.unwrap();
+    let output = timeout(Duration::from_secs(10), child)
+        .await
+        .expect("child did not exit")
+        .unwrap();
+    if server.is_finished() {
+        // Surface a failed assertion in the server task.
+        server.await.unwrap();
+    } else {
+        server.abort();
+    }
     assert!(
         output.status.success(),
         "child failed:\n{}\n{}",
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
+    let mut paths = BTreeSet::new();
+    while let Ok(path) = path_rx.try_recv() {
+        paths.insert(path);
+    }
     assert_eq!(
-        paths.expect("did not receive all three requests"),
+        paths,
         BTreeSet::from([
             "/".to_owned(),
             "/custom/traces/?key=abc%2Fdef".to_owned(),

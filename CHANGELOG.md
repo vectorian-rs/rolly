@@ -24,6 +24,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Breaking:** Traces, logs, and metrics emit `deployment.environment.name` instead of `deployment.environment`. Update dashboard and Collector queries or add the legacy key explicitly as a custom resource attribute. Added current HTTP method/status and URL field constants without changing the existing constants.
 - **Breaking:** Global metrics now export every 60 seconds by default, matching standalone metrics. Set `metrics_flush_interval` to 10 seconds to retain the previous cadence. USE polling and upload deadlines are unchanged.
 - **Breaking:** `TelemetryConfig`'s OTLP endpoint fields hold `OtlpEndpoint` values. Use `.into()` for a base URL or `OtlpEndpoint::full(url)` for an exact signal URL. `OtlpEndpoint::url()` and `is_full()` read them back.
+- Resource and metric point attribute keys are unique on the wire; the last value for a repeated key wins. A `service.name`, `service.version` or `deployment.environment.name` in `resource_attributes` now replaces the configured value instead of being sent alongside it, and the startup log shows the value sent. Duplicate metric attribute keys are normalized before series lookup and cardinality accounting.
+- `HttpClientError` and `StartError::HttpClient` no longer repeat the transport error in their messages; it is available through `Error::source()`, so error-chain reports print it once.
+- `OtlpEndpoint::resolve` puts exactly one `/` between a base URL and the signal path, whether or not the path starts with one.
 - Requires Rust 1.99.1 or newer, declared as the workspace `rust-version`. Development and CI use the pinned 1.99.1 toolchain.
 - `rolly-tokio` requires Tokio 1.41 or newer.
 - Tokio keeps traces, logs and caller-supplied metrics in one byte budget (default 8 MiB; each payload costs its size plus 64 bytes) covering queued payloads and uploads in flight. When full, the oldest queued payloads are dropped and the first drop prints a warning. Uploads in flight use at most half the budget. Built-in cumulative metrics keep one in-flight snapshot and only the newest pending snapshot.
@@ -38,7 +41,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 - `try_init_global` no longer doubles the slash when a base endpoint ends in `/`.
-- Resource and metric point attribute keys are unique on the wire. The last value wins; duplicate metric keys are normalized before series lookup and cardinality accounting.
 - Metric exemplars are attached only when the nearest rolly span was sampled. An unsampled span no longer gives metrics an exemplar pointing at a trace that is never exported.
 - Two distinct attribute sets whose hashes collide are now kept as separate series in counters, gauges and histograms. Previously the second set's updates were silently dropped. Both sets count against the cardinality limit.
 - A histogram sum that overflows to infinity from finite observations is now left out of the OTLP data point instead of being exported as `±Inf`; count, buckets, min and max are still sent.

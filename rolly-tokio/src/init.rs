@@ -167,10 +167,24 @@ pub fn try_init_global_with_limits(
 
     tracing_subscriber::registry().with(layer).try_init()?;
 
+    // A custom resource attribute overrides the generated one on the wire
+    // (the last value wins), so log what is actually sent.
+    let sent = |key: &str, generated: &'_ str| -> String {
+        config
+            .resource_attributes
+            .iter()
+            .rev()
+            .find(|(custom, _)| custom == key)
+            .map_or(generated, |(_, value)| value.as_str())
+            .to_owned()
+    };
     tracing::info!(
-        service.name = layer_config.service_name.as_str(),
-        service.version = layer_config.service_version.as_str(),
-        environment = layer_config.environment.as_str(),
+        service.name = sent("service.name", &layer_config.service_name),
+        service.version = sent("service.version", &layer_config.service_version),
+        environment = sent(
+            rolly::constants::resource::DEPLOYMENT_ENVIRONMENT_NAME,
+            &layer_config.environment
+        ),
         "telemetry initialized"
     );
 

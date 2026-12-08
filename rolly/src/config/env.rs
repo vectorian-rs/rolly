@@ -47,8 +47,9 @@ const PROTOCOLS: [&str; 4] = [
     "OTEL_EXPORTER_OTLP_METRICS_PROTOCOL",
 ];
 
-const URL_RULES: &str = "an http:// or https:// URL with a host, an optional port, \
-                         and no fragment or whitespace";
+const URL_RULES: &str = "an http:// or https:// URL with a host name or a valid bracketed \
+                         IPv6 address, an optional nonzero port, and no fragment, \
+                         whitespace or backslash";
 
 /// Build a config from the defaults and the variables `lookup` returns.
 /// Returns the warnings to print; none of them include a header value or a

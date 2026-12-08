@@ -16,6 +16,25 @@ fn http_client_start_error_preserves_the_transport_cause() {
         .downcast_ref::<HttpClientError>()
         .unwrap();
     assert!(wrapper.source().unwrap().is::<reqwest::Error>());
+
+    // Each layer adds its own text; no message repeats another.
+    let cause_text = wrapper.source().unwrap().to_string();
+    let mut chain = vec![error.to_string()];
+    let mut next = error.source();
+    while let Some(layer) = next {
+        chain.push(layer.to_string());
+        next = layer.source();
+    }
+    assert_eq!(
+        chain[..3],
+        [
+            "failed to build HTTP client".to_string(),
+            "HTTP transport initialization failed".to_string(),
+            cause_text,
+        ]
+    );
+    let distinct: std::collections::BTreeSet<_> = chain.iter().collect();
+    assert_eq!(distinct.len(), chain.len(), "{chain:?}");
 }
 
 #[tokio::test]

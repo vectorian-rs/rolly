@@ -49,14 +49,24 @@ impl OtlpEndpoint {
     }
 
     /// Resolve the URL for a standard OTLP path such as `/v1/traces`.
-    /// For base URLs, append the path before any query, keeping the query intact.
+    /// For base URLs, append the path before any query, keeping the query
+    /// intact, with exactly one `/` between them.
+    ///
+    /// ```
+    /// use rolly::OtlpEndpoint;
+    ///
+    /// let base = OtlpEndpoint::base("http://collector:4318/?tenant=a");
+    /// assert_eq!(base.resolve("/v1/traces"), "http://collector:4318/v1/traces?tenant=a");
+    /// assert_eq!(base.resolve("v1/traces"), "http://collector:4318/v1/traces?tenant=a");
+    /// ```
     pub fn resolve(&self, signal_path: &str) -> String {
         if self.full {
             return self.url.clone();
         }
         let split = self.url.find(['?', '#']).unwrap_or(self.url.len());
         let (base, suffix) = self.url.split_at(split);
-        format!("{}{signal_path}{suffix}", base.trim_end_matches('/'))
+        let path = signal_path.trim_start_matches('/');
+        format!("{}/{path}{suffix}", base.trim_end_matches('/'))
     }
 }
 
