@@ -437,7 +437,9 @@ pub enum StartError {
 impl std::fmt::Display for StartError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::HttpClient(e) => write!(f, "failed to build HTTP client: {}", e),
+            // The cause is in `source()`; repeating it here would print it
+            // once per layer in error-chain reports.
+            Self::HttpClient(_) => f.write_str("failed to build HTTP client"),
             Self::NoRuntime => write!(f, "no tokio runtime active"),
             Self::InvalidConfig(msg) => write!(f, "invalid exporter config: {}", msg),
         }
@@ -461,7 +463,7 @@ pub struct HttpClientError(reqwest::Error);
 
 impl fmt::Display for HttpClientError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Display::fmt(&self.0, f)
+        f.write_str("HTTP transport initialization failed")
     }
 }
 

@@ -1,6 +1,9 @@
 //! Public configuration for the telemetry stack and tracing layers.
 
+mod endpoint;
 mod env;
+
+pub use endpoint::OtlpEndpoint;
 
 use std::time::Duration;
 
@@ -50,15 +53,12 @@ pub struct TelemetryConfig {
     pub service_name: String,
     pub service_version: String,
     pub environment: String,
-    /// OTLP HTTP endpoint for traces (e.g. "http://jaeger:4318").
-    /// If None, trace export is disabled.
-    pub otlp_traces_endpoint: Option<String>,
-    /// OTLP HTTP endpoint for logs (e.g. "http://vector:4318").
-    /// If None, log export is disabled. Can differ from traces endpoint.
-    pub otlp_logs_endpoint: Option<String>,
-    /// OTLP HTTP endpoint for metrics (e.g. "http://vector:4318").
-    /// If None, metrics export is disabled.
-    pub otlp_metrics_endpoint: Option<String>,
+    /// OTLP/HTTP endpoint for traces. `None` disables trace export.
+    pub otlp_traces_endpoint: Option<OtlpEndpoint>,
+    /// OTLP/HTTP endpoint for logs. `None` disables log export.
+    pub otlp_logs_endpoint: Option<OtlpEndpoint>,
+    /// OTLP/HTTP endpoint for metrics. `None` disables metrics export.
+    pub otlp_metrics_endpoint: Option<OtlpEndpoint>,
     /// Whether to emit JSON-formatted logs to stderr.
     pub log_to_stderr: bool,
     /// Polling interval for USE metrics (cpu, memory) from `/proc/self/stat`.
@@ -76,9 +76,8 @@ pub struct TelemetryConfig {
     /// What to do when the export channel is full.
     /// Defaults to `BackpressureStrategy::Drop`.
     pub backpressure_strategy: BackpressureStrategy,
-    /// Custom OTel resource attributes, in addition to `service.name`,
-    /// `service.version`, and `deployment.environment.name`. An explicit
-    /// `deployment.environment.name` here overrides `environment`.
+    /// Custom OTel resource attributes. The last value for a key wins;
+    /// custom values can override generated resource attributes.
     pub resource_attributes: Vec<(String, String)>,
     /// HTTP headers sent with every OTLP request, for all three signals, such
     /// as an API key for a hosted backend. Header values are never logged.
@@ -95,14 +94,14 @@ impl TelemetryConfig {
     /// |----------|------|
     /// | `OTEL_SERVICE_NAME` | `service_name` |
     /// | `OTEL_RESOURCE_ATTRIBUTES` | `service.name`, `service.version` and `deployment.environment.name` (or `deployment.environment`) set the matching fields; other keys go to `resource_attributes` |
-    /// | `OTEL_EXPORTER_OTLP_ENDPOINT` | the endpoint of all three signals |
-    /// | `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`, `_LOGS_`, `_METRICS_` | the endpoint of one signal; must end in `/v1/traces`, `/v1/logs` or `/v1/metrics` |
+    /// | `OTEL_EXPORTER_OTLP_ENDPOINT` | the base URL for all three signals; appends their `/v1/...` paths |
+    /// | `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`, `_LOGS_`, `_METRICS_` | the full URL of one signal, used as-is |
     /// | `OTEL_EXPORTER_OTLP_HEADERS` | `otlp_headers` |
     /// | `OTEL_EXPORTER_OTLP_COMPRESSION` | `otlp_compression`: `gzip` or `none` |
     ///
-    /// Endpoints must be `http://` or `https://` URLs with a host, an
-    /// optional port and path, and no query or fragment: rolly appends the
-    /// signal path to them.
+    /// Endpoints must be `http://` or `https://` URLs with a host and no
+    /// fragment. A query is preserved, including when a signal path is
+    /// appended to a base URL.
     ///
     /// Lists use the OpenTelemetry format: `key1=value1,key2=value2`, with
     /// percent-encoded values. A signal-specific endpoint overrides the
@@ -178,8 +177,8 @@ pub struct LayerConfig {
     pub service_version: String,
     /// Deployment environment for OTLP resource attributes.
     pub environment: String,
-    /// Custom resource attributes. An explicit `deployment.environment.name`
-    /// overrides `environment`.
+    /// Custom resource attributes. The last value for a key wins;
+    /// custom values can override generated resource attributes.
     pub resource_attributes: Vec<(String, String)>,
     /// Probabilistic trace sampling rate (0.0–1.0). Defaults to 1.0.
     /// Does not affect OTLP log export.

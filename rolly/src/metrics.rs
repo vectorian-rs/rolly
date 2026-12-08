@@ -24,6 +24,7 @@ pub struct InstrumentOptions<'a> {
 impl<'a> InstrumentOptions<'a> {
     /// Set the OTLP unit metadata (for example `s` for seconds).
     /// Recorded values and histogram boundaries are not converted.
+    #[must_use]
     pub fn with_unit(mut self, unit: &'a str) -> Self {
         self.unit = unit;
         self
@@ -31,6 +32,7 @@ impl<'a> InstrumentOptions<'a> {
 
     /// Set the maximum number of distinct attribute sets for this instrument.
     /// Once full, new series are dropped, but existing series still update.
+    #[must_use]
     pub fn with_max_cardinality(mut self, limit: usize) -> Self {
         self.max_cardinality = Some(limit);
         self
