@@ -24,15 +24,13 @@ async fn init_sends_headers_and_gzip_to_a_base_endpoint_with_trailing_slash() {
         request
     });
 
-    let guard = try_init_global(TelemetryConfig {
-        service_name: "init-headers".into(),
-        otlp_traces_endpoint: Some(format!("http://{addr}/")),
-        log_to_stderr: false,
-        otlp_headers: [("x-api-key", "secret-token")].into(),
-        otlp_compression: Compression::Gzip,
-        ..TelemetryConfig::default()
-    })
-    .unwrap();
+    let mut config = TelemetryConfig::default();
+    config.service_name = "init-headers".into();
+    config.otlp_traces_endpoint = Some(format!("http://{addr}/"));
+    config.log_to_stderr = false;
+    config.otlp_headers = [("x-api-key", "secret-token")].into();
+    config.otlp_compression = Compression::Gzip;
+    let guard = try_init_global(config).unwrap();
     tracing::info_span!("gzipped-span").in_scope(|| {});
     guard.shutdown().await;
 

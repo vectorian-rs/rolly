@@ -1,12 +1,14 @@
 //! Collect registry snapshots and encode them for OTLP export.
 
 use crate::otlp_trace::{AnyValue, KeyValue};
-use crate::{metrics, otlp_layer, otlp_metrics, MetricsRegistry};
+use crate::{constants, metrics, otlp_layer, otlp_metrics, MetricsRegistry};
 
 /// Configuration for metrics export encoding.
 ///
-/// Typically constructed by the runtime crates, not by end users.
+/// Custom transports can start from [`Self::new`] and override the resource
+/// and scope metadata before calling [`collect_and_encode_registry`].
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct MetricsExportConfig {
     /// Service name, version, environment, plus any custom attributes.
     /// Converted to OTel KeyValue internally.
@@ -18,6 +20,21 @@ pub struct MetricsExportConfig {
     pub scope_name: String,
     /// Instrumentation scope version.
     pub scope_version: String,
+}
+
+impl MetricsExportConfig {
+    /// Configure encoding for `service_name`, using the crate's default
+    /// service version, environment, and instrumentation scope.
+    pub fn new(service_name: impl Into<String>) -> Self {
+        Self {
+            service_name: service_name.into(),
+            service_version: constants::defaults::SERVICE_VERSION.into(),
+            environment: constants::defaults::ENVIRONMENT.into(),
+            resource_attributes: Vec::new(),
+            scope_name: constants::scope::DEFAULT_NAME.into(),
+            scope_version: constants::scope::DEFAULT_VERSION.into(),
+        }
+    }
 }
 
 /// Collect current metric snapshots and encode as OTLP protobuf.

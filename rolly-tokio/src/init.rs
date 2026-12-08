@@ -139,17 +139,15 @@ pub fn try_init_global_with_limits(
         None => Arc::new(NullSink),
     };
 
-    let layer_config = LayerConfig {
-        log_to_stderr: config.log_to_stderr,
-        export_traces,
-        export_logs,
-        service_name: config.service_name.clone(),
-        service_version: config.service_version.clone(),
-        environment: config.environment.clone(),
-        resource_attributes: config.resource_attributes.clone(),
-        sampling_rate: config.sampling_rate.unwrap_or(1.0),
-        ..LayerConfig::default()
-    };
+    let mut layer_config = LayerConfig::default();
+    layer_config.log_to_stderr = config.log_to_stderr;
+    layer_config.export_traces = export_traces;
+    layer_config.export_logs = export_logs;
+    layer_config.service_name = config.service_name.clone();
+    layer_config.service_version = config.service_version.clone();
+    layer_config.environment = config.environment.clone();
+    layer_config.resource_attributes = config.resource_attributes.clone();
+    layer_config.sampling_rate = config.sampling_rate.unwrap_or(1.0);
 
     let layer = rolly::build_layer(&layer_config, sink.clone());
 
