@@ -1,9 +1,5 @@
 //! Shutdown and flush reliability tests.
 
-// Build configs from `Default` and assign fields, as downstream code must once
-// they are `#[non_exhaustive]` (#71); until then clippy prefers literals.
-#![allow(clippy::field_reassign_with_default)]
-
 mod common;
 
 use std::sync::atomic::{AtomicUsize, Ordering};

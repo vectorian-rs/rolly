@@ -50,14 +50,40 @@ use self::fs::{
 };
 use self::record::{count_items, read_records, HEADER_LEN};
 
-/// Signal directory names. A signal is identified by its index here.
-pub const SIGNALS: [&str; 3] = ["traces", "logs", "metrics"];
-/// Index of traces in [`SIGNALS`].
-pub const TRACES: usize = 0;
-/// Index of logs in [`SIGNALS`].
-pub const LOGS: usize = 1;
-/// Index of metrics in [`SIGNALS`].
-pub const METRICS: usize = 2;
+/// The telemetry signal a spooled record belongs to.
+///
+/// Ordered as declared: traces, logs, metrics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[non_exhaustive]
+pub enum Signal {
+    /// Trace spans.
+    Traces,
+    /// Log records.
+    Logs,
+    /// Metric data.
+    Metrics,
+}
+
+impl Signal {
+    /// Every signal, in order. New signals may be added; iterate over this
+    /// instead of listing the variants, so a drain covers all of them.
+    pub const ALL: &'static [Signal] = &SIGNALS;
+
+    /// The lowercase name of this signal's directory in the spool.
+    pub const fn directory_name(self) -> &'static str {
+        match self {
+            Self::Traces => "traces",
+            Self::Logs => "logs",
+            Self::Metrics => "metrics",
+        }
+    }
+
+    const fn index(self) -> usize {
+        self as usize
+    }
+}
+
+const SIGNALS: [Signal; 3] = [Signal::Traces, Signal::Logs, Signal::Metrics];
 
 /// An active segment is closed once it reaches this size, or an eighth of
 /// `max_bytes` if smaller, so a full spool deletes little at a time.
@@ -71,7 +97,17 @@ const DEFAULT_MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 // ── Public types ────────────────────────────────────────────────────────
 
 /// Where the spool lives and how much it may keep.
+///
+/// Start with [`Self::new`] and override the byte or age limits if needed.
+///
+/// Struct literals, even with struct update syntax, do not compile
+/// outside this crate:
+///
+/// ```compile_fail,E0639
+/// let config = rolly::spool::SpoolConfig { max_bytes: 1, ..rolly::spool::SpoolConfig::new("spool") };
+/// ```
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct SpoolConfig {
     /// Spool directory. Created if missing, as are its signal directories.
     ///
@@ -135,8 +171,8 @@ impl AddAssign for Discards {
 /// Consecutive records of one segment, as returned by [`Spool::read`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Chunk {
-    /// Index into [`SIGNALS`].
-    pub signal: usize,
+    /// The signal these records belong to.
+    pub signal: Signal,
     /// The record payloads in write order, concatenated. Concatenated OTLP
     /// export requests of one signal form one valid request.
     pub body: Vec<u8>,
@@ -156,7 +192,7 @@ pub struct Chunk {
 /// Index entry for one segment file. Its seq is the map key.
 #[derive(Debug, Clone, Copy)]
 struct SegmentInfo {
-    signal: usize,
+    signal: Signal,
     /// File size.
     bytes: u64,
     /// Items in complete, intact records not consumed yet.
@@ -178,17 +214,17 @@ struct Active {
 /// A size- and age-bounded on-disk queue of encoded telemetry records.
 ///
 /// ```no_run
-/// use rolly::spool::{Spool, SpoolConfig, TRACES};
-/// # fn send(_signal: usize, _record: &[u8]) -> std::io::Result<()> { Ok(()) }
+/// use rolly::spool::{Signal, Spool, SpoolConfig};
+/// # fn send(_signal: Signal, _record: &[u8]) -> std::io::Result<()> { Ok(()) }
 /// # fn main() -> std::io::Result<()> {
 /// # let request: Vec<u8> = Vec::new();
 /// let mut spool = Spool::open(SpoolConfig::new("/var/spool/my-service"))?;
 ///
 /// // Collector unreachable: keep the export request, which holds one item.
-/// let _discards = spool.append(TRACES, &request, 1)?;
+/// let _discards = spool.append(Signal::Traces, &request, 1)?;
 ///
 /// // Collector back: replay oldest first, in requests of up to 1 MiB.
-/// while let (Some(chunk), _discards) = spool.read(TRACES, 1024 * 1024)? {
+/// while let (Some(chunk), _discards) = spool.read(Signal::Traces, 1024 * 1024)? {
 ///     send(chunk.signal, &chunk.body)?;
 ///     spool.consume(&chunk)?;
 /// }
@@ -239,8 +275,8 @@ impl Spool {
         let mut skipped = 0;
         // Highest seq of any segment file, so new segments never reuse a name.
         let mut last_seq = None;
-        for (signal, name) in SIGNALS.iter().enumerate() {
-            let dir = config.dir.join(name);
+        for signal in SIGNALS {
+            let dir = config.dir.join(signal.directory_name());
             ensure_private_dir(&dir)?;
             for entry in std_fs::read_dir(&dir)?.flatten() {
                 if let Some((seq, active)) = parse_segment_name(&entry.file_name()) {
@@ -284,20 +320,13 @@ impl Spool {
         Ok(spool)
     }
 
-    /// Append one record of `items` items for `signal` (an index into
-    /// [`SIGNALS`]).
+    /// Append one record of `items` items for `signal`.
     ///
     /// Deletes expired segments, then the oldest segments of any signal until
     /// the record fits in `max_bytes`, and reports what that discarded. A
     /// record that can never fit is discarded (`oversized`) without touching
     /// disk.
-    pub fn append(&mut self, signal: usize, record: &[u8], items: u32) -> io::Result<Discards> {
-        if signal >= SIGNALS.len() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("unknown spool signal {signal}"),
-            ));
-        }
+    pub fn append(&mut self, signal: Signal, record: &[u8], items: u32) -> io::Result<Discards> {
         let mut discards = Discards::default();
         let framed = (HEADER_LEN + record.len()) as u64;
         if framed > self.config.max_bytes || u32::try_from(record.len()).is_err() {
@@ -316,7 +345,7 @@ impl Spool {
         }
 
         self.rotate_if_due(signal)?;
-        if self.active[signal].is_none() {
+        if self.active[signal.index()].is_none() {
             self.open_active(signal)?;
         }
         self.write_record(signal, record, items)?;
@@ -339,7 +368,7 @@ impl Spool {
     /// caller holds them.
     pub fn read(
         &mut self,
-        signal: usize,
+        signal: Signal,
         max_bytes: usize,
     ) -> io::Result<(Option<Chunk>, Discards)> {
         let mut discards = self.expire()?;
@@ -404,7 +433,7 @@ impl Spool {
     }
 
     /// True when `signal` has records waiting to be read.
-    pub fn has_data(&self, signal: usize) -> bool {
+    pub fn has_data(&self, signal: Signal) -> bool {
         self.oldest(signal).is_some()
     }
 
@@ -445,7 +474,7 @@ impl Spool {
     /// (crash recovery) and an empty one is deleted. Returns false for one
     /// that cannot be inspected or closed, which is left alone and not
     /// indexed.
-    fn recover(&mut self, seq: u64, signal: usize, active: bool) -> bool {
+    fn recover(&mut self, seq: u64, signal: Signal, active: bool) -> bool {
         let ext = if active { ACTIVE } else { CLOSED };
         let mut path = segment_path(&self.config.dir, signal, seq, ext);
         let Ok(meta) = std_fs::metadata(&path) else {
@@ -478,18 +507,20 @@ impl Spool {
     }
 
     /// The oldest segment of `signal`.
-    fn oldest(&self, signal: usize) -> Option<(u64, SegmentInfo)> {
+    fn oldest(&self, signal: Signal) -> Option<(u64, SegmentInfo)> {
         let mut segments = self.segments.iter();
         let (&seq, &info) = segments.find(|(_, info)| info.signal == signal)?;
         Some((seq, info))
     }
 
-    fn is_active(&self, seq: u64, signal: usize) -> bool {
-        self.active[signal].as_ref().is_some_and(|a| a.seq == seq)
+    fn is_active(&self, seq: u64, signal: Signal) -> bool {
+        self.active[signal.index()]
+            .as_ref()
+            .is_some_and(|a| a.seq == seq)
     }
 
     /// Start a new active segment for `signal`.
-    fn open_active(&mut self, signal: usize) -> io::Result<()> {
+    fn open_active(&mut self, signal: Signal) -> io::Result<()> {
         let seq = self.next_seq;
         self.next_seq = seq.checked_add(1).ok_or_else(seq_exhausted)?;
         let path = segment_path(&self.config.dir, signal, seq, ACTIVE);
@@ -510,7 +541,7 @@ impl Spool {
             modified: SystemTime::now(),
         };
         self.segments.insert(seq, info);
-        self.active[signal] = Some(Active {
+        self.active[signal.index()] = Some(Active {
             seq,
             file,
             opened: Instant::now(),
@@ -518,8 +549,8 @@ impl Spool {
         Ok(())
     }
 
-    fn rotate_if_due(&mut self, signal: usize) -> io::Result<()> {
-        let Some(active) = &self.active[signal] else {
+    fn rotate_if_due(&mut self, signal: Signal) -> io::Result<()> {
+        let Some(active) = &self.active[signal.index()] else {
             return Ok(());
         };
         let bytes = self.segments.get(&active.seq).map_or(0, |info| info.bytes);
@@ -530,8 +561,8 @@ impl Spool {
     }
 
     /// Close the active segment of `signal` (rename `.tmp` to `.seg`).
-    fn close_active(&mut self, signal: usize) -> io::Result<()> {
-        let Some(active) = self.active[signal].take() else {
+    fn close_active(&mut self, signal: Signal) -> io::Result<()> {
+        let Some(active) = self.active[signal.index()].take() else {
             return Ok(());
         };
         drop(active.file);
@@ -541,8 +572,8 @@ impl Spool {
     }
 
     /// Write one framed record to the active segment of `signal`.
-    fn write_record(&mut self, signal: usize, record: &[u8], items: u32) -> io::Result<()> {
-        let Some(active) = self.active[signal].as_mut() else {
+    fn write_record(&mut self, signal: Signal, record: &[u8], items: u32) -> io::Result<()> {
+        let Some(active) = self.active[signal.index()].as_mut() else {
             return Err(io::Error::other("spool lost track of its active segment"));
         };
         let Some(info) = self.segments.get_mut(&active.seq) else {
@@ -562,7 +593,7 @@ impl Spool {
     fn forget(&mut self, seq: u64) -> Option<(SegmentInfo, PathBuf)> {
         let info = self.segments.remove(&seq)?;
         self.bytes -= info.bytes;
-        let was_active = self.active[info.signal]
+        let was_active = self.active[info.signal.index()]
             .take_if(|active| active.seq == seq)
             .is_some();
         let ext = if was_active { ACTIVE } else { CLOSED };

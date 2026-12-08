@@ -142,6 +142,7 @@ fn exporter_config_with_batch_settings() {
         flush_interval: Duration::from_millis(500),
         max_concurrent_exports: 2,
         backpressure_strategy: BackpressureStrategy::Drop,
+        ..ExporterConfig::default()
     };
     assert_eq!(config.batch_size, 100);
     assert_eq!(config.flush_interval, Duration::from_millis(500));
@@ -188,6 +189,7 @@ async fn exporter_batches_traces_up_to_batch_size() {
         flush_interval: Duration::from_secs(60),
         max_concurrent_exports: 4,
         backpressure_strategy: BackpressureStrategy::Drop,
+        ..ExporterConfig::default()
     };
     let exporter = Exporter::start(config).unwrap();
 
@@ -244,6 +246,7 @@ async fn exporter_flushes_on_interval() {
         flush_interval: Duration::from_millis(200), // short interval
         max_concurrent_exports: 4,
         backpressure_strategy: BackpressureStrategy::Drop,
+        ..ExporterConfig::default()
     };
     let exporter = Exporter::start(config).unwrap();
 
@@ -300,6 +303,7 @@ async fn exporter_batches_traces_and_logs_independently() {
         flush_interval: Duration::from_secs(60),
         max_concurrent_exports: 4,
         backpressure_strategy: BackpressureStrategy::Drop,
+        ..ExporterConfig::default()
     };
     let exporter = Exporter::start(config).unwrap();
 
@@ -378,6 +382,7 @@ async fn exporter_sends_concurrently_not_sequentially() {
         flush_interval: Duration::from_secs(60),
         max_concurrent_exports: 8,
         backpressure_strategy: BackpressureStrategy::Drop,
+        ..ExporterConfig::default()
     };
     let exporter = Exporter::start(config).unwrap();
 
@@ -441,6 +446,7 @@ async fn exporter_limits_concurrent_exports() {
         flush_interval: Duration::from_secs(60),
         max_concurrent_exports: max_exports,
         backpressure_strategy: BackpressureStrategy::Drop,
+        ..ExporterConfig::default()
     };
     let exporter = Exporter::start(config).unwrap();
 
@@ -457,4 +463,67 @@ async fn exporter_limits_concurrent_exports() {
     );
 
     exporter.shutdown().await;
+}
+
+#[tokio::test]
+async fn exporter_sends_configured_headers_with_gzip_bodies_for_every_signal() {
+    use crate::test_http::{collector, gunzip, header};
+    use std::sync::atomic::Ordering;
+
+    let mut collector = collector("503 Service Unavailable").await;
+    collector.up.store(true, Ordering::SeqCst);
+    let base = &collector.base;
+    let exporter = Exporter::start(ExporterConfig {
+        metrics_url: Some(format!("{base}/v1/metrics")),
+        headers: [("x-honeycomb-team", "secret-token")].into(),
+        compression: Compression::Gzip,
+        ..test_config(
+            Some(format!("{base}/v1/traces")),
+            Some(format!("{base}/v1/logs")),
+        )
+    })
+    .unwrap();
+
+    exporter.send_traces(vec![1; 8]);
+    exporter.send_logs(vec![2; 8]);
+    exporter.send_metrics(vec![3; 8]);
+    exporter.flush().await;
+    exporter.shutdown().await;
+
+    let mut bodies = std::collections::BTreeMap::new();
+    while let Ok((path, body)) = collector.delivered.try_recv() {
+        bodies.insert(path, gunzip(&body));
+    }
+    assert_eq!(
+        bodies,
+        [
+            ("/v1/logs".to_string(), vec![2; 8]),
+            ("/v1/metrics".to_string(), vec![3; 8]),
+            ("/v1/traces".to_string(), vec![1; 8]),
+        ]
+        .into()
+    );
+    let mut requests = 0;
+    while let Ok((path, headers)) = collector.headers.try_recv() {
+        requests += 1;
+        assert_eq!(
+            header(&headers, "x-honeycomb-team"),
+            Some("secret-token"),
+            "{path}"
+        );
+        assert_eq!(header(&headers, "content-encoding"), Some("gzip"), "{path}");
+    }
+    assert_eq!(requests, 3);
+}
+
+#[tokio::test]
+async fn invalid_headers_fail_start_without_echoing_values() {
+    let result = Exporter::start(ExporterConfig {
+        headers: [("x-api-key", "secret\ntoken")].into(),
+        ..test_config(Some("http://127.0.0.1:1/v1/traces".into()), None)
+    });
+    let Err(error @ StartError::InvalidConfig(_)) = result else {
+        panic!("expected InvalidConfig");
+    };
+    assert!(!error.to_string().contains("secret"), "{error}");
 }
