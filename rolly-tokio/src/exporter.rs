@@ -47,8 +47,8 @@ pub struct ExporterConfig {
     /// `Transfer-Encoding`; values cannot contain control characters. Values
     /// are never logged.
     pub headers: Vec<(String, String)>,
-    /// Compression for request bodies, applied once per request, before its
-    /// export deadline starts. Spooled data is stored uncompressed.
+    /// Compression for request bodies, applied once per request, within its
+    /// export deadline. Spooled data is stored uncompressed.
     pub compression: Compression,
 }
 
@@ -108,7 +108,8 @@ pub struct ExporterLimits {
     /// Maximum size of each full cumulative snapshot. At most one is pending
     /// and one is in flight, with a separate budget from ordinary payloads.
     pub max_metrics_snapshot_bytes: usize,
-    /// Maximum time spent on one export, including all attempts and delays.
+    /// Maximum time spent on one export, including compression, all attempts
+    /// and delays.
     pub export_timeout: Duration,
     /// Opt-in disk spool. Batches that fail because the collector looks
     /// unavailable or does not answer are kept on disk, within a size and age

@@ -82,7 +82,7 @@ OTEL_EXPORTER_OTLP_COMPRESSION=gzip \
 ./my-service
 ```
 
-Without an endpoint variable, export stays off. Signal-specific endpoints must end in `/v1/traces`, `/v1/logs` or `/v1/metrics`. Invalid values, protocols other than `http/protobuf`, signal-specific headers and compression, and timeout variables are ignored with a warning on stderr. `TokioExporter` and standalone metrics take the same settings as `ExporterConfig::headers`/`compression` and `MetricsConfig::headers`/`compression`.
+Without an endpoint variable, export stays off. Endpoints must be `http://` or `https://` URLs with a host and no query or fragment, and the path of a signal-specific endpoint must end in `/v1/traces`, `/v1/logs` or `/v1/metrics`. Invalid values, protocols other than `http/protobuf`, signal-specific headers and compression, and timeout variables are ignored with a warning on stderr. `TokioExporter` and standalone metrics take the same settings as `ExporterConfig::headers`/`compression` and `MetricsConfig::headers`/`compression`.
 
 ## Composable Setup (no global subscriber)
 
@@ -212,7 +212,7 @@ Traces, logs, and caller-supplied metrics share one 8 MiB memory budget covering
 
 Built-in periodic metrics use a separate budget: at most one snapshot in flight and the newest pending snapshot, up to 4 MiB each. Replaced snapshots can lose intermediate gauge values and exemplars, but later cumulative counts include earlier observations. An oversized snapshot is dropped with a one-time warning, without replacing a valid pending snapshot.
 
-Each upload has a 10-second deadline covering retries, server-directed delays, and the response. Only HTTP 429, 502, 503 and 504, refused connections, and connections closed before a response are retried, with jittered backoff and `Retry-After` honored; a retry that would not fit the deadline is not attempted. Other statuses (including 204, 401 and 500), redirects, TLS failures and invalid URLs are not retried. A retry after a dropped connection can duplicate data, so delivery is at-least-once at best.
+Each upload has a 10-second deadline covering compression, retries, server-directed delays, and the response. Only HTTP 429, 502, 503 and 504, refused connections, and connections closed before a response are retried, with jittered backoff and `Retry-After` honored; a retry that would not fit the deadline is not attempted. Other statuses (including 204, 401 and 500), redirects, TLS failures and invalid URLs are not retried. A retry after a dropped connection can duplicate data, so delivery is at-least-once at best.
 
 An HTTP 200 is read as an OTLP acknowledgment. Partial rejections and warnings are reported but not retried, and a malformed, truncated or oversized acknowledgment is reported as unconfirmed delivery rather than success. Reports go to stderr without URLs, credentials or collector-provided text. Set custom budgets or deadline via `TokioExporter::start_with_limits`, `try_init_global_with_limits`, or `MetricsConfig::limits`.
 

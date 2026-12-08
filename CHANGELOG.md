@@ -14,8 +14,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `rolly::spool`: a size- and age-bounded on-disk segment store for the runtime crates.
 - `rolly::add_dropped_total` adds to the drop counter in one step.
 - OTLP request headers, for backends that authenticate with one: `TelemetryConfig::otlp_headers`, `ExporterConfig::headers` and `MetricsConfig::headers`. Headers are validated when the exporter starts, marked sensitive in the HTTP client, and their values are left out of every log line and of the configs' `Debug` output.
-- Gzip request compression: `rolly::Compression`, set with `TelemetryConfig::otlp_compression`, `ExporterConfig::compression` or `MetricsConfig::compression`. Each request is compressed once, on Tokio's blocking pool, and retries resend the same bytes. Spooled data is stored uncompressed. Off by default.
-- `TelemetryConfig::from_env()` reads `OTEL_SERVICE_NAME`, `OTEL_RESOURCE_ATTRIBUTES`, `OTEL_EXPORTER_OTLP_ENDPOINT` and its signal-specific variants, `OTEL_EXPORTER_OTLP_HEADERS` and `OTEL_EXPORTER_OTLP_COMPRESSION`. Invalid or unsupported variables are ignored with a warning that never includes a header value.
+- Gzip request compression: `rolly::Compression`, set with `TelemetryConfig::otlp_compression`, `ExporterConfig::compression` or `MetricsConfig::compression`. Each request is compressed once, on Tokio's blocking pool and within its export deadline, and retries resend the same bytes. Spooled data is stored uncompressed. Off by default.
+- `TelemetryConfig::from_env()` reads `OTEL_SERVICE_NAME`, `OTEL_RESOURCE_ATTRIBUTES`, `OTEL_EXPORTER_OTLP_ENDPOINT` and its signal-specific variants, `OTEL_EXPORTER_OTLP_HEADERS` and `OTEL_EXPORTER_OTLP_COMPRESSION`. Endpoints must be http(s) URLs with a host and no query or fragment, and a signal-specific endpoint's path must end in `/v1/<signal>`. Invalid or unsupported variables are ignored with a warning that never includes a header value or a URL.
 
 ### Changed
 - Requires Rust 1.99.1 or newer, declared as the workspace `rust-version`. Development and CI use the pinned 1.99.1 toolchain.

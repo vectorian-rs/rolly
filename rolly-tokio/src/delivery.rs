@@ -176,8 +176,9 @@ fn gzip_now(data: &[u8]) -> Bytes {
 /// returns the time before which the server asked not to try again, from
 /// its last failed response, if it asked, at most an hour after it.
 ///
-/// The body is compressed once, before the deadline starts, and every
-/// attempt sends the same compressed bytes.
+/// The body is compressed once, within the deadline, and every attempt
+/// sends the same compressed bytes. If compression uses up the deadline, no
+/// request is sent and the outcome is [`Outcome::Deadline`].
 pub(crate) async fn upload(
     client: &reqwest::Client,
     url: &str,
@@ -186,12 +187,12 @@ pub(crate) async fn upload(
     deadline: Duration,
 ) -> (Outcome, Option<Instant>) {
     let gzip = compression == Compression::Gzip;
-    let data = if gzip { self::gzip(data).await } else { data };
     let start = Instant::now();
+    let data = if gzip { self::gzip(data).await } else { data };
     // After a 200, running out of time leaves delivery unconfirmed.
     let mut answered = false;
     let mut retry_at = None;
-    let result = timeout(deadline, async {
+    let result = timeout(deadline.saturating_sub(start.elapsed()), async {
         let mut backoffs = BACKOFF.into_iter();
         loop {
             let mut request = client
