@@ -11,8 +11,8 @@ categories = ["development-tools::debugging", "development-tools::profiling"]
 readme = "../README.md"
 exclude = [".agent-prompts/", ".claude/", "docs/prds/", "docker-compose.e2e.yaml", "mise.toml"]
 
-[lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
+[lints]
+workspace = true
 
 [features]
 default = []
