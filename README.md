@@ -2,7 +2,7 @@
 
 Lightweight Rust observability. Hand-rolled OTLP protobuf over HTTP, built on [tracing](https://docs.rs/tracing).
 
-No `opentelemetry`, `tonic`, or `prost`.
+7 direct dependencies. No `opentelemetry`, `tonic`, or `prost`.
 
 ## Crates
 
@@ -25,79 +25,155 @@ tracing = "0.1"
 ```
 
 ```rust
-# #[tokio::main]
-# async fn main() -> Result<(), Box<dyn std::error::Error>> {
-use rolly_tokio::{try_init_global, OtlpEndpoint, TelemetryConfig};
+use rolly_tokio::{init, OtlpEndpoint, TelemetryConfig};
 use std::time::Duration;
 
-let mut config = TelemetryConfig::default();
-config.service_name = "my-service".into();
-config.service_version = env!("CARGO_PKG_VERSION").into();
-config.environment = "prod".into();
-config.otlp_traces_endpoint = Some(OtlpEndpoint::try_base("http://collector:4318")?);
-config.otlp_logs_endpoint = Some(OtlpEndpoint::try_base("http://collector:4318")?);
-config.otlp_metrics_endpoint = Some(OtlpEndpoint::try_base("http://collector:4318")?);
-config.use_metrics_interval = Some(Duration::from_secs(30));
-let guard = try_init_global(config)?;
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut config = TelemetryConfig::default();
+    config.service_name = "my-service".into();
+    config.service_version = env!("CARGO_PKG_VERSION").into();
+    config.environment = "prod".into();
+    // A base URL: rolly appends /v1/traces, /v1/logs and /v1/metrics.
+    let collector = OtlpEndpoint::try_base("http://collector:4318")?;
+    config.otlp_traces_endpoint = Some(collector.clone());
+    config.otlp_logs_endpoint = Some(collector.clone());
+    config.otlp_metrics_endpoint = Some(collector);
+    config.use_metrics_interval = Some(Duration::from_secs(30));
 
-// Enabled signals are exported as OTLP/HTTP Protobuf.
-tracing::info_span!("process_job", job_id = 42).in_scope(|| {
-    tracing::info!("job completed");
-});
+    // Checks every endpoint before installing anything; see below.
+    let guard = init(config).await?;
 
-// Wait for pending export attempts before the Tokio runtime exits.
-guard.shutdown().await;
+    // Enabled signals are exported as OTLP/HTTP Protobuf.
+    tracing::info_span!("process_job", job_id = 42).in_scope(|| {
+        tracing::info!("job completed");
+    });
+
+    // Wait for pending export attempts before the Tokio runtime exits.
+    guard.shutdown().await;
+    Ok(())
+}
+```
+
+Call `guard.shutdown().await` while the Tokio runtime is still running. Inside Tokio, dropping the guard only schedules a best-effort drain; runtime teardown can cancel it. Outside Tokio, dropping the guard waits up to the configured shutdown deadline.
+
+### How configuration works
+
+Configuring rolly is two steps:
+
+1. Build a `TelemetryConfig`. Start from `TelemetryConfig::default()` and assign the fields you need.
+2. Pass it to `init(config).await`.
+
+`TelemetryConfig` is the only input. rolly never reads environment variables or config files; load settings from wherever your application keeps them and assign them to the config (see [Loading settings from environment variables](#loading-settings-from-environment-variables)).
+
+The config says where each signal goes:
+
+| Field | Value |
+|---|---|
+| `otlp_traces_endpoint`, `otlp_logs_endpoint`, `otlp_metrics_endpoint` | `Some(OtlpEndpoint::base(url))`: rolly appends `/v1/traces`, `/v1/logs` or `/v1/metrics` to the URL's path, before any query. `Some(OtlpEndpoint::full(url))`: the complete URL, used as-is. `None`: the signal is not exported. |
+| `otlp_headers` | HTTP headers sent with every request, such as an API key. |
+| `otlp_compression` | `Compression::Gzip` or `Compression::None` (default). |
+| `limits` | Startup timeout, memory budgets, export deadline and the opt-in disk spool. |
+
+`init` returns an error, and installs nothing, if the configuration is invalid (including an endpoint that is not an absolute `http://` or `https://` URL), a global tracing subscriber is already set, or a configured endpoint fails its startup checks:
+
+1. The host name resolves (DNS).
+2. A TCP connection opens, and for `https`, the TLS handshake completes.
+3. An empty OTLP export, sent with your headers and compression, is answered with HTTP 2xx. This proves that the path, the credentials and the protocol are right; an empty export adds no data.
+
+Network failures and HTTP 429, 502, 503 and 504 are retried with backoff until `config.limits.startup_timeout` (default 10 seconds), so a collector that starts a moment after your service is still found. Other statuses, such as 401 or 404, fail at once. The error names the signal and the failed check, never the URL:
+
+```rust
+# #[tokio::main]
+# async fn main() -> Result<(), Box<dyn std::error::Error>> {
+# let config = rolly_tokio::TelemetryConfig::default();
+use rolly_tokio::{init, InitError, StartError};
+
+match init(config).await {
+    Ok(guard) => {
+        // Run your application, then drain before stopping Tokio.
+        guard.shutdown().await;
+    }
+    Err(InitError::Exporter(StartError::Unreachable(error))) => {
+        // e.g. "logs endpoint: answered an empty OTLP export with HTTP 401"
+        eprintln!("telemetry disabled: {error}");
+    }
+    Err(error) => eprintln!("telemetry disabled: {error}"),
+}
 # Ok(())
 # }
 ```
 
-Your application owns configuration loading. If you use a config file, parse it in your application and copy its telemetry settings into `TelemetryConfig`. Initialization uses the config you pass. Set any endpoint to `None` to disable that signal. Invalid endpoint URLs fail initialization rather than discarding telemetry later. Call `guard.shutdown().await` while the Tokio runtime is still running. Inside Tokio, dropping the guard only schedules a best-effort drain; runtime teardown can cancel it. Outside Tokio, dropping the guard waits up to the configured shutdown deadline.
-
 Config structs are `#[non_exhaustive]`. When migrating from a struct literal (even one with `..Default::default()`), start with the config's default or constructor, then set the public fields you need. Use `SpoolConfig::new(dir)` for a disk spool or `MetricsExportConfig::new(service_name)` if you encode metrics in a custom transport.
 
-### Hosted backends, compression and environment variables
+### Hosted backends and compression
 
-Backends that authenticate with a header, such as an API key, take it in `otlp_headers`, an `OtlpHeaders` built from `(name, value)` pairs; it is sent with every request for all three signals. Header values never appear in logs or in the configs' `Debug` output. `Compression::Gzip` gzips request bodies:
+Backends that authenticate with a header, such as an API key, take it in `otlp_headers`, an `OtlpHeaders` built from `(name, value)` pairs; it is sent with every request for all three signals, including the startup checks. Header values never appear in logs or in the configs' `Debug` output. `Compression::Gzip` gzips request bodies:
 
 ```rust
 # #[tokio::main]
 # async fn main() -> Result<(), Box<dyn std::error::Error>> {
 # let api_key = "my-test-key";
-use rolly_tokio::{try_init_global, Compression, OtlpEndpoint, TelemetryConfig};
+use rolly_tokio::{init, Compression, OtlpEndpoint, TelemetryConfig};
 
 let mut config = TelemetryConfig::default();
 config.service_name = "my-service".into();
 config.otlp_traces_endpoint = Some(OtlpEndpoint::try_base("https://api.honeycomb.io")?);
 config.otlp_headers = [("x-honeycomb-team", api_key)].into();
 config.otlp_compression = Compression::Gzip;
-let guard = try_init_global(config)?;
+let guard = init(config).await?;
 // Run your service, then drain before stopping Tokio.
 guard.shutdown().await;
 # Ok(())
 # }
 ```
 
-`TelemetryConfig::from_env()` starts from the defaults and reads the standard OpenTelemetry variables: `OTEL_SERVICE_NAME`, `OTEL_RESOURCE_ATTRIBUTES`, `OTEL_EXPORTER_OTLP_ENDPOINT` and its `_TRACES_`, `_LOGS_` and `_METRICS_` variants, `OTEL_EXPORTER_OTLP_HEADERS`, and `OTEL_EXPORTER_OTLP_COMPRESSION`. Assign fields after `from_env()` to override environment settings:
+`TokioExporter` and standalone metrics take the same settings as `ExporterConfig::headers`/`compression` and `MetricsConfig::headers`/`compression`.
+
+### Loading settings from environment variables
+
+rolly has no environment-variable support of its own: your application reads the variables it wants and assigns them. This reads the standard OpenTelemetry variables:
 
 ```rust,ignore
-use rolly_tokio::{init_global_once, TelemetryConfig};
+use rolly_tokio::{Compression, OtlpEndpoint, TelemetryConfig};
 
-let mut config = TelemetryConfig::from_env();
-config.service_version = env!("CARGO_PKG_VERSION").into();
-let guard = init_global_once(config);
-// Run your service, then drain before stopping Tokio.
-guard.shutdown().await;
+fn config_from_env() -> TelemetryConfig {
+    let var = |name: &str| std::env::var(name).ok().filter(|v| !v.trim().is_empty());
+    let mut config = TelemetryConfig::default();
+    if let Some(name) = var("OTEL_SERVICE_NAME") {
+        config.service_name = name;
+    }
+    // A base URL for every signal.
+    if let Some(url) = var("OTEL_EXPORTER_OTLP_ENDPOINT") {
+        let endpoint = OtlpEndpoint::base(url);
+        config.otlp_traces_endpoint = Some(endpoint.clone());
+        config.otlp_logs_endpoint = Some(endpoint.clone());
+        config.otlp_metrics_endpoint = Some(endpoint);
+    }
+    // A complete URL for one signal, used as-is.
+    if let Some(url) = var("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT") {
+        config.otlp_traces_endpoint = Some(OtlpEndpoint::full(url));
+    }
+    // `key=value` pairs separated by commas.
+    if let Some(list) = var("OTEL_EXPORTER_OTLP_HEADERS") {
+        config.otlp_headers = list
+            .split(',')
+            .filter_map(|pair| pair.split_once('='))
+            .map(|(key, value)| (key.trim(), value.trim()))
+            .collect();
+    }
+    if var("OTEL_EXPORTER_OTLP_COMPRESSION").as_deref() == Some("gzip") {
+        config.otlp_compression = Compression::Gzip;
+    }
+    config
+}
+
+let mut config = config_from_env();
+config.service_version = env!("CARGO_PKG_VERSION").into(); // code can still override
+let guard = rolly_tokio::init(config).await?;
 ```
 
-```sh
-OTEL_SERVICE_NAME=checkout \
-OTEL_EXPORTER_OTLP_ENDPOINT=https://otlp.example.com \
-OTEL_EXPORTER_OTLP_HEADERS="authorization=Bearer%20$TOKEN" \
-OTEL_EXPORTER_OTLP_COMPRESSION=gzip \
-./my-service
-```
-
-Without an endpoint variable, export stays off. `OTEL_EXPORTER_OTLP_ENDPOINT` is a base URL: rolly appends `/v1/traces`, `/v1/logs`, or `/v1/metrics` to its path. A signal-specific variable is a complete URL used as-is, including a custom path or query; it overrides the generic URL for that signal. A full HTTP URL without a path sends to `/`. URLs must have an `http://` or `https://` scheme and a host; fragments are not accepted. Programmatic config uses the same distinction: `Some(OtlpEndpoint::try_base(base_url)?)` for a base or `Some(OtlpEndpoint::try_full(url)?)` for a complete URL. Invalid values, protocols other than `http/protobuf`, signal-specific headers and compression, and timeout variables are ignored with a warning on stderr. `TokioExporter` and standalone metrics take the same settings as `ExporterConfig::headers`/`compression` and `MetricsConfig::headers`/`compression`.
+[`rolly-tokio/examples/config_from_env.rs`](rolly-tokio/examples/config_from_env.rs) is a complete version that also handles `OTEL_RESOURCE_ATTRIBUTES` and the logs and metrics endpoints. The OpenTelemetry spec percent-encodes list values; decode them if yours use it. The same pattern works for a config file or command-line flags: read your settings, assign the fields, call `init`.
 
 ## Composable Setup (no global subscriber)
 
@@ -113,7 +189,8 @@ use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
 let mut exporter_config = ExporterConfig::default();
 exporter_config.traces_url = Some("http://collector:4318/v1/traces".into());
-let exporter = TokioExporter::start(exporter_config)?;
+// Checks the endpoint first, as `init` does.
+let exporter = TokioExporter::start(exporter_config).await?;
 
 let guard = TelemetryGuard::from(exporter.clone());
 let sink: Arc<dyn TelemetrySink> = Arc::new(exporter.clone());
@@ -224,7 +301,8 @@ let latency = registry.histogram_with_unit(
 let mut config = MetricsConfig::default(); // exports every 60s
 config.service_name = "my-service".into();
 config.resource_attributes = vec![("service.instance.id".into(), instance_id)];
-let guard = start_metrics("http://localhost:4318/v1/metrics", registry, config)?;
+// Checks the endpoint first, as `init` does.
+let guard = start_metrics("http://localhost:4318/v1/metrics", registry, config).await?;
 latency.observe(0.042, &[("method", "GET")]);
 // On shutdown, collect once more and wait for pending export attempts:
 guard.shutdown().await;
@@ -244,22 +322,21 @@ Built-in periodic metrics use a separate budget: at most one snapshot in flight 
 
 Each upload has a 10-second deadline covering compression, retries, server-directed delays, and the response. Only HTTP 429, 502, 503 and 504, refused connections, and connections closed before a response are retried, with jittered backoff and `Retry-After` honored; a retry that would not fit the deadline is not attempted. Other statuses (including 204, 401 and 500), redirects, TLS failures and invalid URLs are not retried. A retry after a dropped connection can duplicate data, so delivery is at-least-once at best.
 
-An HTTP 200 is read as an OTLP acknowledgment. Partial rejections and warnings are reported but not retried, and a malformed, truncated or oversized acknowledgment is reported as unconfirmed delivery rather than success. Reports go to stderr without URLs, credentials or collector-provided text. Set custom budgets or deadline via `TokioExporter::start_with_limits`, `try_init_global_with_limits`, or `MetricsConfig::limits`.
+An HTTP 200 is read as an OTLP acknowledgment. Partial rejections and warnings are reported but not retried, and a malformed, truncated or oversized acknowledgment is reported as unconfirmed delivery rather than success. Reports go to stderr without URLs, credentials or collector-provided text. Set custom budgets or deadline via `TelemetryConfig::limits`, `TokioExporter::start_with_limits`, or `MetricsConfig::limits`.
 
-**Shutdown:** `ExporterLimits::shutdown_timeout` defaults to **5 seconds** for the whole shutdown, independent of the number of upload waves. Under Kubernetes’ default 30-second termination grace period, that leaves 25 seconds for the rest of the application’s shutdown, assuming shutdown starts promptly. At expiry the exporter cancels unfinished network work and counts abandoned live payloads as drops. Previously spooled data stays available for replay; blocking disk operations already in progress may still finish. A timed-out upload may already have reached the receiver.
+**Shutdown:** `ExporterLimits::shutdown_timeout` defaults to **5 seconds** for the whole shutdown, independent of upload queue depth. Inside Tokio, `Drop` only schedules a best-effort drain. Call and await `shutdown()` before stopping the runtime. Under Kubernetes’ default 30-second termination grace period, a 5-second drain leaves 25 seconds for the rest of the application’s shutdown if started promptly. At expiry the exporter cancels unfinished network work and counts abandoned live payloads as drops. Previously spooled data stays available for replay; blocking disk operations already in progress may still finish. A timed-out upload may already have reached the receiver.
 
 ### Tokio disk buffer (opt-in)
 
 ```rust
 # #[tokio::main]
 # async fn main() -> Result<(), Box<dyn std::error::Error>> {
-# let config = rolly_tokio::TelemetryConfig::default();
-use rolly_tokio::{spool::SpoolConfig, try_init_global_with_limits, ExporterLimits};
+# let mut config = rolly_tokio::TelemetryConfig::default();
+use rolly_tokio::{init, spool::SpoolConfig};
 
-let mut limits = ExporterLimits::default();
 // Defaults: 64 MiB, 24 hours.
-limits.disk = Some(SpoolConfig::new("/var/lib/my-service/telemetry"));
-let guard = try_init_global_with_limits(config, limits)?;
+config.limits.disk = Some(SpoolConfig::new("/var/lib/my-service/telemetry"));
+let guard = init(config).await?;
 // Run your service, then drain before stopping Tokio.
 guard.shutdown().await;
 # Ok(())
@@ -301,7 +378,7 @@ On platforms without Unix modes, configure equivalent permissions yourself.
 
 ## OTel Semantic Fields
 
-All three signals now emit the resource attribute `deployment.environment.name` instead of `deployment.environment`. Update dashboards, alerts, and Collector rules that query the legacy key. If you need both temporarily, add `deployment.environment` explicitly to `resource_attributes`, or set it in `OTEL_RESOURCE_ATTRIBUTES`, where it also sets `environment`; custom resource attributes override generated values, and the last value for a repeated key wins.
+All three signals now emit the resource attribute `deployment.environment.name` instead of `deployment.environment`. Update dashboards, alerts, and Collector rules that query the legacy key. If you need both temporarily, add `deployment.environment` explicitly to `resource_attributes`; custom resource attributes override generated values, and the last value for a repeated key wins.
 
 For programmatic config, resource identity resolves as follows:
 
@@ -353,7 +430,7 @@ Child spans and span events within a sampled-out trace are suppressed. OTLP logs
 - `drop()` doesn't flush (shutdown footgun)
 - gRPC bloat from `tonic`/`prost`
 
-rolly hand-rolls the protobuf wire format. The wire format has been stable since 2008.
+rolly hand-rolls the protobuf wire format. 7 direct dependencies. The wire format has been stable since 2008.
 
 ## Verification
 

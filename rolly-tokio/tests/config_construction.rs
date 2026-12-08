@@ -41,9 +41,7 @@ fn downstream_can_customize_each_config() {
 
 #[tokio::test]
 async fn malformed_endpoints_fail_at_start_without_exposing_credentials() {
-    use rolly_tokio::{
-        start_metrics, try_init_global, InitError, MetricsRegistry, StartError, TokioExporter,
-    };
+    use rolly_tokio::{init, start_metrics, InitError, MetricsRegistry, StartError, TokioExporter};
 
     for url in [
         "not a url",
@@ -60,7 +58,7 @@ async fn malformed_endpoints_fail_at_start_without_exposing_credentials() {
         let mut metrics = ExporterConfig::default();
         metrics.metrics_url = Some(url.into());
         for (signal, config) in [("traces", traces), ("logs", logs), ("metrics", metrics)] {
-            match TokioExporter::start(config) {
+            match TokioExporter::start(config).await {
                 Err(StartError::InvalidConfig(message)) => {
                     assert!(message.contains(signal));
                     assert!(!message.contains("SECRET"));
@@ -71,10 +69,10 @@ async fn malformed_endpoints_fail_at_start_without_exposing_credentials() {
         let mut global = TelemetryConfig::default();
         global.otlp_logs_endpoint = Some(url.into());
         assert!(
-            matches!(try_init_global(global), Err(InitError::Exporter(StartError::InvalidConfig(message))) if message.contains("logs") && !message.contains("SECRET"))
+            matches!(init(global).await, Err(InitError::Exporter(StartError::InvalidConfig(message))) if message.contains("logs") && !message.contains("SECRET"))
         );
         assert!(
-            matches!(start_metrics(url, std::sync::Arc::new(MetricsRegistry::new()), MetricsConfig::default()), Err(StartError::InvalidConfig(message)) if message.contains("metrics") && !message.contains("SECRET"))
+            matches!(start_metrics(url, std::sync::Arc::new(MetricsRegistry::new()), MetricsConfig::default()).await, Err(StartError::InvalidConfig(message)) if message.contains("metrics") && !message.contains("SECRET"))
         );
     }
 }
@@ -84,7 +82,7 @@ async fn excessive_export_timeout_is_rejected_before_startup() {
     let mut limits = ExporterLimits::default();
     limits.export_timeout = Duration::MAX;
     assert!(matches!(
-        rolly_tokio::TokioExporter::start_with_limits(ExporterConfig::default(), limits),
+        rolly_tokio::TokioExporter::start_with_limits(ExporterConfig::default(), limits).await,
         Err(rolly_tokio::StartError::InvalidConfig(message)) if message.contains("export_timeout")
     ));
 }

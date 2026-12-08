@@ -155,7 +155,7 @@ async fn gzip(data: Bytes) -> Bytes {
 
 /// Level 1: telemetry protobuf is repetitive, so the fastest level keeps
 /// most of the savings at a fraction of the CPU.
-fn gzip_now(data: &[u8]) -> Bytes {
+pub(crate) fn gzip_now(data: &[u8]) -> Bytes {
     let mut encoder = flate2::write::GzEncoder::new(
         Vec::with_capacity(data.len() / 4 + 32),
         flate2::Compression::fast(),
@@ -273,7 +273,7 @@ async fn read_acknowledgment(mut response: reqwest::Response) -> Ack {
 
 /// Classify a request that got no HTTP response. Failures not known to be
 /// transient map to outcomes that are not retried.
-fn transport_failure(error: &reqwest::Error) -> Outcome {
+pub(crate) fn transport_failure(error: &reqwest::Error) -> Outcome {
     use io::ErrorKind::*;
 
     if error.is_builder() {

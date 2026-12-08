@@ -47,21 +47,65 @@ fn spawn_server<F>(
 ) where
     F: Future<Output = ()> + Send + 'static,
 {
-    let mut responses: std::collections::VecDeque<Arc<str>> =
-        responses.into_iter().map(Arc::from).collect();
+    let responses = Arc::new(std::sync::Mutex::new(
+        responses
+            .into_iter()
+            .map(Arc::<str>::from)
+            .collect::<std::collections::VecDeque<_>>(),
+    ));
     let record = Arc::new(record);
     tokio::spawn(async move {
         while let Ok((mut stream, _)) = listener.accept().await {
-            let response = responses.pop_front().unwrap_or_else(|| fallback.clone());
+            let responses = responses.clone();
+            let fallback = fallback.clone();
             let record = record.clone();
             tokio::spawn(async move {
                 if let Some(request) = read_http_request(&mut stream).await {
-                    record(request).await;
-                    let _ = stream.write_all(response.as_bytes()).await;
+                    if is_startup_check(&request.1, &request.2) {
+                        let _ = stream.write_all(OK.as_bytes()).await;
+                    } else {
+                        let response = responses.lock().unwrap().pop_front().unwrap_or(fallback);
+                        record(request).await;
+                        let _ = stream.write_all(response.as_bytes()).await;
+                    }
                 }
             });
         }
     });
+}
+
+/// Whether a request is the exporter's startup check: an empty export,
+/// possibly gzipped.
+#[allow(dead_code)]
+pub fn is_startup_check(headers: &[(String, String)], body: &[u8]) -> bool {
+    match header(headers, "content-encoding") {
+        Some("gzip") => gunzip(body).is_empty(),
+        _ => body.is_empty(),
+    }
+}
+
+/// Accept connections, answering the exporter's startup checks with 200,
+/// and return the first other request: its stream, path, headers and body.
+#[allow(dead_code)]
+pub async fn accept_export(
+    listener: &TcpListener,
+) -> (
+    tokio::net::TcpStream,
+    (String, Vec<(String, String)>, Vec<u8>),
+) {
+    loop {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let Some(request) = read_http_request(&mut stream).await else {
+            continue;
+        };
+        if is_startup_check(&request.1, &request.2) {
+            let _ = stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .await;
+            continue;
+        }
+        return (stream, request);
+    }
 }
 
 /// Read a full HTTP request from a stream and return the body bytes.
@@ -131,7 +175,7 @@ pub fn gunzip(body: &[u8]) -> Vec<u8> {
 
 /// Create a layer + exporter pointed at the given address.
 #[allow(dead_code)]
-pub fn make_layer_and_exporter(
+pub async fn make_layer_and_exporter(
     addr: std::net::SocketAddr,
 ) -> (
     impl tracing_subscriber::Layer<tracing_subscriber::Registry>,
@@ -142,7 +186,7 @@ pub fn make_layer_and_exporter(
     let mut config = ExporterConfig::default();
     config.traces_url = Some(format!("http://{}/v1/traces", addr));
     config.flush_interval = std::time::Duration::from_millis(10);
-    let exporter = rolly_tokio::TokioExporter::start(config).unwrap();
+    let exporter = rolly_tokio::TokioExporter::start(config).await.unwrap();
 
     let sink: Arc<dyn TelemetrySink> = Arc::new(exporter.clone());
     let mut layer_config = LayerConfig::default();

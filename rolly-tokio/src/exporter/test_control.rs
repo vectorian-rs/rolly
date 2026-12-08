@@ -7,7 +7,7 @@ async fn exporter_queues_and_flushes_without_panic() {
         Some("http://127.0.0.1:1/v1/traces".to_string()),
         Some("http://127.0.0.1:1/v1/logs".to_string()),
     );
-    let exporter = Exporter::start(config).unwrap();
+    let exporter = Exporter::start_unchecked(config, ExporterLimits::default()).unwrap();
 
     exporter.send_traces(vec![0x0A, 0x00]);
     exporter.send_logs(vec![0x0A, 0x00]);
@@ -21,7 +21,7 @@ async fn exporter_flush_completes() {
         Some("http://127.0.0.1:1/v1/traces".to_string()),
         Some("http://127.0.0.1:1/v1/logs".to_string()),
     );
-    let exporter = Exporter::start(config).unwrap();
+    let exporter = Exporter::start_unchecked(config, ExporterLimits::default()).unwrap();
 
     tokio::time::timeout(Duration::from_secs(5), exporter.flush())
         .await
@@ -37,10 +37,10 @@ fn sends_after_the_worker_is_gone_are_refused_and_counted() {
         .build()
         .unwrap();
     let exporter = runtime.block_on(async {
-        Exporter::start(test_config(
-            Some("http://127.0.0.1:1/v1/traces".to_string()),
-            None,
-        ))
+        Exporter::start_unchecked(
+            test_config(Some("http://127.0.0.1:1/v1/traces".to_string()), None),
+            ExporterLimits::default(),
+        )
         .unwrap()
     });
     let Transport::Http(_, shared) = &exporter.transport else {
@@ -64,7 +64,8 @@ async fn flushes_whose_callers_gave_up_are_skipped() {
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}/v1/traces", listener.local_addr().unwrap());
-    let exporter = Exporter::start(test_config(Some(url), None)).unwrap();
+    let exporter =
+        Exporter::start_unchecked(test_config(Some(url), None), ExporterLimits::default()).unwrap();
 
     // A flush gives up while its upload stalls.
     exporter.send_traces(vec![1; 4]);
@@ -155,7 +156,7 @@ async fn exporter_explicit_flush_drains_batch() {
         backpressure_strategy: BackpressureStrategy::Drop,
         ..ExporterConfig::default()
     };
-    let exporter = Exporter::start(config).unwrap();
+    let exporter = Exporter::start_unchecked(config, ExporterLimits::default()).unwrap();
 
     exporter.send_traces(vec![0x0A, 0x00]);
     exporter.flush().await;
@@ -203,7 +204,7 @@ async fn exporter_shutdown_drains_remaining_batch() {
         backpressure_strategy: BackpressureStrategy::Drop,
         ..ExporterConfig::default()
     };
-    let exporter = Exporter::start(config).unwrap();
+    let exporter = Exporter::start_unchecked(config, ExporterLimits::default()).unwrap();
 
     exporter.send_traces(vec![0x0A, 0x00]);
     exporter.shutdown().await;

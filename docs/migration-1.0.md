@@ -24,6 +24,8 @@ The global endpoint fields now hold `Option<OtlpEndpoint>`, not `Option<String>`
 
 ## Export and shutdown
 
+Replace `init_global_once` / `try_init_global` with `rolly_tokio::init(config).await?`. Global init, `TokioExporter::start*`, and `start_metrics` now check configured endpoints before starting. If the Collector can be down at application boot, decide explicitly whether to retry startup or proceed without telemetry. For global init, assign limits on `config.limits`.
+
 - Inside Tokio, call `guard.shutdown().await` before stopping the runtime. `Drop` only schedules a best-effort drain. `ExporterLimits::shutdown_timeout` sets the whole drain budget (5 seconds by default); `export_timeout` is per upload. An acknowledged shutdown does not guarantee delivery.
 - Replace `ExporterConfig::channel_capacity` with `ExporterLimits::max_buffered_bytes`; it bounds queued and in-flight payloads, not the number of messages. Configure disk via `SpoolConfig::new(dir)`.
 - Replace numeric spool signal IDs with `rolly::spool::Signal`.

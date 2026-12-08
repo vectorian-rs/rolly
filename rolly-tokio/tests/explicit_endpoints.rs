@@ -17,7 +17,7 @@ async fn explicit_full_urls_preserve_root_and_standalone_metrics_path() {
     assert!(full.is_full());
     assert_eq!(full.url(), host);
     exporter.logs_url = Some(full.resolve("/v1/logs"));
-    let exporter = TokioExporter::start(exporter).unwrap();
+    let exporter = TokioExporter::start(exporter).await.unwrap();
     exporter.send_logs(vec![0x0a, 0x00]);
     exporter.shutdown().await;
     assert_eq!(requests.try_recv().unwrap().0, "/");
@@ -29,6 +29,7 @@ async fn explicit_full_urls_preserve_root_and_standalone_metrics_path() {
         registry.clone(),
         config,
     )
+    .await
     .unwrap();
     registry.counter("requests", "").add(1, &[]);
     guard.shutdown().await;

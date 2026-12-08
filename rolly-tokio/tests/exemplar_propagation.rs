@@ -23,7 +23,7 @@ async fn counter_exemplar_contains_span_trace_id() {
     config.traces_url = Some(format!("http://{}/v1/traces", addr));
     config.metrics_url = Some(format!("http://{}/v1/metrics", addr));
     config.flush_interval = Duration::from_millis(10);
-    let exporter = rolly_tokio::TokioExporter::start(config).unwrap();
+    let exporter = rolly_tokio::TokioExporter::start(config).await.unwrap();
 
     let sink: Arc<dyn rolly::TelemetrySink> = Arc::new(exporter.clone());
 

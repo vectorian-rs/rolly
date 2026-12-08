@@ -18,7 +18,7 @@ async fn init_creates_spans_that_arrive_as_otlp_protobuf() {
     config.otlp_traces_endpoint = Some(rolly_tokio::OtlpEndpoint::base(endpoint.clone()));
     config.otlp_logs_endpoint = Some(rolly_tokio::OtlpEndpoint::base(endpoint));
     config.log_to_stderr = false;
-    let guard = rolly_tokio::init_global_once(config);
+    let guard = rolly_tokio::init(config).await.unwrap();
 
     // Create a span with a known trace_id
     let trace_id_hex = "aabbccddaabbccddaabbccddaabbccdd";
