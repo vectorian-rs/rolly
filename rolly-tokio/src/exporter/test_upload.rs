@@ -142,6 +142,7 @@ fn exporter_config_with_batch_settings() {
         flush_interval: Duration::from_millis(500),
         max_concurrent_exports: 2,
         backpressure_strategy: BackpressureStrategy::Drop,
+        ..ExporterConfig::default()
     };
     assert_eq!(config.batch_size, 100);
     assert_eq!(config.flush_interval, Duration::from_millis(500));
@@ -188,6 +189,7 @@ async fn exporter_batches_traces_up_to_batch_size() {
         flush_interval: Duration::from_secs(60),
         max_concurrent_exports: 4,
         backpressure_strategy: BackpressureStrategy::Drop,
+        ..ExporterConfig::default()
     };
     let exporter = Exporter::start(config).unwrap();
 
@@ -244,6 +246,7 @@ async fn exporter_flushes_on_interval() {
         flush_interval: Duration::from_millis(200), // short interval
         max_concurrent_exports: 4,
         backpressure_strategy: BackpressureStrategy::Drop,
+        ..ExporterConfig::default()
     };
     let exporter = Exporter::start(config).unwrap();
 
@@ -300,6 +303,7 @@ async fn exporter_batches_traces_and_logs_independently() {
         flush_interval: Duration::from_secs(60),
         max_concurrent_exports: 4,
         backpressure_strategy: BackpressureStrategy::Drop,
+        ..ExporterConfig::default()
     };
     let exporter = Exporter::start(config).unwrap();
 
@@ -378,6 +382,7 @@ async fn exporter_sends_concurrently_not_sequentially() {
         flush_interval: Duration::from_secs(60),
         max_concurrent_exports: 8,
         backpressure_strategy: BackpressureStrategy::Drop,
+        ..ExporterConfig::default()
     };
     let exporter = Exporter::start(config).unwrap();
 
@@ -441,6 +446,7 @@ async fn exporter_limits_concurrent_exports() {
         flush_interval: Duration::from_secs(60),
         max_concurrent_exports: max_exports,
         backpressure_strategy: BackpressureStrategy::Drop,
+        ..ExporterConfig::default()
     };
     let exporter = Exporter::start(config).unwrap();
 
@@ -457,4 +463,57 @@ async fn exporter_limits_concurrent_exports() {
     );
 
     exporter.shutdown().await;
+}
+
+#[tokio::test]
+async fn exporter_sends_configured_headers_with_gzip_bodies() {
+    use crate::test_http::{gunzip, header, read_request_with_headers, OK};
+    use tokio::io::AsyncWriteExt;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let request = read_request_with_headers(&mut stream).await;
+        stream.write_all(OK).await.unwrap();
+        request
+    });
+    let exporter = Exporter::start(ExporterConfig {
+        headers: vec![("x-honeycomb-team".into(), "secret-token".into())],
+        compression: Compression::Gzip,
+        ..test_config(Some(format!("http://{addr}/v1/traces")), None)
+    })
+    .unwrap();
+
+    exporter.send_traces(vec![0x0A, 0x00]);
+    exporter.flush().await;
+    let (path, headers, body) = server.await.unwrap();
+    assert_eq!(path, "/v1/traces");
+    assert_eq!(header(&headers, "x-honeycomb-team"), Some("secret-token"));
+    assert_eq!(header(&headers, "content-encoding"), Some("gzip"));
+    assert_eq!(gunzip(&body), [0x0A, 0x00]);
+    exporter.shutdown().await;
+}
+
+#[tokio::test]
+async fn invalid_headers_fail_start_without_echoing_values() {
+    let result = Exporter::start(ExporterConfig {
+        headers: vec![("x-api-key".into(), "secret\ntoken".into())],
+        ..test_config(Some("http://127.0.0.1:1/v1/traces".into()), None)
+    });
+    let Err(error @ StartError::InvalidConfig(_)) = result else {
+        panic!("expected InvalidConfig");
+    };
+    assert!(!error.to_string().contains("secret"), "{error}");
+}
+
+#[test]
+fn exporter_config_debug_redacts_header_values() {
+    let config = ExporterConfig {
+        headers: vec![("authorization".into(), "Bearer secret-token".into())],
+        ..ExporterConfig::default()
+    };
+    let debug = format!("{config:?}");
+    assert!(debug.contains("authorization"), "{debug}");
+    assert!(!debug.contains("secret-token"), "{debug}");
 }

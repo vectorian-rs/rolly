@@ -21,7 +21,7 @@ rolly-tokio = "0.16"
 ```
 
 ```rust
-use rolly_tokio::{init_global_once, TelemetryConfig, BackpressureStrategy};
+use rolly_tokio::{init_global_once, BackpressureStrategy, Compression, TelemetryConfig};
 use std::time::Duration;
 
 let _guard = init_global_once(TelemetryConfig {
@@ -37,6 +37,8 @@ let _guard = init_global_once(TelemetryConfig {
     sampling_rate: Some(0.1),     // export 10% of traces
     backpressure_strategy: BackpressureStrategy::Drop,
     resource_attributes: vec![],
+    otlp_headers: vec![],
+    otlp_compression: Compression::None,
 });
 
 // All tracing spans and events are now exported as OTLP protobuf
@@ -46,6 +48,41 @@ tracing::info_span!("process_job", job_id = 42).in_scope(|| {
 ```
 
 Set any endpoint to `None` to disable that signal. Hold the guard until shutdown — it flushes pending telemetry on drop. For deterministic drain, call `guard.shutdown().await` instead.
+
+### Hosted backends, compression and environment variables
+
+Backends that authenticate with a header, such as an API key, take it in `otlp_headers`; it is sent with every request for all three signals. Header values never appear in logs or in the configs' `Debug` output. `Compression::Gzip` gzips request bodies:
+
+```rust
+use rolly_tokio::{init_global_once, Compression, TelemetryConfig};
+
+let _guard = init_global_once(TelemetryConfig {
+    service_name: "my-service".into(),
+    otlp_traces_endpoint: Some("https://api.honeycomb.io".into()),
+    otlp_headers: vec![("x-honeycomb-team".into(), api_key)],
+    otlp_compression: Compression::Gzip,
+    ..TelemetryConfig::default()
+});
+```
+
+`TelemetryConfig::from_env()` starts from the defaults and reads the standard OpenTelemetry variables: `OTEL_SERVICE_NAME`, `OTEL_RESOURCE_ATTRIBUTES`, `OTEL_EXPORTER_OTLP_ENDPOINT` and its `_TRACES_`, `_LOGS_` and `_METRICS_` variants, `OTEL_EXPORTER_OTLP_HEADERS`, and `OTEL_EXPORTER_OTLP_COMPRESSION`. Fields written before it in a struct literal take precedence:
+
+```rust
+let _guard = init_global_once(TelemetryConfig {
+    service_version: env!("CARGO_PKG_VERSION").into(),
+    ..TelemetryConfig::from_env()
+});
+```
+
+```sh
+OTEL_SERVICE_NAME=checkout \
+OTEL_EXPORTER_OTLP_ENDPOINT=https://otlp.example.com \
+OTEL_EXPORTER_OTLP_HEADERS="authorization=Bearer%20$TOKEN" \
+OTEL_EXPORTER_OTLP_COMPRESSION=gzip \
+./my-service
+```
+
+Without an endpoint variable, export stays off. Signal-specific endpoints must end in `/v1/traces`, `/v1/logs` or `/v1/metrics`. Invalid values, protocols other than `http/protobuf`, signal-specific headers and compression, and timeout variables are ignored with a warning on stderr. `TokioExporter` and standalone metrics take the same settings as `ExporterConfig::headers`/`compression` and `MetricsConfig::headers`/`compression`.
 
 ## Composable Setup (no global subscriber)
 

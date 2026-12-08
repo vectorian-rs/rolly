@@ -1,5 +1,6 @@
 mod worker;
 
+use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -11,6 +12,7 @@ use tokio::sync::{mpsc, oneshot, Notify};
 use crate::buffer::{lock, Buffer, PAYLOAD_OVERHEAD};
 use crate::delivery;
 pub use rolly::BackpressureStrategy;
+use rolly::Compression;
 
 use self::worker::Worker;
 
@@ -25,7 +27,9 @@ pub enum ExportMessage {
 }
 
 /// Configuration for the exporter.
-#[derive(Debug, Clone)]
+///
+/// The `Debug` output shows header names but not their values.
+#[derive(Clone)]
 pub struct ExporterConfig {
     pub traces_url: Option<String>,
     pub logs_url: Option<String>,
@@ -37,6 +41,42 @@ pub struct ExporterConfig {
     pub flush_interval: Duration,
     pub max_concurrent_exports: usize,
     pub backpressure_strategy: BackpressureStrategy,
+    /// HTTP headers sent with every request, to every endpoint, such as an
+    /// API key. Names must be HTTP tokens and cannot be `Connection`,
+    /// `Content-Encoding`, `Content-Length`, `Content-Type`, `Host` or
+    /// `Transfer-Encoding`; values cannot contain control characters. Values
+    /// are never logged.
+    pub headers: Vec<(String, String)>,
+    /// Compression for request bodies, applied once per request, before its
+    /// export deadline starts. Spooled data is stored uncompressed.
+    pub compression: Compression,
+}
+
+impl fmt::Debug for ExporterConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ExporterConfig")
+            .field("traces_url", &self.traces_url)
+            .field("logs_url", &self.logs_url)
+            .field("metrics_url", &self.metrics_url)
+            .field("batch_size", &self.batch_size)
+            .field("flush_interval", &self.flush_interval)
+            .field("max_concurrent_exports", &self.max_concurrent_exports)
+            .field("backpressure_strategy", &self.backpressure_strategy)
+            .field("headers", &RedactedHeaders(&self.headers))
+            .field("compression", &self.compression)
+            .finish()
+    }
+}
+
+/// Formats headers as `{name: "<redacted>"}`: values often hold credentials.
+pub(crate) struct RedactedHeaders<'a>(pub(crate) &'a [(String, String)]);
+
+impl fmt::Debug for RedactedHeaders<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_map()
+            .entries(self.0.iter().map(|(name, _)| (name, "<redacted>")))
+            .finish()
+    }
 }
 
 impl Default for ExporterConfig {
@@ -49,6 +89,8 @@ impl Default for ExporterConfig {
             flush_interval: Duration::from_secs(1),
             max_concurrent_exports: 4,
             backpressure_strategy: BackpressureStrategy::Drop,
+            headers: Vec::new(),
+            compression: Compression::None,
         }
     }
 }
@@ -173,7 +215,8 @@ impl Exporter {
             ));
         }
 
-        let client = delivery::client().map_err(StartError::HttpClient)?;
+        let headers = delivery::headers(&config.headers).map_err(StartError::InvalidConfig)?;
+        let client = delivery::client(headers).map_err(StartError::HttpClient)?;
         let urls = [config.traces_url, config.logs_url, config.metrics_url];
         let shared = Arc::new(Shared {
             enabled: std::array::from_fn(|i| urls[i].is_some()),
@@ -193,6 +236,7 @@ impl Exporter {
         let worker = Worker::new(
             client,
             urls,
+            config.compression,
             shared.clone(),
             config.max_concurrent_exports.max(1),
             limits.export_timeout,

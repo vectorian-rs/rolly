@@ -117,26 +117,15 @@ pub fn try_init_global_with_limits(
         }
     }
 
-    let metrics_url = config
-        .otlp_metrics_endpoint
-        .as_deref()
-        .map(|ep| format!("{}/v1/metrics", ep));
-
     let exporter = if export_traces || export_logs || export_metrics {
-        let traces_url = config
-            .otlp_traces_endpoint
-            .as_deref()
-            .map(|ep| format!("{}/v1/traces", ep));
-        let logs_url = config
-            .otlp_logs_endpoint
-            .as_deref()
-            .map(|ep| format!("{}/v1/logs", ep));
         Some(TokioExporter::start_with_limits(
             ExporterConfig {
-                traces_url,
-                logs_url,
-                metrics_url,
+                traces_url: signal_url(&config.otlp_traces_endpoint, "traces"),
+                logs_url: signal_url(&config.otlp_logs_endpoint, "logs"),
+                metrics_url: signal_url(&config.otlp_metrics_endpoint, "metrics"),
                 backpressure_strategy: config.backpressure_strategy,
+                headers: config.otlp_headers.clone(),
+                compression: config.otlp_compression,
                 ..ExporterConfig::default()
             },
             limits,
@@ -205,4 +194,11 @@ pub fn try_init_global_with_limits(
     };
 
     Ok(TelemetryGuard::new(exporter, task_handles, metrics_flush))
+}
+
+/// The OTLP/HTTP URL of `signal` under a base endpoint, which may end in `/`.
+fn signal_url(endpoint: &Option<String>, signal: &str) -> Option<String> {
+    endpoint
+        .as_deref()
+        .map(|base| format!("{}/v1/{signal}", base.trim_end_matches('/')))
 }

@@ -110,6 +110,7 @@ fn try_init_global_returns_err_when_subscriber_already_set() {
         sampling_rate: None,
         backpressure_strategy: BackpressureStrategy::Drop,
         resource_attributes: vec![],
+        ..rolly_tokio::TelemetryConfig::default()
     };
     // Verify the return type is correct
     let _: fn(

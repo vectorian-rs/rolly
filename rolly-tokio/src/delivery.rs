@@ -1,9 +1,11 @@
 use std::error::Error;
-use std::io;
+use std::io::{self, Write};
 use std::time::{Duration, SystemTime};
 
 use bytes::Bytes;
-use reqwest::{header::RETRY_AFTER, StatusCode};
+use reqwest::header::{HeaderMap, HeaderName, HeaderValue, CONTENT_ENCODING, RETRY_AFTER};
+use reqwest::StatusCode;
+use rolly::Compression;
 use tokio::time::{sleep, timeout, Instant};
 
 use crate::ack::{self, Ack};
@@ -112,23 +114,79 @@ impl From<Ack> for Outcome {
     }
 }
 
-pub(crate) fn client() -> Result<reqwest::Client, reqwest::Error> {
+/// Headers the exporter sets itself; a configured value would corrupt the request.
+const RESERVED_HEADERS: [&str; 6] = [
+    "connection",
+    "content-encoding",
+    "content-length",
+    "content-type",
+    "host",
+    "transfer-encoding",
+];
+
+/// Validate configured headers. Values are marked sensitive so the HTTP
+/// stack never indexes or prints them. Errors never include a value.
+pub(crate) fn headers(headers: &[(String, String)]) -> Result<HeaderMap, &'static str> {
+    let mut map = HeaderMap::with_capacity(headers.len());
+    for (name, value) in headers {
+        let name = HeaderName::from_bytes(name.as_bytes())
+            .map_err(|_| "OTLP header names must be HTTP tokens")?;
+        if RESERVED_HEADERS.contains(&name.as_str()) {
+            return Err("OTLP headers cannot set connection, content or host headers");
+        }
+        let mut value = HeaderValue::from_bytes(value.as_bytes())
+            .map_err(|_| "OTLP header values must not contain control characters")?;
+        value.set_sensitive(true);
+        map.append(name, value);
+    }
+    Ok(map)
+}
+
+/// An HTTP client that sends `headers` with every request.
+pub(crate) fn client(headers: HeaderMap) -> Result<reqwest::Client, reqwest::Error> {
     reqwest::Client::builder()
+        .default_headers(headers)
         .redirect(reqwest::redirect::Policy::none())
         .retry(reqwest::retry::never())
         .build()
         .map_err(reqwest::Error::without_url)
 }
 
+/// Gzip `data` on the blocking pool, since a large batch would stall a
+/// runtime worker. Falls back to the current thread if the pool is gone.
+pub(crate) async fn gzip(data: Bytes) -> Bytes {
+    let input = data.clone();
+    match tokio::task::spawn_blocking(move || gzip_now(&input)).await {
+        Ok(compressed) => compressed,
+        Err(_) => gzip_now(&data),
+    }
+}
+
+fn gzip_now(data: &[u8]) -> Bytes {
+    let mut encoder = flate2::write::GzEncoder::new(
+        Vec::with_capacity(data.len() / 4 + 32),
+        flate2::Compression::default(),
+    );
+    // Writing to a Vec cannot fail.
+    encoder.write_all(data).expect("gzip into memory");
+    Bytes::from(encoder.finish().expect("gzip into memory"))
+}
+
 /// Send one export, retrying transient failures within `deadline`. Also
 /// returns the time before which the server asked not to try again, from
 /// its last failed response, if it asked, at most an hour after it.
+///
+/// The body is compressed once, before the deadline starts, and every
+/// attempt sends the same compressed bytes.
 pub(crate) async fn upload(
     client: &reqwest::Client,
     url: &str,
     data: Bytes,
+    compression: Compression,
     deadline: Duration,
 ) -> (Outcome, Option<Instant>) {
+    let gzip = compression == Compression::Gzip;
+    let data = if gzip { self::gzip(data).await } else { data };
     let start = Instant::now();
     // After a 200, running out of time leaves delivery unconfirmed.
     let mut answered = false;
@@ -136,13 +194,13 @@ pub(crate) async fn upload(
     let result = timeout(deadline, async {
         let mut backoffs = BACKOFF.into_iter();
         loop {
-            let (failure, retry_after) = match client
+            let mut request = client
                 .post(url)
-                .header("Content-Type", "application/x-protobuf")
-                .body(data.clone())
-                .send()
-                .await
-            {
+                .header("Content-Type", "application/x-protobuf");
+            if gzip {
+                request = request.header(CONTENT_ENCODING, "gzip");
+            }
+            let (failure, retry_after) = match request.body(data.clone()).send().await {
                 Ok(response) if response.status() == StatusCode::OK => {
                     // Never resend after a 200, whatever the acknowledgment says.
                     answered = true;

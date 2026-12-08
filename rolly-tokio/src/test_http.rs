@@ -15,12 +15,21 @@ pub(crate) fn reply(status: &str, headers: &str, body: &[u8]) -> Vec<u8> {
 }
 
 pub(crate) async fn read_request(stream: &mut TcpStream) -> (String, Vec<u8>) {
+    let (path, _, body) = read_request_with_headers(stream).await;
+    (path, body)
+}
+
+/// Read one request: its path, its headers with lowercase names, and its body.
+pub(crate) async fn read_request_with_headers(
+    stream: &mut TcpStream,
+) -> (String, Vec<(String, String)>, Vec<u8>) {
     timeout(Duration::from_secs(2), async {
         let mut reader = BufReader::new(stream);
         let mut line = String::new();
         reader.read_line(&mut line).await.unwrap();
         let path = line.split_whitespace().nth(1).unwrap().to_string();
         let mut len = 0;
+        let mut headers = Vec::new();
         loop {
             line.clear();
             assert_ne!(reader.read_line(&mut line).await.unwrap(), 0);
@@ -28,17 +37,36 @@ pub(crate) async fn read_request(stream: &mut TcpStream) -> (String, Vec<u8>) {
                 break;
             }
             if let Some((name, value)) = line.split_once(':') {
-                if name.eq_ignore_ascii_case("content-length") {
-                    len = value.trim().parse().unwrap();
+                let (name, value) = (name.to_ascii_lowercase(), value.trim().to_string());
+                if name == "content-length" {
+                    len = value.parse().unwrap();
                 }
+                headers.push((name, value));
             }
         }
         let mut body = vec![0; len];
         reader.read_exact(&mut body).await.unwrap();
-        (path, body)
+        (path, headers, body)
     })
     .await
     .expect("timed out reading OTLP request")
+}
+
+/// The value of header `name` (lowercase), if the request has exactly one.
+pub(crate) fn header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
+    let mut values = headers.iter().filter(|(n, _)| n == name);
+    let (_, value) = values.next()?;
+    values.next().is_none().then_some(value.as_str())
+}
+
+/// Decompress a gzip request body.
+pub(crate) fn gunzip(body: &[u8]) -> Vec<u8> {
+    use std::io::Read;
+    let mut decoded = Vec::new();
+    flate2::read::GzDecoder::new(body)
+        .read_to_end(&mut decoded)
+        .expect("valid gzip body");
+    decoded
 }
 
 /// Accept the next connection and read one request from it.

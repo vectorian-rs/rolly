@@ -22,9 +22,10 @@ async fn scripted(
         }
     });
     let result = upload(
-        &client().unwrap(),
+        &client(HeaderMap::new()).unwrap(),
         &url,
         Bytes::from_static(b"payload"),
+        Compression::None,
         deadline,
     )
     .await;
@@ -231,11 +232,12 @@ fn verdicts_separate_answers_outages_and_other_failures() {
 
 #[tokio::test]
 async fn invalid_urls_and_tls_failures_are_not_retried() {
-    let client = client().unwrap();
+    let client = client(HeaderMap::new()).unwrap();
     let outcome = upload(
         &client,
         "localhost:4318/v1/metrics",
         Bytes::new(),
+        Compression::None,
         Duration::from_secs(2),
     )
     .await
@@ -258,6 +260,7 @@ async fn invalid_urls_and_tls_failures_are_not_retried() {
         &client,
         &format!("https://{addr}/v1/metrics"),
         Bytes::new(),
+        Compression::None,
         Duration::from_secs(2),
     )
     .await
@@ -275,9 +278,10 @@ async fn refused_connections_are_retried_within_the_deadline() {
         .unwrap();
     let start = Instant::now();
     let outcome = upload(
-        &client().unwrap(),
+        &client(HeaderMap::new()).unwrap(),
         &format!("http://{addr}/v1/metrics"),
         Bytes::new(),
+        Compression::None,
         Duration::from_millis(400),
     )
     .await
@@ -298,9 +302,10 @@ async fn silent_collector_hits_the_deadline() {
         std::future::pending::<()>().await;
     });
     let outcome = upload(
-        &client().unwrap(),
+        &client(HeaderMap::new()).unwrap(),
         &url,
         Bytes::new(),
+        Compression::None,
         Duration::from_millis(300),
     )
     .await
@@ -331,9 +336,10 @@ async fn stalled_acknowledgment_after_a_retry_is_unconfirmed() {
     let outcome = timeout(
         Duration::from_secs(3),
         upload(
-            &client().unwrap(),
+            &client(HeaderMap::new()).unwrap(),
             &url,
             Bytes::new(),
+            Compression::None,
             Duration::from_millis(300),
         ),
     )
@@ -342,4 +348,103 @@ async fn stalled_acknowledgment_after_a_retry_is_unconfirmed() {
     .0;
     server.abort();
     assert_eq!(outcome, Outcome::Unconfirmed);
+}
+
+#[test]
+fn headers_accept_tokens_and_mark_values_sensitive() {
+    let map = headers(&[
+        ("X-Api-Key".into(), "secret-token".into()),
+        ("authorization".into(), "Bearer abc".into()),
+        ("x-multi".into(), "1".into()),
+        ("x-multi".into(), "2".into()),
+    ])
+    .unwrap();
+    assert_eq!(map["x-api-key"], "secret-token");
+    assert!(map["x-api-key"].is_sensitive());
+    assert_eq!(map.get_all("x-multi").iter().count(), 2);
+    assert!(!format!("{map:?}").contains("secret-token"));
+}
+
+#[test]
+fn headers_reject_bad_names_reserved_names_and_control_characters() {
+    for (name, value) in [
+        ("bad name", "secret-token"),
+        ("", "secret-token"),
+        ("Content-Type", "text/plain"),
+        ("content-encoding", "br"),
+        ("Host", "example"),
+        ("x-api-key", "secret\r\ntoken"),
+    ] {
+        let error = headers(&[(name.into(), value.into())]).unwrap_err();
+        assert!(!error.contains("secret"), "{error}");
+    }
+}
+
+/// Answer `responses` in turn and return each request's headers and body.
+async fn record_upload(
+    responses: Vec<Vec<u8>>,
+    configured: &[(String, String)],
+    compression: Compression,
+) -> (Outcome, Vec<(Vec<(String, String)>, Vec<u8>)>) {
+    use crate::test_http::read_request_with_headers;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/v1/traces", listener.local_addr().unwrap());
+    let count = responses.len();
+    let server = tokio::spawn(async move {
+        let mut requests = Vec::new();
+        for response in responses {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let (_, headers, body) = read_request_with_headers(&mut stream).await;
+            requests.push((headers, body));
+            stream.write_all(&response).await.unwrap();
+        }
+        requests
+    });
+    let client = client(headers(configured).unwrap()).unwrap();
+    let payload = Bytes::from(b"payload ".repeat(1000));
+    let (outcome, _) = upload(&client, &url, payload, compression, Duration::from_secs(5)).await;
+    let requests = server.await.unwrap();
+    assert_eq!(requests.len(), count);
+    (outcome, requests)
+}
+
+#[tokio::test]
+async fn gzip_upload_compresses_once_and_sends_configured_headers_on_every_attempt() {
+    use crate::test_http::{gunzip, header};
+
+    let configured = [("x-api-key".to_string(), "secret-token".to_string())];
+    let (outcome, requests) = record_upload(
+        vec![
+            reply("503 Service Unavailable", "Retry-After: 0\r\n", b""),
+            OK.to_vec(),
+        ],
+        &configured,
+        Compression::Gzip,
+    )
+    .await;
+    assert_eq!(outcome, Outcome::Delivered);
+    for (headers, body) in &requests {
+        assert_eq!(header(headers, "x-api-key"), Some("secret-token"));
+        assert_eq!(header(headers, "content-encoding"), Some("gzip"));
+        assert_eq!(
+            header(headers, "content-type"),
+            Some("application/x-protobuf")
+        );
+        assert!(body.len() < 1000, "compressed to {} bytes", body.len());
+        assert_eq!(gunzip(body), b"payload ".repeat(1000));
+    }
+    // A retry resends the same compressed bytes.
+    assert_eq!(requests[0].1, requests[1].1);
+}
+
+#[tokio::test]
+async fn uncompressed_upload_sends_no_content_encoding() {
+    use crate::test_http::header;
+
+    let (outcome, requests) = record_upload(vec![OK.to_vec()], &[], Compression::None).await;
+    assert_eq!(outcome, Outcome::Delivered);
+    let (headers, body) = &requests[0];
+    assert_eq!(header(headers, "content-encoding"), None);
+    assert_eq!(body, &b"payload ".repeat(1000));
 }

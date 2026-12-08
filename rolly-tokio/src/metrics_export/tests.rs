@@ -99,3 +99,32 @@ async fn standalone_metrics_leaves_the_disk_spool_alone() {
         .unwrap();
     assert!(!dir.0.exists());
 }
+
+#[tokio::test]
+async fn standalone_metrics_send_configured_headers_with_gzip_bodies() {
+    use crate::test_http::{gunzip, header, read_request_with_headers};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/v1/metrics", listener.local_addr().unwrap());
+    let registry = Arc::new(MetricsRegistry::new());
+    registry.counter("requests", "").add(3, &[]);
+    let config = MetricsConfig {
+        headers: vec![("x-api-key".into(), "secret-token".into())],
+        compression: Compression::Gzip,
+        ..MetricsConfig::default()
+    };
+    assert!(!format!("{config:?}").contains("secret-token"));
+
+    let guard = start_metrics(url, registry, config).unwrap();
+    let ((), (headers, body)) = tokio::join!(guard.shutdown(), async {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let (_, headers, body) = read_request_with_headers(&mut stream).await;
+        stream.write_all(OK).await.unwrap();
+        (headers, body)
+    });
+    assert_eq!(header(&headers, "x-api-key"), Some("secret-token"));
+    assert_eq!(header(&headers, "content-encoding"), Some("gzip"));
+    let request = ExportMetricsServiceRequest::decode(gunzip(&body).as_slice()).unwrap();
+    let metric = &request.resource_metrics[0].scope_metrics[0].metrics[0];
+    assert_eq!(metric.name, "requests");
+}

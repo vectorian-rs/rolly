@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use opentelemetry_proto::tonic::metrics::v1::AggregationTemporality;
-use rolly_tokio::{start_metrics, MetricsConfig, MetricsRegistry};
+use rolly_tokio::{start_metrics, Compression, MetricsConfig, MetricsRegistry};
 use serde_json::{json, Value};
 
 #[tokio::test]
@@ -54,6 +54,9 @@ async fn histogram_arrives_at_collector_with_unit_buckets_counts_and_instance_id
             service_name: "roundtrip-test".into(),
             resource_attributes: vec![("service.instance.id".into(), instance_id.clone())],
             interval: Duration::from_millis(100),
+            // The Collector must accept gzip bodies and ignore extra headers.
+            compression: Compression::Gzip,
+            headers: vec![("x-rolly-test".into(), "roundtrip".into())],
             ..config
         },
     )

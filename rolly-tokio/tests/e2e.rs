@@ -84,6 +84,7 @@ async fn init_creates_spans_that_arrive_as_otlp_protobuf() {
         sampling_rate: None,
         backpressure_strategy: rolly::BackpressureStrategy::Drop,
         resource_attributes: vec![],
+        ..rolly_tokio::TelemetryConfig::default()
     });
 
     // Create a span with a known trace_id

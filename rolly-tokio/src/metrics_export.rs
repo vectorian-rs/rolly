@@ -1,9 +1,10 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use rolly::{constants, MetricsExportConfig, MetricsRegistry, TelemetrySink};
+use rolly::{constants, Compression, MetricsExportConfig, MetricsRegistry, TelemetrySink};
 
 use crate::buffer::lock;
+use crate::exporter::RedactedHeaders;
 use crate::{ExporterConfig, ExporterLimits, StartError, TelemetryGuard, TokioExporter};
 
 pub(super) struct MetricsFlushState {
@@ -50,7 +51,9 @@ impl MetricsFlushState {
 }
 
 /// Configuration for standalone metrics export.
-#[derive(Debug, Clone)]
+///
+/// The `Debug` output shows header names but not their values.
+#[derive(Clone)]
 pub struct MetricsConfig {
     pub service_name: String,
     pub service_version: String,
@@ -61,6 +64,25 @@ pub struct MetricsConfig {
     /// `disk` is ignored: this exporter only sends cumulative snapshots,
     /// which are never spooled, and leaves the spool directory to others.
     pub limits: ExporterLimits,
+    /// HTTP headers sent with every request, as in [`ExporterConfig::headers`].
+    pub headers: Vec<(String, String)>,
+    /// Compression for request bodies. Defaults to none.
+    pub compression: Compression,
+}
+
+impl std::fmt::Debug for MetricsConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MetricsConfig")
+            .field("service_name", &self.service_name)
+            .field("service_version", &self.service_version)
+            .field("environment", &self.environment)
+            .field("resource_attributes", &self.resource_attributes)
+            .field("interval", &self.interval)
+            .field("limits", &self.limits)
+            .field("headers", &RedactedHeaders(&self.headers))
+            .field("compression", &self.compression)
+            .finish()
+    }
 }
 
 impl Default for MetricsConfig {
@@ -72,6 +94,8 @@ impl Default for MetricsConfig {
             resource_attributes: Vec::new(),
             interval: Duration::from_secs(60),
             limits: ExporterLimits::default(),
+            headers: Vec::new(),
+            compression: Compression::None,
         }
     }
 }
@@ -96,6 +120,8 @@ pub fn start_metrics(
             metrics_url: Some(metrics_url.into()),
             // Snapshots wake the worker directly; the batch timer has no work here.
             flush_interval: config.interval,
+            headers: config.headers,
+            compression: config.compression,
             ..ExporterConfig::default()
         },
         ExporterLimits {
