@@ -250,13 +250,17 @@ impl Prepared {
         tokio::spawn(async move {
             let _running = running;
             let deadline = async move {
-                let at = deadline_rx
+                while let Some(at) = deadline_rx
                     .wait_for(Option::is_some)
                     .await
                     .ok()
-                    .and_then(|value| *value);
-                if let Some(at) = at {
-                    tokio::time::sleep_until(at).await;
+                    .and_then(|value| *value)
+                {
+                    tokio::select! {
+                        biased;
+                        _ = tokio::time::sleep_until(at) => break,
+                        result = deadline_rx.changed() => { if result.is_err() { break; } }
+                    }
                 }
             };
             tokio::select! {

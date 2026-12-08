@@ -166,23 +166,20 @@ impl Spooler {
         let Ok(permit) = self.turn.clone().acquire_owned().await else {
             return None;
         };
-        pending.disarm(); // The blocking task may complete even if its caller stops.
+        // Move the loss guard with the I/O: a timed-out caller no longer
+        // owns it, and an operation cancelled before it starts still counts.
         let spooler = self.clone();
         let task = spawn_blocking(move || {
             let _permit = permit;
             let value = spooler.run(op);
-            if value.is_none() {
-                rolly::add_dropped_total(lost);
+            if value.is_some() {
+                pending.disarm();
             }
             value
         });
         match timeout(self.timeout, task).await {
             Ok(Ok(value)) => value,
-            Ok(Err(_)) => {
-                // The operation panicked; nothing was stored.
-                rolly::add_dropped_total(lost);
-                None
-            }
+            Ok(Err(_)) => None,
             Err(_) => {
                 self.turn_off("a disk operation timed out");
                 None

@@ -30,6 +30,32 @@ async fn exporter_flush_completes() {
     exporter.shutdown().await;
 }
 
+#[tokio::test]
+async fn an_earlier_shutdown_deadline_shortens_an_existing_drain() {
+    use tokio::{net::TcpListener, time::timeout};
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/v1/traces", listener.local_addr().unwrap());
+    let exporter =
+        Exporter::start_unchecked(test_config(Some(url), None), ExporterLimits::default()).unwrap();
+    let Transport::Http(_, shared) = &exporter.transport else {
+        unreachable!()
+    };
+    exporter.send_traces(vec![0x0a, 0x00]);
+    shared.request_shutdown(Instant::now() + Duration::from_secs(2));
+    // The first drain must be in progress before we tighten its deadline.
+    let (_stalled, _) = timeout(Duration::from_secs(1), listener.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    shared.request_shutdown(Instant::now() + Duration::from_millis(50));
+    let mut stopped = shared.stopped.clone();
+    assert!(timeout(Duration::from_millis(400), stopped.changed())
+        .await
+        .unwrap()
+        .is_err());
+}
+
 #[test]
 fn sends_after_the_worker_is_gone_are_refused_and_counted() {
     let runtime = tokio::runtime::Builder::new_current_thread()
