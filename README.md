@@ -17,7 +17,7 @@ Both share a workspace version. Add the runtime crate that matches your async ru
 
 ```toml
 [dependencies]
-rolly-tokio = "1"
+rolly-tokio = "0.16"
 ```
 
 ```rust
