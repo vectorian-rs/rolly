@@ -44,7 +44,7 @@ tracing::info_span!("process_job", job_id = 42).in_scope(|| {
 guard.shutdown().await;
 ```
 
-Set any endpoint to `None` to disable that signal. Call `guard.shutdown().await` while the Tokio runtime is still running to wait for pending export attempts.
+Set any endpoint to `None` to disable that signal. Call `guard.shutdown().await` while the Tokio runtime is still running to wait for pending export attempts. Dropping the guard also drains, waiting at most one export deadline plus a second, except on a current-thread runtime, where it can only start the drain.
 
 Config structs are `#[non_exhaustive]`. When migrating from a struct literal (even one with `..Default::default()`), start with the config's default or constructor, then set the public fields you need. Use `SpoolConfig::new(dir)` for a disk spool or `MetricsExportConfig::new(service_name)` if you encode metrics in a custom transport.
 
