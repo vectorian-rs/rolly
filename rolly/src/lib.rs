@@ -10,6 +10,7 @@ pub(crate) mod otlp_log;
 pub(crate) mod otlp_metrics;
 pub(crate) mod otlp_trace;
 pub(crate) mod proto;
+mod resource;
 /// On-disk spool that keeps telemetry while the OTLP collector is unreachable.
 ///
 /// A low-level building block for the runtime crates (`rolly-tokio`,
@@ -21,7 +22,9 @@ pub(crate) mod use_metrics;
 
 pub use config::{Compression, LayerConfig, TelemetryConfig};
 pub use headers::OtlpHeaders;
-pub use metrics::{counter, gauge, histogram, Counter, Gauge, Histogram, MetricsRegistry};
+pub use metrics::{
+    counter, gauge, histogram, Counter, Gauge, Histogram, InstrumentOptions, MetricsRegistry,
+};
 pub use metrics_export::{
     collect_and_encode_metrics, collect_and_encode_registry, MetricsExportConfig,
 };

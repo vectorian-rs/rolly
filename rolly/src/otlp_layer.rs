@@ -15,6 +15,7 @@ use crate::otlp_trace::{
     encode_export_trace_request, AnyValue, KeyValue, SpanData, SpanEvent, SpanKind, SpanStatus,
     StatusCode,
 };
+use crate::resource::resource_attributes;
 use crate::trace_id::{generate_span_id, generate_trace_id};
 
 /// Maximum events stored per span to prevent unbounded memory growth.
@@ -260,26 +261,12 @@ pub struct OtlpLayer {
 
 impl OtlpLayer {
     pub fn new(config: OtlpLayerConfig<'_>) -> Self {
-        let mut resource_attrs = vec![
-            KeyValue {
-                key: "service.name".to_string(),
-                value: AnyValue::String(config.service_name.to_string()),
-            },
-            KeyValue {
-                key: "service.version".to_string(),
-                value: AnyValue::String(config.service_version.to_string()),
-            },
-            KeyValue {
-                key: "deployment.environment".to_string(),
-                value: AnyValue::String(config.environment.to_string()),
-            },
-        ];
-        for (k, v) in config.resource_attributes {
-            resource_attrs.push(KeyValue {
-                key: k.clone(),
-                value: AnyValue::String(v.clone()),
-            });
-        }
+        let resource_attrs = resource_attributes(
+            config.service_name,
+            config.service_version,
+            config.environment,
+            config.resource_attributes,
+        );
         Self {
             sink: config.sink,
             resource_attrs,

@@ -70,9 +70,8 @@ pub(super) fn read(lookup: impl Fn(&str) -> Option<String>) -> (TelemetryConfig,
                     match key.as_str() {
                         "service.name" => config.service_name = value,
                         "service.version" => config.service_version = value,
-                        "deployment.environment.name" | "deployment.environment" => {
-                            config.environment = value
-                        }
+                        crate::constants::resource::DEPLOYMENT_ENVIRONMENT_NAME
+                        | "deployment.environment" => config.environment = value,
                         _ => config.resource_attributes.push((key, value)),
                     }
                 }

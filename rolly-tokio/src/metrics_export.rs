@@ -8,6 +8,8 @@ use rolly::{
 use crate::buffer::lock;
 use crate::{ExporterConfig, ExporterLimits, StartError, TelemetryGuard, TokioExporter};
 
+pub(super) const DEFAULT_METRICS_INTERVAL: Duration = Duration::from_secs(60);
+
 pub(super) struct MetricsFlushState {
     config: MetricsExportConfig,
     exporter: TokioExporter,
@@ -80,7 +82,7 @@ impl Default for MetricsConfig {
             service_version: constants::defaults::SERVICE_VERSION.to_string(),
             environment: constants::defaults::ENVIRONMENT.to_string(),
             resource_attributes: Vec::new(),
-            interval: Duration::from_secs(60),
+            interval: DEFAULT_METRICS_INTERVAL,
             limits: ExporterLimits::default(),
             headers: OtlpHeaders::new(),
             compression: Compression::None,

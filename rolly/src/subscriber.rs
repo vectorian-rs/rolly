@@ -10,7 +10,8 @@ use crate::{LayerConfig, TelemetrySink};
 /// Build telemetry layers without installing a global subscriber.
 ///
 /// Returns a composed tracing layer that the caller adds to their own
-/// subscriber registry. The caller owns `.init()` / `.try_init()`.
+/// subscriber registry. The caller owns `.init()` / `.try_init()`. The
+/// returned layer composes with the `tracing-subscriber` 0.3 API.
 ///
 /// This does NOT install a global subscriber, spawn any tasks, or touch
 /// global state. Use this when you need to compose rolly's layers with

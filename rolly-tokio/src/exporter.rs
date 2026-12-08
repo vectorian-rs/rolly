@@ -1,5 +1,6 @@
 mod worker;
 
+use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -192,7 +193,8 @@ impl Exporter {
         }
 
         let headers = delivery::headers(&config.headers).map_err(StartError::InvalidConfig)?;
-        let client = delivery::client(headers).map_err(StartError::HttpClient)?;
+        let client = delivery::client(headers)
+            .map_err(|error| StartError::HttpClient(HttpClientError(error)))?;
         let urls = [config.traces_url, config.logs_url, config.metrics_url];
         let shared = Arc::new(Shared {
             enabled: std::array::from_fn(|i| urls[i].is_some()),
@@ -349,7 +351,7 @@ impl rolly::TelemetrySink for Exporter {
 #[non_exhaustive]
 pub enum StartError {
     /// The HTTP client could not be built (e.g. TLS misconfiguration).
-    HttpClient(reqwest::Error),
+    HttpClient(HttpClientError),
     /// No tokio runtime is active. Call from within a `#[tokio::main]`
     /// or `tokio::runtime::Runtime` context.
     NoRuntime,
@@ -373,6 +375,24 @@ impl std::error::Error for StartError {
             Self::HttpClient(e) => Some(e),
             Self::NoRuntime | Self::InvalidConfig(_) => None,
         }
+    }
+}
+
+/// The HTTP transport could not initialize its client.
+///
+/// The underlying transport error is available through [`std::error::Error::source`].
+#[derive(Debug)]
+pub struct HttpClientError(reqwest::Error);
+
+impl fmt::Display for HttpClientError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(&self.0, f)
+    }
+}
+
+impl std::error::Error for HttpClientError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.0)
     }
 }
 

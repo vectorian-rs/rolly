@@ -9,11 +9,25 @@ pub mod fields {
     pub const HTTP_METHOD: &str = "http.method";
     pub const HTTP_URI: &str = "http.uri";
     pub const HTTP_STATUS_CODE: &str = "http.status_code";
+    /// HTTP request method (OpenTelemetry semantic conventions).
+    pub const HTTP_REQUEST_METHOD: &str = "http.request.method";
+    /// HTTP response status code (OpenTelemetry semantic conventions).
+    pub const HTTP_RESPONSE_STATUS_CODE: &str = "http.response.status_code";
+    /// Path component of a URL, without its query or fragment.
+    pub const URL_PATH: &str = "url.path";
+    /// Full URL. Remove credentials and redact sensitive query values before recording it.
+    pub const URL_FULL: &str = "url.full";
     pub const HTTP_LATENCY_MS: &str = "http.latency_ms";
     pub const CF_REQUEST_ID: &str = "cf.request_id";
     pub const OTEL_KIND: &str = "otel.kind";
     pub const OTEL_STATUS_CODE: &str = "otel.status_code";
     pub const OTEL_STATUS_MESSAGE: &str = "otel.status_message";
+}
+
+/// OTLP resource attribute names.
+pub mod resource {
+    /// Name of the deployment environment (for example `production`).
+    pub const DEPLOYMENT_ENVIRONMENT_NAME: &str = "deployment.environment.name";
 }
 
 /// Default values for config structs.

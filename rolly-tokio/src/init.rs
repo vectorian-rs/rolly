@@ -1,5 +1,4 @@
 use std::sync::Arc;
-use std::time::Duration;
 
 #[cfg(target_os = "linux")]
 use rolly::UseMetricsState;
@@ -7,15 +6,18 @@ use rolly::{LayerConfig, NullSink, TelemetryConfig, TelemetrySink};
 
 #[cfg(target_os = "linux")]
 use crate::metrics_export::spawn_periodic;
-use crate::metrics_export::{metrics_encoding_config, MetricsFlushState};
+use crate::metrics_export::{metrics_encoding_config, MetricsFlushState, DEFAULT_METRICS_INTERVAL};
 use crate::{ExporterConfig, ExporterLimits, StartError, TelemetryGuard, TokioExporter};
 
 /// Errors returned by [`try_init_global`].
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum InitError {
-    /// A global tracing subscriber is already set.
+    /// A global tracing subscriber is already set. The cause uses the
+    /// `tracing-subscriber` 0.3 API.
     SubscriberAlreadySet(tracing_subscriber::util::TryInitError),
+    /// Global initialization settings are invalid (e.g. a zero interval).
+    InvalidConfig(&'static str),
     /// The exporter could not be started (e.g. no tokio runtime, TLS failure).
     Exporter(StartError),
 }
@@ -24,6 +26,7 @@ impl std::fmt::Display for InitError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::SubscriberAlreadySet(e) => write!(f, "global subscriber already set: {}", e),
+            Self::InvalidConfig(msg) => write!(f, "invalid telemetry config: {msg}"),
             Self::Exporter(e) => write!(f, "failed to start exporter: {}", e),
         }
     }
@@ -33,6 +36,7 @@ impl std::error::Error for InitError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::SubscriberAlreadySet(e) => Some(e),
+            Self::InvalidConfig(_) => None,
             Self::Exporter(e) => Some(e),
         }
     }
@@ -82,9 +86,10 @@ pub fn init_global_once(config: TelemetryConfig) -> TelemetryGuard {
 ///
 /// # Errors
 ///
-/// Returns [`InitError::Exporter`] if no tokio runtime is active or the
-/// HTTP client cannot be built. Returns [`InitError::SubscriberAlreadySet`]
-/// if a global tracing subscriber is already installed.
+/// Returns [`InitError::InvalidConfig`] for zero global collection intervals,
+/// [`InitError::Exporter`] if the exporter cannot start, or
+/// [`InitError::SubscriberAlreadySet`] if a global tracing subscriber is
+/// already installed.
 pub fn try_init_global(config: TelemetryConfig) -> Result<TelemetryGuard, InitError> {
     try_init_global_with_limits(config, ExporterLimits::default())
 }
@@ -102,19 +107,19 @@ pub fn try_init_global_with_limits(
     let export_metrics = config.otlp_metrics_endpoint.is_some();
 
     // Reject zero-duration intervals that would panic in tokio::time::interval.
-    if let Some(interval) = config.use_metrics_interval {
-        if interval.is_zero() {
-            return Err(InitError::Exporter(StartError::InvalidConfig(
-                "use_metrics_interval must be > 0",
-            )));
-        }
+    if config
+        .use_metrics_interval
+        .is_some_and(|interval| interval.is_zero())
+    {
+        return Err(InitError::InvalidConfig("use_metrics_interval must be > 0"));
     }
-    if let Some(interval) = config.metrics_flush_interval {
-        if interval.is_zero() {
-            return Err(InitError::Exporter(StartError::InvalidConfig(
-                "metrics_flush_interval must be > 0",
-            )));
-        }
+    if config
+        .metrics_flush_interval
+        .is_some_and(|interval| interval.is_zero())
+    {
+        return Err(InitError::InvalidConfig(
+            "metrics_flush_interval must be > 0",
+        ));
     }
 
     let exporter = if export_traces || export_logs || export_metrics {
@@ -183,7 +188,7 @@ pub fn try_init_global_with_limits(
             ),
             config
                 .metrics_flush_interval
-                .unwrap_or(Duration::from_secs(10)),
+                .unwrap_or(DEFAULT_METRICS_INTERVAL),
         );
         task_handles.push(task);
         Some(state)
