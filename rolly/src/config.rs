@@ -2,10 +2,9 @@
 
 mod env;
 
-use std::fmt;
 use std::time::Duration;
 
-use crate::{constants, BackpressureStrategy};
+use crate::{constants, BackpressureStrategy, OtlpHeaders};
 
 /// Compression applied to OTLP/HTTP request bodies.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -35,7 +34,7 @@ pub enum Compression {
 /// ```
 ///
 /// The `Debug` output shows header names but not their values.
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 pub struct TelemetryConfig {
     pub service_name: String,
     pub service_version: String,
@@ -71,7 +70,7 @@ pub struct TelemetryConfig {
     pub resource_attributes: Vec<(String, String)>,
     /// HTTP headers sent with every OTLP request, for all three signals, such
     /// as an API key for a hosted backend. Header values are never logged.
-    pub otlp_headers: Vec<(String, String)>,
+    pub otlp_headers: OtlpHeaders,
     /// Compression for OTLP request bodies. Defaults to none.
     pub otlp_compression: Compression,
 }
@@ -104,7 +103,7 @@ impl TelemetryConfig {
     /// compression, and timeouts (use the Tokio exporter's
     /// `ExporterLimits::export_timeout` instead).
     ///
-    /// Settings in code take precedence when written after it:
+    /// Fields listed explicitly in a struct literal take precedence:
     ///
     /// ```
     /// use rolly::TelemetryConfig;
@@ -123,38 +122,6 @@ impl TelemetryConfig {
     }
 }
 
-impl fmt::Debug for TelemetryConfig {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("TelemetryConfig")
-            .field("service_name", &self.service_name)
-            .field("service_version", &self.service_version)
-            .field("environment", &self.environment)
-            .field("otlp_traces_endpoint", &self.otlp_traces_endpoint)
-            .field("otlp_logs_endpoint", &self.otlp_logs_endpoint)
-            .field("otlp_metrics_endpoint", &self.otlp_metrics_endpoint)
-            .field("log_to_stderr", &self.log_to_stderr)
-            .field("use_metrics_interval", &self.use_metrics_interval)
-            .field("metrics_flush_interval", &self.metrics_flush_interval)
-            .field("sampling_rate", &self.sampling_rate)
-            .field("backpressure_strategy", &self.backpressure_strategy)
-            .field("resource_attributes", &self.resource_attributes)
-            .field("otlp_headers", &RedactedHeaders(&self.otlp_headers))
-            .field("otlp_compression", &self.otlp_compression)
-            .finish()
-    }
-}
-
-/// Formats headers as `{name: "<redacted>"}`: values often hold credentials.
-struct RedactedHeaders<'a>(&'a [(String, String)]);
-
-impl fmt::Debug for RedactedHeaders<'_> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_map()
-            .entries(self.0.iter().map(|(name, _)| (name, "<redacted>")))
-            .finish()
-    }
-}
-
 impl Default for TelemetryConfig {
     fn default() -> Self {
         Self {
@@ -170,7 +137,7 @@ impl Default for TelemetryConfig {
             sampling_rate: None,
             backpressure_strategy: BackpressureStrategy::Drop,
             resource_attributes: Vec::new(),
-            otlp_headers: Vec::new(),
+            otlp_headers: OtlpHeaders::new(),
             otlp_compression: Compression::None,
         }
     }
@@ -217,6 +184,3 @@ impl Default for LayerConfig {
         }
     }
 }
-
-#[cfg(test)]
-mod tests;

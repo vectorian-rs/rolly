@@ -56,7 +56,7 @@ async fn histogram_arrives_at_collector_with_unit_buckets_counts_and_instance_id
             interval: Duration::from_millis(100),
             // The Collector must accept gzip bodies and ignore extra headers.
             compression: Compression::Gzip,
-            headers: vec![("x-rolly-test".into(), "roundtrip".into())],
+            headers: [("x-rolly-test", "roundtrip")].into(),
             ..config
         },
     )

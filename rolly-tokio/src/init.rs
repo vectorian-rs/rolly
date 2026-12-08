@@ -120,9 +120,9 @@ pub fn try_init_global_with_limits(
     let exporter = if export_traces || export_logs || export_metrics {
         Some(TokioExporter::start_with_limits(
             ExporterConfig {
-                traces_url: signal_url(&config.otlp_traces_endpoint, "traces"),
-                logs_url: signal_url(&config.otlp_logs_endpoint, "logs"),
-                metrics_url: signal_url(&config.otlp_metrics_endpoint, "metrics"),
+                traces_url: signal_url(config.otlp_traces_endpoint.as_deref(), "traces"),
+                logs_url: signal_url(config.otlp_logs_endpoint.as_deref(), "logs"),
+                metrics_url: signal_url(config.otlp_metrics_endpoint.as_deref(), "metrics"),
                 backpressure_strategy: config.backpressure_strategy,
                 headers: config.otlp_headers.clone(),
                 compression: config.otlp_compression,
@@ -197,8 +197,6 @@ pub fn try_init_global_with_limits(
 }
 
 /// The OTLP/HTTP URL of `signal` under a base endpoint, which may end in `/`.
-fn signal_url(endpoint: &Option<String>, signal: &str) -> Option<String> {
-    endpoint
-        .as_deref()
-        .map(|base| format!("{}/v1/{signal}", base.trim_end_matches('/')))
+fn signal_url(endpoint: Option<&str>, signal: &str) -> Option<String> {
+    endpoint.map(|base| format!("{}/v1/{signal}", base.trim_end_matches('/')))
 }

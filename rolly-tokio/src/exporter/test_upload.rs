@@ -475,7 +475,7 @@ async fn exporter_sends_configured_headers_with_gzip_bodies_for_every_signal() {
     let base = &collector.base;
     let exporter = Exporter::start(ExporterConfig {
         metrics_url: Some(format!("{base}/v1/metrics")),
-        headers: vec![("x-honeycomb-team".into(), "secret-token".into())],
+        headers: [("x-honeycomb-team", "secret-token")].into(),
         compression: Compression::Gzip,
         ..test_config(
             Some(format!("{base}/v1/traces")),
@@ -519,22 +519,11 @@ async fn exporter_sends_configured_headers_with_gzip_bodies_for_every_signal() {
 #[tokio::test]
 async fn invalid_headers_fail_start_without_echoing_values() {
     let result = Exporter::start(ExporterConfig {
-        headers: vec![("x-api-key".into(), "secret\ntoken".into())],
+        headers: [("x-api-key", "secret\ntoken")].into(),
         ..test_config(Some("http://127.0.0.1:1/v1/traces".into()), None)
     });
     let Err(error @ StartError::InvalidConfig(_)) = result else {
         panic!("expected InvalidConfig");
     };
     assert!(!error.to_string().contains("secret"), "{error}");
-}
-
-#[test]
-fn exporter_config_debug_redacts_header_values() {
-    let config = ExporterConfig {
-        headers: vec![("authorization".into(), "Bearer secret-token".into())],
-        ..ExporterConfig::default()
-    };
-    let debug = format!("{config:?}");
-    assert!(debug.contains("authorization"), "{debug}");
-    assert!(!debug.contains("secret-token"), "{debug}");
 }

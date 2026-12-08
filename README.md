@@ -21,7 +21,7 @@ rolly-tokio = "0.16"
 ```
 
 ```rust
-use rolly_tokio::{init_global_once, BackpressureStrategy, Compression, TelemetryConfig};
+use rolly_tokio::{init_global_once, BackpressureStrategy, Compression, OtlpHeaders, TelemetryConfig};
 use std::time::Duration;
 
 let _guard = init_global_once(TelemetryConfig {
@@ -37,7 +37,7 @@ let _guard = init_global_once(TelemetryConfig {
     sampling_rate: Some(0.1),     // export 10% of traces
     backpressure_strategy: BackpressureStrategy::Drop,
     resource_attributes: vec![],
-    otlp_headers: vec![],
+    otlp_headers: OtlpHeaders::new(),
     otlp_compression: Compression::None,
 });
 
@@ -51,7 +51,7 @@ Set any endpoint to `None` to disable that signal. Hold the guard until shutdown
 
 ### Hosted backends, compression and environment variables
 
-Backends that authenticate with a header, such as an API key, take it in `otlp_headers`; it is sent with every request for all three signals. Header values never appear in logs or in the configs' `Debug` output. `Compression::Gzip` gzips request bodies:
+Backends that authenticate with a header, such as an API key, take it in `otlp_headers`, an `OtlpHeaders` built from `(name, value)` pairs; it is sent with every request for all three signals. Header values never appear in logs or in the configs' `Debug` output. `Compression::Gzip` gzips request bodies:
 
 ```rust
 use rolly_tokio::{init_global_once, Compression, TelemetryConfig};
@@ -59,7 +59,7 @@ use rolly_tokio::{init_global_once, Compression, TelemetryConfig};
 let _guard = init_global_once(TelemetryConfig {
     service_name: "my-service".into(),
     otlp_traces_endpoint: Some("https://api.honeycomb.io".into()),
-    otlp_headers: vec![("x-honeycomb-team".into(), api_key)],
+    otlp_headers: [("x-honeycomb-team", api_key)].into(),
     otlp_compression: Compression::Gzip,
     ..TelemetryConfig::default()
 });

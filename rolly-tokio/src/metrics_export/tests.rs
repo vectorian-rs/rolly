@@ -109,7 +109,7 @@ async fn standalone_metrics_send_configured_headers_with_gzip_bodies() {
     let registry = Arc::new(MetricsRegistry::new());
     registry.counter("requests", "").add(3, &[]);
     let config = MetricsConfig {
-        headers: vec![("x-api-key".into(), "secret-token".into())],
+        headers: [("x-api-key", "secret-token")].into(),
         compression: Compression::Gzip,
         ..MetricsConfig::default()
     };

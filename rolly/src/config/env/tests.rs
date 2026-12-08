@@ -1,13 +1,11 @@
-use std::collections::HashMap;
-
 use super::*;
 
 fn read_vars(vars: &[(&str, &str)]) -> (TelemetryConfig, Vec<String>) {
-    let vars: HashMap<String, String> = vars
-        .iter()
-        .map(|(k, v)| (k.to_string(), v.to_string()))
-        .collect();
-    read(|name| vars.get(name).cloned())
+    read(|name| {
+        vars.iter()
+            .find(|(key, _)| *key == name)
+            .map(|(_, value)| value.to_string())
+    })
 }
 
 fn pairs(list: &[(&str, &str)]) -> Vec<(String, String)> {
@@ -108,7 +106,7 @@ fn headers_are_split_trimmed_and_percent_decoded() {
     assert!(warnings.is_empty());
     assert_eq!(
         config.otlp_headers,
-        pairs(&[
+        OtlpHeaders::from([
             ("x-honeycomb-team", "abc123"),
             ("Authorization", "Basic dXNlcjpwYXNz"),
             ("x-empty", ""),

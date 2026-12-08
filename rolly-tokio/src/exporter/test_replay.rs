@@ -72,7 +72,7 @@ async fn replayed_batches_carry_headers_and_are_gzipped_from_uncompressed_spool(
     let dir = TempDir::new("replay-headers-gzip");
     let mut collector = collector("503 Service Unavailable").await;
     let (mut config, limits) = spooling_exporter(&collector.base, &dir.0);
-    config.headers = vec![("x-api-key".into(), "secret-token".into())];
+    config.headers = [("x-api-key", "secret-token")].into();
     config.compression = Compression::Gzip;
     let exporter = Exporter::start_with_limits(config, limits).unwrap();
 
