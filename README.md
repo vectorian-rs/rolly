@@ -270,7 +270,7 @@ On platforms without Unix modes, configure equivalent permissions yourself.
 
 ## OTel Semantic Fields
 
-All three signals now emit the resource attribute `deployment.environment.name` instead of `deployment.environment`. Update dashboards, alerts, and Collector rules that query the legacy key. If you need both temporarily, add `deployment.environment` explicitly to `resource_attributes`; an explicit `deployment.environment.name` overrides the configured `environment` value.
+All three signals now emit the resource attribute `deployment.environment.name` instead of `deployment.environment`. Update dashboards, alerts, and Collector rules that query the legacy key. If you need both temporarily, add `deployment.environment` explicitly to `resource_attributes`, or set it in `OTEL_RESOURCE_ATTRIBUTES`, where it also sets `environment`; an explicit `deployment.environment.name` overrides the configured `environment` value.
 
 For new instrumentation, `constants::fields` provides `HTTP_REQUEST_METHOD`, `HTTP_RESPONSE_STATUS_CODE`, `URL_PATH`, and `URL_FULL`. Legacy constants retain their values and are not rewritten on export. Choose a URL field based on what you actually record; a path is not a full URL.
 
