@@ -4,6 +4,7 @@
 
 - [Project README](../README.md): supported crates, setup examples, metrics, and Tokio delivery/disk-buffer semantics.
 - [Current state and path to 1.0](prds/prd-rolly-v3.md): supported scope, architecture, and release gates.
+- [Verification gaps and optional release checks](verification-gaps.md): open allocation failure, Vector runbook, and historical exporter model scope.
 - [Benchmark methodology](benchmark-methodology.md): benchmark targets, reproducibility, and interpreting committed results.
 - [Source layout plan](source-layout-plan.md): proposed internal refactoring, not a description of completed work.
 

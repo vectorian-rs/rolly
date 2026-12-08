@@ -26,7 +26,9 @@ Formal models proving safety and liveness properties of rolly's concurrency prot
 
 ### Properties verified
 
-#### exporter.tla
+#### exporter.tla (historical channel model only)
+
+These properties apply to the model below, not the current Tokio buffer and replay implementation. A current model would need byte-budget/eviction and in-flight accounting, flush/shutdown acknowledgments, and disk-spool recovery, retention, retries, and replay. Until that work is done, use implementation tests for those paths; a successful check of this model is not a current exporter release gate.
 
 - **ChannelBounded** (safety): `Len(channel) <= Capacity` always
 - **DataConservation** (safety): `dropped + in_channel + in_batch + in_flight + exported = total_sent`

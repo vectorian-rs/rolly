@@ -6,7 +6,11 @@
  * to the exporter loop, which batches items and dispatches concurrent
  * exports bounded by a semaphore.
  *
- * Corresponds to: src/exporter.rs
+ * Historical model: this describes the earlier channel-based exporter.
+ * It does NOT model the current byte-budgeted Tokio buffer, eviction and
+ * in-flight byte accounting, or disk-spool recovery/replay. Its invariants
+ * and liveness properties are not proofs of the current implementation.
+ * See ../README.md for verification scope and commands.
  *)
 
 EXTENDS Integers, Sequences, FiniteSets, TLC
