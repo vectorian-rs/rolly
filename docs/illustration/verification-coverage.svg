@@ -58,8 +58,8 @@
     <circle cx="22" cy="299" r="2" fill="#2563eb"/><text x="30" y="303" class="item">hex_nibble_all_bytes</text>
     <circle cx="22" cy="314" r="2" fill="#2563eb"/><text x="30" y="318" class="item">hex_to_bytes_16_length_check</text>
 
-    <!-- src/metrics.rs -->
-    <text x="15" y="340" class="file-hdr">src/metrics.rs</text>
+    <!-- src/metrics/kani_proofs.rs -->
+    <text x="15" y="340" class="file-hdr">src/metrics/kani_proofs.rs</text>
     <circle cx="22" cy="352" r="2" fill="#2563eb"/><text x="30" y="356" class="item">attrs_hash_no_panic</text>
     <circle cx="22" cy="367" r="2" fill="#2563eb"/><text x="30" y="371" class="item">attrs_hash_order_independent</text>
     <circle cx="22" cy="382" r="2" fill="#2563eb"/><text x="30" y="386" class="item">attrs_hash_empty_is_zero</text>
