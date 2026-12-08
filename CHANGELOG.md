@@ -38,7 +38,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The histogram bucket Kani proof now checks the bucket function production uses, including inclusive upper bounds.
 
 ### Removed
-- `rolly-monoio` is no longer part of the workspace and is not released. Its source is parked in `rnd/rolly-monoio`; the published 0.16 crate stays on crates.io.
+- `rolly-monoio` is no longer part of the workspace and is not released. Its source is removed from the repository; the 0.16 source remains at the `v0.16.0` tag, and the published 0.16 crate stays on crates.io.
 
 ### Fixed
 - A panicking metrics upload no longer stops metrics export for the rest of the process.
