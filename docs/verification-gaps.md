@@ -1,6 +1,6 @@
 # Verification gaps and optional release checks
 
-Follow-up to [readiness #65](https://github.com/vectorian-rs/rolly/issues/65). Passing ordinary workspace CI is not evidence that the benchmark, optional Vector test, or formal tools have run. These checks do not replace the remaining release checklist.
+Follow-up to [readiness #65](https://github.com/vectorian-rs/rolly/issues/65). Passing ordinary workspace CI is not evidence that the benchmark, optional Vector test, or all formal tools have run. Check the dedicated Exporter Models workflow separately for the current TLC profiles; Kani, fuzzing, and registry-model checking remain separate activities. These checks do not replace the remaining release checklist.
 
 ## Unsorted-attribute allocation failure: open
 
@@ -38,8 +38,8 @@ The config mount is `rolly/tests/vector-e2e.yaml`; both Compose and the test use
 
 Record the source commit, toolchain, image digest (the Compose tag floats), test exit status, and startup logs with release evidence. A successful run checks decoded traces, logs, and metrics; it does **not** establish bounded overload, drop accounting, outage/restart replay, soak stability, or a shutdown deadline. Those remain separate checks.
 
-## Exporter TLA+ model: historical, not current transport coverage
+## Exporter TLA+ models: current protocols, bounded abstractions
 
-[`exporter.tla`](../rolly/verification/specs/exporter.tla) describes the **old bounded MPSC data channel**, batching, and semaphore-limited exports. Its `ChannelBounded`, `DataConservation`, flush, and shutdown properties apply to that model only. It does not model the current byte-budgeted Tokio buffer, eviction/in-flight byte accounting, or disk-spool recovery and replay.
+The historical channel model has been replaced. [`exporter.tla`](../rolly/verification/specs/exporter.tla) now models charged-byte buffering, largest-signal/FIFO eviction, reservations, the separate snapshot slot, and flush/shutdown barriers. [`spool_replay.tla`](../rolly/verification/specs/spool_replay.tla) models segment retention, per-signal replay, merge splitting, verdict-specific consume/backoff, disk disable, and restart recovery—including duplicate delivery.
 
-Checking that model is not a proof of the current transport or a completed release gate. Updating the model is future work; current buffer/replay implementation tests remain necessary. See the [verification guide](../rolly/verification/README.md) for model commands and scope. No TLA+ behavior or proof result is changed by documenting this limitation.
+The two models are checked separately, not as a proved composition or Rust refinement. Eight finite profiles check their safety and conditional liveness properties; mutation and reachable-behavior checks test the checks themselves. They do not prove filesystem safety, exact drop counters, end-to-end delivery, or an overall shutdown deadline. Keep implementation tests and release checks for those paths. See the [source mapping and limitations](../rolly/verification/specs/exporter-model.md) and [repeatable verification commands](../rolly/verification/README.md).

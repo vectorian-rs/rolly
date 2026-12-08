@@ -270,7 +270,7 @@ rolly hand-rolls the protobuf wire format. 7 direct dependencies. The wire forma
 ## Verification
 
 - 20 Kani proof harnesses for protobuf encoding correctness
-- 2 TLA+ specifications (exporter protocol, metrics registry concurrency)
+- 3 TLA+ specifications (byte-budgeted exporter/control, spool/replay, metrics registry concurrency); [bounded scopes and repeatable checks](rolly/verification/README.md)
 - 3 cargo-fuzz targets for crash/panic freedom
 - 9 proptests for roundtrip encoding
 - Wire-compatibility tests: rolly encodes, prost/opentelemetry-proto decodes

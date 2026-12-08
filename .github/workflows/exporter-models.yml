@@ -1,0 +1,56 @@
+name: Exporter Models
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/exporter-models.yml'
+      - 'rolly/verification/**'
+      - 'rolly/src/spool.rs'
+      - 'rolly/src/spool/**'
+      - 'rolly-tokio/src/**'
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/exporter-models.yml'
+      - 'rolly/verification/**'
+      - 'rolly/src/spool.rs'
+      - 'rolly/src/spool/**'
+      - 'rolly-tokio/src/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  exporter-models:
+    name: Byte buffer and spool replay (TLC)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.x'
+      - name: Fetch pinned TLC
+        shell: bash
+        run: |
+          curl --fail --location --retry 3 \
+            https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar \
+            -o "$RUNNER_TEMP/tla2tools.jar"
+          echo "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88  $RUNNER_TEMP/tla2tools.jar" | sha256sum --check
+      - name: Check profiles, mutations, and reachable behavior
+        run: |
+          python3 rolly/verification/check_exporter_models.py \
+            --jar "$RUNNER_TEMP/tla2tools.jar" --workers 2 \
+            --negative-checks --log-dir target/tla-logs
+      - name: Preserve TLC evidence and expected counterexamples
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: exporter-model-logs
+          path: target/tla-logs
+          if-no-files-found: warn

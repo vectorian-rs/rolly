@@ -1,639 +1,303 @@
 --------------------------- MODULE exporter ---------------------------
 (*
- * TLA+ specification of the rolly exporter channel protocol.
- *
- * Models the message flow from producers through a bounded MPSC channel
- * to the exporter loop, which batches items and dispatches concurrent
- * exports bounded by a semaphore.
- *
- * Historical model: this describes the earlier channel-based exporter.
- * It does NOT model the current byte-budgeted Tokio buffer, eviction and
- * in-flight byte accounting, or disk-spool recovery/replay. Its invariants
- * and liveness properties are not proofs of the current implementation.
- * See ../README.md for verification scope and commands.
+ * Current Tokio exporter memory/control model (not the test MPSC transport).
+ * Source correspondence and abstraction boundaries: exporter-model.md.
+ * Costs are charged-byte units (body length + PAYLOAD_OVERHEAD), not counts.
+ * Disk appends are terminal handoffs here; spool_replay.tla models their
+ * retention, recovery, and replay separately. There is no claim of refinement
+ * or end-to-end/exactly-once delivery. This is hand-written TLA+, not PlusCal.
  *)
-
 EXTENDS Integers, Sequences, FiniteSets, TLC
 
-CONSTANTS
-    Capacity,        \* Bounded channel capacity
-    BatchSize,       \* Flush when batch reaches this size
-    NumProducers,    \* Number of concurrent producer processes
-    MaxConcurrent    \* Semaphore bound on in-flight exports
+CONSTANTS SignalCount, PayloadCosts, SnapshotCosts, ByteLimit,
+          SnapshotLimit, BatchSize, MaxConcurrent, DiskEnabled
 
-ASSUME Capacity \in Nat \ {0}
-ASSUME BatchSize \in Nat \ {0}
-ASSUME NumProducers \in Nat \ {0}
-ASSUME MaxConcurrent \in Nat \ {0}
+SmallPayloadCosts == <<1, 2, 1>>
+SmallSnapshotCosts == <<1, 1>>
+BoundarySnapshotCosts == <<1, 2, 1>>
+BoundaryPayloadCosts == <<3, 1, 2, 1>>
+EvictionPayloadCosts == <<1, 2, 2>>
+NoSnapshots == <<>>
+Signals == 1..SignalCount
+Payloads == 1..Len(PayloadCosts)
+Snapshots == 1..Len(SnapshotCosts)
+Slots == 1..MaxConcurrent
+Verdicts == {"Taken", "Refused", "Unanswered", "Down", "Failed"}
+ASSUME /\ SignalCount > 0 /\ ByteLimit >= 2 /\ SnapshotLimit > 0
+       /\ BatchSize > 0 /\ MaxConcurrent > 0
+       /\ \A p \in Payloads : PayloadCosts[p] > 0
+       /\ \A p \in Snapshots : SnapshotCosts[p] >= 0
+       /\ DiskEnabled \in BOOLEAN
 
-Producers == 1..NumProducers
+SeqSet(xs) == {xs[i] : i \in 1..Len(xs)}
+RECURSIVE Cost(_)
+Cost(xs) == IF xs = <<>> THEN 0
+            ELSE PayloadCosts[Head(xs)] + Cost(Tail(xs))
+RECURSIVE SumQueues(_, _)
+SumQueues(qs, n) == IF n = 0 THEN 0
+                   ELSE Cost(qs[n]) + SumQueues(qs, n - 1)
+QueueBytes(qs) == SumQueues(qs, SignalCount)
+QueueIds(qs) == UNION {SeqSet(qs[s]) : s \in Signals}
 
-\* Message types matching ExportMessage enum
-MsgData    == "Data"
-MsgFlush   == "Flush"
-MsgShut    == "Shutdown"
+(* Exactly Buffer::push's largest-queued-byte choice, including Rust's
+ * max_by_key last-index tie break after preferring the incoming signal. *)
+Largest(qs, incoming) ==
+    LET biggest == {s \in Signals : \A t \in Signals : Cost(qs[s]) >= Cost(qs[t])}
+    IN IF incoming \in biggest THEN incoming
+       ELSE CHOOSE s \in biggest : \A t \in biggest : s >= t
+RECURSIVE Trim(_, _, _)
+Trim(qs, incoming, flight) ==
+    IF QueueBytes(qs) + flight <= ByteLimit THEN qs
+    ELSE LET s == Largest(qs, incoming)
+         IN Trim([qs EXCEPT ![s] = Tail(@)], incoming, flight)
 
-(*--algorithm exporter
+(* Prefixes, not arbitrary subsets: batching preserves per-signal FIFO. *)
+Prefix(xs, n) == SubSeq(xs, 1, n)
+Suffix(xs, n) == SubSeq(xs, n + 1, Len(xs))
+Idle == [kind |-> "idle", data |-> <<>>, signal |-> 1,
+         phase |-> "idle", verdict |-> "Unknown"]
+Active(j) == j.phase \in {"upload", "append"}
+DataIds(js) == UNION {IF js[k].kind = "data" /\ Active(js[k])
+                         THEN SeqSet(js[k].data) ELSE {} : k \in Slots}
+SnapIds(js) == UNION {IF js[k].kind = "snapshot" /\ Active(js[k])
+                         THEN SeqSet(js[k].data) ELSE {} : k \in Slots}
+RECURSIVE FlightCost(_, _)
+FlightCost(js, n) == IF n = 0 THEN 0
+    ELSE (IF js[n].kind = "data" /\ Active(js[n]) THEN Cost(js[n].data) ELSE 0)
+         + FlightCost(js, n - 1)
 
-variables
-    \* Bounded MPSC channel (sequence, max length = Capacity)
-    channel = <<>>,
+VARIABLES queues, jobs, nextPayload, nextSnapshot, pending,
+          dropped, failed, taken, stored, snapRetired,
+          holdBack, ready, control, barrier, takeSnapshot, closed, flushDone,
+          flushWitness, shutdownWitness
+vars == <<queues, jobs, nextPayload, nextSnapshot, pending,
+          dropped, failed, taken, stored, snapRetired,
+          holdBack, ready, control, barrier, takeSnapshot, closed, flushDone,
+          flushWitness, shutdownWitness>>
 
-    \* Exporter's accumulated batch
-    batch = <<>>,
+FlightBytes == FlightCost(jobs, MaxConcurrent)
+Busy == {k \in Slots : jobs[k].kind # "idle"}
+Draining == control \in {"flushDrain", "shutdownDrain"}
+Running == control # "stopped"
+PendingIds == IF pending = 0 THEN {} ELSE {pending}
+BeforeBarrier == {p \in QueueIds(queues) : p < barrier}
+SnapFlight == SnapIds(jobs)
 
-    \* Number of in-flight export tasks (bounded by MaxConcurrent)
-    in_flight = 0,
+Init ==
+    /\ queues = [s \in Signals |-> <<>>]
+    /\ jobs = [k \in Slots |-> Idle]
+    /\ nextPayload = 1 /\ nextSnapshot = 1 /\ pending = 0
+    /\ dropped = {} /\ failed = {} /\ taken = {} /\ stored = {}
+    /\ snapRetired = {}
+    /\ holdBack = [s \in Signals |-> FALSE]
+    /\ ready = [s \in Signals |-> FALSE]
+    /\ control = "none" /\ barrier = 1 /\ takeSnapshot = TRUE
+    /\ closed = FALSE /\ flushDone = FALSE
+    /\ flushWitness = {} /\ shutdownWitness = {}
 
-    \* Total items successfully exported
-    exported = 0,
+Push(s) ==
+    /\ nextPayload \in Payloads
+    /\ LET p == nextPayload
+           accepted == ~closed /\ PayloadCosts[p] <= ByteLimit \div 2
+           added == [queues EXCEPT ![s] = Append(@, p)]
+           trimmed == IF accepted THEN Trim(added, s, FlightBytes) ELSE queues
+       IN /\ queues' = trimmed
+          /\ dropped' = dropped \cup
+                (IF accepted THEN QueueIds(added) \ QueueIds(trimmed) ELSE {p})
+    /\ nextPayload' = nextPayload + 1
+    /\ UNCHANGED <<jobs, nextSnapshot, pending, failed, taken, stored,
+          snapRetired, holdBack, ready, control, barrier, takeSnapshot, closed,
+          flushDone, flushWitness, shutdownWitness>>
 
-    \* Total items dropped due to full channel
-    dropped = 0,
+ReplaceSnapshot ==
+    /\ nextSnapshot \in Snapshots
+    /\ LET accept == ~closed /\ SnapshotCosts[nextSnapshot] <= SnapshotLimit
+       IN /\ pending' = IF accept THEN nextSnapshot ELSE pending
+          /\ snapRetired' = snapRetired \cup
+               (IF accept THEN PendingIds ELSE {nextSnapshot})
+    /\ nextSnapshot' = nextSnapshot + 1
+    /\ UNCHANGED <<queues, jobs, nextPayload, dropped, failed, taken, stored,
+          holdBack, ready, control, barrier, takeSnapshot, closed,
+          flushDone, flushWitness, shutdownWitness>>
 
-    \* Total items sent by all producers (Data messages attempted)
-    total_sent = 0,
+Tick ==
+    /\ Running /\ ~Draining
+    /\ ready' = [s \in Signals |-> queues[s] # <<>>]
+    /\ UNCHANGED <<queues, jobs, nextPayload, nextSnapshot, pending,
+          dropped, failed, taken, stored, snapRetired, holdBack,
+          control, barrier, takeSnapshot, closed, flushDone,
+          flushWitness, shutdownWitness>>
 
-    \* Flush reply channels: set of producer IDs awaiting reply
-    flush_pending = {},
+Eligible(s, n) ==
+    /\ n \in 1..BatchSize /\ n <= Len(queues[s])
+    /\ Draining \/ ready[s] \/ Len(queues[s]) >= BatchSize
+    /\ ~Draining \/ \A p \in SeqSet(Prefix(queues[s], n)) : p < barrier
+    /\ Cost(Prefix(queues[s], n)) + FlightBytes <= ByteLimit \div 2
+TakeData(s, k) ==
+    /\ Running /\ k \notin Busy
+    /\ \E n \in 1..BatchSize :
+         /\ Eligible(s, n)
+         /\ ~Eligible(s, n + 1)
+         /\ jobs' = [jobs EXCEPT ![k] =
+              [kind |-> "data", data |-> Prefix(queues[s], n), signal |-> s,
+               phase |-> IF DiskEnabled /\ holdBack[s] THEN "append" ELSE "upload",
+               verdict |-> "Unknown"]]
+         /\ queues' = [queues EXCEPT ![s] = Suffix(@, n)]
+         /\ ready' = [ready EXCEPT ![s] = @ /\ Len(queues'[s]) > 0]
+    /\ UNCHANGED <<nextPayload, nextSnapshot, pending, dropped, failed, taken,
+          stored, snapRetired, holdBack, control, barrier, takeSnapshot,
+          closed, flushDone, flushWitness, shutdownWitness>>
 
-    \* Whether the exporter loop has terminated
-    terminated = FALSE,
+TakeSnap(k) ==
+    /\ Running /\ k \notin Busy /\ pending # 0 /\ SnapFlight = {}
+    /\ ~Draining \/ takeSnapshot
+    /\ jobs' = [jobs EXCEPT ![k] =
+          [kind |-> "snapshot", data |-> <<pending>>, signal |-> SignalCount,
+           phase |-> "upload", verdict |-> "Unknown"]]
+    /\ pending' = 0
+    /\ takeSnapshot' = IF Draining THEN FALSE ELSE takeSnapshot
+    /\ UNCHANGED <<queues, nextPayload, nextSnapshot, dropped, failed, taken,
+          stored, snapRetired, holdBack, ready, control, barrier, closed,
+          flushDone, flushWitness, shutdownWitness>>
 
-    \* Whether shutdown has been sent
-    shutdown_sent = FALSE,
+(* HTTP retries and deadlines collapse to the actual delivery::Verdict.
+ * Taken includes partial/invalid ACKs: it is NOT a delivered-item count. *)
+Upload(k, v) ==
+    /\ jobs[k].phase = "upload"
+    /\ LET j == jobs[k]
+           spill == j.kind = "data" /\ DiskEnabled /\ v \in {"Down", "Unanswered"}
+           ids == IF j.kind = "data" THEN SeqSet(j.data) ELSE {}
+       IN /\ jobs' = [jobs EXCEPT ![k].verdict = v,
+                         ![k].phase = IF spill THEN "append" ELSE "done"]
+          /\ taken' = taken \cup (IF v = "Taken" THEN ids ELSE {})
+          /\ failed' = failed \cup (IF ~spill /\ v # "Taken" THEN ids ELSE {})
+          /\ snapRetired' = snapRetired \cup
+               (IF j.kind = "snapshot" THEN SeqSet(j.data) ELSE {})
+    /\ UNCHANGED <<queues, nextPayload, nextSnapshot, pending, dropped, stored,
+          holdBack, ready, control, barrier, takeSnapshot, closed, flushDone,
+          flushWitness, shutdownWitness>>
 
-    \* Per-producer: how many data messages to send before flush/shutdown
-    \* Each producer sends 2 Data, then 1 Flush, then is done.
-    \* The last producer also sends Shutdown after its flush completes.
-    producer_phase = [p \in Producers |-> "data1"],
+(* Reservation is retained across the append, released even on failure.
+ * Unknown means held back: losing an untried batch counts as dropped,
+ * unlike losing one whose upload already failed. *)
+AppendDone(k, ok) ==
+    /\ jobs[k].phase = "append"
+    /\ LET ids == SeqSet(jobs[k].data)
+       IN /\ stored' = stored \cup (IF ok THEN ids ELSE {})
+          /\ dropped' = dropped \cup
+               (IF ~ok /\ jobs[k].verdict = "Unknown" THEN ids ELSE {})
+          /\ failed' = failed \cup
+               (IF ~ok /\ jobs[k].verdict # "Unknown" THEN ids ELSE {})
+    /\ jobs' = [jobs EXCEPT ![k].phase = "done"]
+    /\ UNCHANGED <<queues, nextPayload, nextSnapshot, pending, taken,
+          snapRetired, holdBack, ready, control, barrier, takeSnapshot, closed,
+          flushDone, flushWitness, shutdownWitness>>
 
-    \* Tick flag: models the interval timer firing
-    tick_fired = FALSE;
+(* JoinSet slots remain occupied after the reservation has been released. *)
+Reap(k) ==
+    /\ jobs[k].phase = "done"
+    /\ holdBack' = [holdBack EXCEPT ![jobs[k].signal] =
+           CASE jobs[k].verdict \in {"Down", "Unanswered"} -> TRUE
+             [] jobs[k].verdict \in {"Taken", "Refused"} -> FALSE
+             [] OTHER -> @]
+    /\ jobs' = [jobs EXCEPT ![k] = Idle]
+    /\ UNCHANGED <<queues, nextPayload, nextSnapshot, pending, dropped, failed,
+          taken, stored, snapRetired, ready, control, barrier, takeSnapshot,
+          closed, flushDone, flushWitness, shutdownWitness>>
 
-\* ---------------------------------------------------------------
-\* Macro: try to enqueue a message (non-blocking, like try_send)
-\* ---------------------------------------------------------------
-macro try_send(msg, success) begin
-    if Len(channel) < Capacity then
-        channel := Append(channel, msg);
-        success := TRUE;
-    else
-        success := FALSE;
-    end if;
-end macro;
+RequestFlush ==
+    /\ control = "none" /\ ~flushDone /\ control' = "flushQueued"
+    /\ UNCHANGED <<queues, jobs, nextPayload, nextSnapshot, pending,
+          dropped, failed, taken, stored, snapRetired, holdBack, ready,
+          barrier, takeSnapshot, closed, flushDone, flushWitness, shutdownWitness>>
+RequestShutdown ==
+    /\ control = "none" /\ flushDone /\ control' = "shutdownQueued"
+    /\ UNCHANGED <<queues, jobs, nextPayload, nextSnapshot, pending,
+          dropped, failed, taken, stored, snapRetired, holdBack, ready,
+          barrier, takeSnapshot, closed, flushDone, flushWitness, shutdownWitness>>
+Receive ==
+    /\ control \in {"flushQueued", "shutdownQueued"}
+    /\ control' = IF control = "flushQueued" THEN "flushDrain" ELSE "shutdownDrain"
+    /\ barrier' = nextPayload
+    /\ takeSnapshot' = TRUE
+    /\ closed' = (control = "shutdownQueued")
+    /\ UNCHANGED <<queues, jobs, nextPayload, nextSnapshot, pending,
+          dropped, failed, taken, stored, snapRetired, holdBack, ready,
+          flushDone, flushWitness, shutdownWitness>>
+Acknowledge ==
+    /\ Draining /\ Busy = {} /\ BeforeBarrier = {}
+    /\ pending = 0 \/ ~takeSnapshot
+    /\ control' = IF control = "flushDrain" THEN "none" ELSE "stopped"
+    /\ flushDone' = TRUE
+    /\ flushWitness' = IF control = "flushDrain"
+          THEN BeforeBarrier \cup DataIds(jobs)
+               \cup (IF Busy # {} \/ (pending # 0 /\ takeSnapshot) THEN {0} ELSE {})
+          ELSE flushWitness
+    /\ shutdownWitness' = IF control = "shutdownDrain"
+          THEN QueueIds(queues) \cup DataIds(jobs)
+               \cup (IF Busy # {} \/ (pending # 0 /\ takeSnapshot) THEN {0} ELSE {})
+          ELSE shutdownWitness
+    (* Worker::drop discards a snapshot replaced after the one drain took. *)
+    /\ snapRetired' = snapRetired \cup
+         (IF control = "shutdownDrain" THEN PendingIds ELSE {})
+    /\ pending' = IF control = "shutdownDrain" THEN 0 ELSE pending
+    /\ UNCHANGED <<queues, jobs, nextPayload, nextSnapshot, dropped, failed,
+          taken, stored, holdBack, ready, barrier, takeSnapshot, closed>>
 
-\* ---------------------------------------------------------------
-\* Producer process: sends Data, Flush messages via try_send
-\* ---------------------------------------------------------------
-fair process producer \in Producers
-variables
-    send_ok = FALSE;
-begin
-P_Loop:
-    while producer_phase[self] /= "done" do
-        if producer_phase[self] = "data1" then
-            \* First data message
-            total_sent := total_sent + 1;
-            try_send(MsgData, send_ok);
-            if ~send_ok then
-                dropped := dropped + 1;
-            end if;
-            producer_phase[self] := "data2";
+Next == (\E s \in Signals : Push(s)) \/ ReplaceSnapshot \/ Tick
+    \/ (\E s \in Signals, k \in Slots : TakeData(s, k))
+    \/ (\E k \in Slots : TakeSnap(k) \/ Reap(k)
+          \/ (\E v \in Verdicts : Upload(k, v))
+          \/ (\E ok \in BOOLEAN : AppendDone(k, ok)))
+    \/ RequestFlush \/ RequestShutdown \/ Receive \/ Acknowledge
 
-        elsif producer_phase[self] = "data2" then
-            \* Second data message
-            total_sent := total_sent + 1;
-            try_send(MsgData, send_ok);
-            if ~send_ok then
-                dropped := dropped + 1;
-            end if;
-            producer_phase[self] := "flush";
+Spec == Init /\ [][Next]_vars
+    /\ WF_vars(Tick) /\ WF_vars(RequestFlush) /\ WF_vars(RequestShutdown)
+    /\ WF_vars(Receive) /\ WF_vars(Acknowledge)
+    /\ (\A s \in Signals : WF_vars(\E k \in Slots : TakeData(s, k)))
+    /\ WF_vars(\E k \in Slots : TakeSnap(k))
+    /\ (\A k \in Slots : WF_vars(Reap(k))
+          /\ WF_vars(\E v \in Verdicts : Upload(k, v))
+          /\ WF_vars(\E ok \in BOOLEAN : AppendDone(k, ok)))
 
-        elsif producer_phase[self] = "flush" then
-            \* Flush uses blocking send (await space)
-            await Len(channel) < Capacity;
-            channel := Append(channel, MsgFlush);
-            producer_phase[self] := "wait_flush";
-
-        elsif producer_phase[self] = "wait_flush" then
-            \* Wait for flush reply
-            await self \notin flush_pending;
-            if self = NumProducers then
-                \* Last producer sends shutdown
-                producer_phase[self] := "shutdown";
-            else
-                producer_phase[self] := "done";
-            end if;
-
-        elsif producer_phase[self] = "shutdown" then
-            \* Shutdown uses blocking send
-            await Len(channel) < Capacity;
-            channel := Append(channel, MsgShut);
-            shutdown_sent := TRUE;
-            producer_phase[self] := "done";
-        end if;
-    end while;
-end process;
-
-\* ---------------------------------------------------------------
-\* Timer process: periodically sets tick_fired
-\* ---------------------------------------------------------------
-fair process timer = 0
-begin
-T_Loop:
-    while ~terminated do
-        tick_fired := TRUE;
-    T_Wait:
-        await ~tick_fired \/ terminated;
-    end while;
-end process;
-
-\* ---------------------------------------------------------------
-\* Export completion process: models async task completion
-\* (each in-flight export eventually completes)
-\* ---------------------------------------------------------------
-fair process completer = NumProducers + 1
-begin
-C_Loop:
-    while ~terminated \/ in_flight > 0 do
-        await in_flight > 0;
-        \* One export task completes
-        exported := exported + 1;
-        in_flight := in_flight - 1;
-    end while;
-end process;
-
-\* ---------------------------------------------------------------
-\* Exporter loop: biased select — channel first, then tick
-\* ---------------------------------------------------------------
-fair process exporter_loop = NumProducers + 2
-variables
-    msg = "none",
-    flush_requester = 0;
-begin
-E_Loop:
-    while ~terminated do
-        \* Biased select: prefer channel over tick
-        if Len(channel) > 0 then
-            \* Receive from channel
-            msg := Head(channel);
-            channel := Tail(channel);
-
-            if msg = MsgData then
-                batch := Append(batch, MsgData);
-                \* Check if batch is full
-                if Len(batch) >= BatchSize then
-                    goto E_FlushBatch;
-                end if;
-
-            elsif msg = MsgFlush then
-                \* Record which producer is waiting for flush reply
-                \* We use a counter to track flush requesters
-                with p \in {p2 \in Producers : producer_phase[p2] = "wait_flush" /\ p2 \notin flush_pending} do
-                    flush_requester := p;
-                    flush_pending := flush_pending \union {p};
-                end with;
-                goto E_HandleFlush;
-
-            elsif msg = MsgShut then
-                goto E_HandleShutdown;
-            end if;
-
-        elsif tick_fired then
-            \* Timer tick: flush whatever is in the batch
-            tick_fired := FALSE;
-            if Len(batch) > 0 then
-                goto E_FlushBatch;
-            end if;
-        end if;
-        goto E_Loop;
-
-    \* ---- Flush batch to in-flight exports ----
-    E_FlushBatch:
-        \* Wait for semaphore permit (in_flight < MaxConcurrent)
-        await in_flight < MaxConcurrent;
-        in_flight := in_flight + Len(batch);
-        batch := <<>>;
-        goto E_Loop;
-
-    \* ---- Handle Flush message ----
-    E_HandleFlush:
-        \* Flush remaining batch
-        if Len(batch) > 0 then
-            await in_flight < MaxConcurrent;
-            in_flight := in_flight + Len(batch);
-            batch := <<>>;
-        end if;
-    E_FlushDrain:
-        \* Drain any remaining channel messages before waiting
-        if Len(channel) > 0 /\ Head(channel) = MsgData then
-            batch := Append(batch, MsgData);
-            channel := Tail(channel);
-            goto E_FlushDrain;
-        end if;
-        \* Flush any drained items
-        if Len(batch) > 0 then
-            await in_flight < MaxConcurrent;
-            in_flight := in_flight + Len(batch);
-            batch := <<>>;
-        end if;
-    E_WaitInFlight:
-        \* Wait for all in-flight exports to complete
-        await in_flight = 0;
-        \* Reply on oneshot
-        flush_pending := flush_pending \ {flush_requester};
-        flush_requester := 0;
-        goto E_Loop;
-
-    \* ---- Handle Shutdown ----
-    E_HandleShutdown:
-        \* Flush remaining batch
-        if Len(batch) > 0 then
-            await in_flight < MaxConcurrent;
-            in_flight := in_flight + Len(batch);
-            batch := <<>>;
-        end if;
-    E_ShutdownDrain:
-        \* Drain remaining channel messages
-        if Len(channel) > 0 then
-            msg := Head(channel);
-            channel := Tail(channel);
-            if msg = MsgData then
-                batch := Append(batch, MsgData);
-            end if;
-            goto E_ShutdownDrain;
-        end if;
-        \* Flush drained items
-        if Len(batch) > 0 then
-            await in_flight < MaxConcurrent;
-            in_flight := in_flight + Len(batch);
-            batch := <<>>;
-        end if;
-    E_ShutdownWait:
-        \* Wait for all in-flight exports
-        await in_flight = 0;
-        terminated := TRUE;
-    end while;
-end process;
-
-end algorithm; *)
-
-\* BEGIN TRANSLATION  (this is generated by the PlusCal translator)
-\* ---------------------------------------------------------------
-\* The TLA+ translation is generated by running the PlusCal
-\* translator. The section below is a placeholder; run:
-\*   pcal.trans exporter.tla
-\* to produce the actual TLA+ translation.
-\*
-\* For model checking with TLC, the PlusCal algorithm above is
-\* the authoritative specification.
-\* ---------------------------------------------------------------
-
-VARIABLES channel, batch, in_flight, exported, dropped, total_sent,
-          flush_pending, terminated, shutdown_sent, producer_phase,
-          tick_fired, send_ok, msg, flush_requester, pc
-
-vars == << channel, batch, in_flight, exported, dropped, total_sent,
-           flush_pending, terminated, shutdown_sent, producer_phase,
-           tick_fired, send_ok, msg, flush_requester, pc >>
-
-ProcSet == (Producers) \cup {0} \cup {NumProducers + 1} \cup {NumProducers + 2}
-
-Init == (* Global variables *)
-        /\ channel = <<>>
-        /\ batch = <<>>
-        /\ in_flight = 0
-        /\ exported = 0
-        /\ dropped = 0
-        /\ total_sent = 0
-        /\ flush_pending = {}
-        /\ terminated = FALSE
-        /\ shutdown_sent = FALSE
-        /\ producer_phase = [p \in Producers |-> "data1"]
-        /\ tick_fired = FALSE
-        (* Process producer *)
-        /\ send_ok = [self \in Producers |-> FALSE]
-        (* Process exporter_loop *)
-        /\ msg = "none"
-        /\ flush_requester = 0
-        /\ pc = [self \in ProcSet |->
-                    CASE self \in Producers -> "P_Loop"
-                      [] self = 0 -> "T_Loop"
-                      [] self = NumProducers + 1 -> "C_Loop"
-                      [] self = NumProducers + 2 -> "E_Loop"]
-
-\* Producer process
-producer(self) ==
-    /\ pc[self] = "P_Loop"
-    /\ IF producer_phase[self] /= "done"
-       THEN
-            IF producer_phase[self] = "data1"
-            THEN
-                /\ total_sent' = total_sent + 1
-                /\ IF Len(channel) < Capacity
-                   THEN /\ channel' = Append(channel, MsgData)
-                        /\ send_ok' = [send_ok EXCEPT ![self] = TRUE]
-                   ELSE /\ send_ok' = [send_ok EXCEPT ![self] = FALSE]
-                        /\ channel' = channel
-                /\ IF ~send_ok'[self]
-                   THEN /\ dropped' = dropped + 1
-                   ELSE /\ dropped' = dropped
-                /\ producer_phase' = [producer_phase EXCEPT ![self] = "data2"]
-                /\ pc' = [pc EXCEPT ![self] = "P_Loop"]
-                /\ UNCHANGED << flush_pending, shutdown_sent >>
-            ELSE IF producer_phase[self] = "data2"
-            THEN
-                /\ total_sent' = total_sent + 1
-                /\ IF Len(channel) < Capacity
-                   THEN /\ channel' = Append(channel, MsgData)
-                        /\ send_ok' = [send_ok EXCEPT ![self] = TRUE]
-                   ELSE /\ send_ok' = [send_ok EXCEPT ![self] = FALSE]
-                        /\ channel' = channel
-                /\ IF ~send_ok'[self]
-                   THEN /\ dropped' = dropped + 1
-                   ELSE /\ dropped' = dropped
-                /\ producer_phase' = [producer_phase EXCEPT ![self] = "flush"]
-                /\ pc' = [pc EXCEPT ![self] = "P_Loop"]
-                /\ UNCHANGED << flush_pending, shutdown_sent >>
-            ELSE IF producer_phase[self] = "flush"
-            THEN
-                /\ Len(channel) < Capacity
-                /\ channel' = Append(channel, MsgFlush)
-                /\ producer_phase' = [producer_phase EXCEPT ![self] = "wait_flush"]
-                /\ pc' = [pc EXCEPT ![self] = "P_Loop"]
-                /\ UNCHANGED << total_sent, dropped, send_ok, flush_pending, shutdown_sent >>
-            ELSE IF producer_phase[self] = "wait_flush"
-            THEN
-                /\ self \notin flush_pending
-                /\ IF self = NumProducers
-                   THEN /\ producer_phase' = [producer_phase EXCEPT ![self] = "shutdown"]
-                   ELSE /\ producer_phase' = [producer_phase EXCEPT ![self] = "done"]
-                /\ pc' = [pc EXCEPT ![self] = "P_Loop"]
-                /\ UNCHANGED << channel, total_sent, dropped, send_ok, flush_pending, shutdown_sent >>
-            ELSE IF producer_phase[self] = "shutdown"
-            THEN
-                /\ Len(channel) < Capacity
-                /\ channel' = Append(channel, MsgShut)
-                /\ shutdown_sent' = TRUE
-                /\ producer_phase' = [producer_phase EXCEPT ![self] = "done"]
-                /\ pc' = [pc EXCEPT ![self] = "P_Loop"]
-                /\ UNCHANGED << total_sent, dropped, send_ok, flush_pending >>
-            ELSE /\ pc' = [pc EXCEPT ![self] = "P_Loop"]
-                 /\ UNCHANGED << channel, total_sent, dropped, send_ok,
-                                 flush_pending, shutdown_sent, producer_phase >>
-       ELSE /\ pc' = [pc EXCEPT ![self] = "Done"]
-            /\ UNCHANGED << channel, total_sent, dropped, send_ok,
-                            flush_pending, shutdown_sent, producer_phase >>
-    /\ UNCHANGED << batch, in_flight, exported, terminated, tick_fired,
-                    msg, flush_requester >>
-
-\* Timer process
-timer_T_Loop ==
-    /\ pc[0] = "T_Loop"
-    /\ IF ~terminated
-       THEN /\ tick_fired' = TRUE
-            /\ pc' = [pc EXCEPT ![0] = "T_Wait"]
-       ELSE /\ pc' = [pc EXCEPT ![0] = "Done"]
-            /\ tick_fired' = tick_fired
-    /\ UNCHANGED << channel, batch, in_flight, exported, dropped, total_sent,
-                    flush_pending, terminated, shutdown_sent, producer_phase,
-                    send_ok, msg, flush_requester >>
-
-timer_T_Wait ==
-    /\ pc[0] = "T_Wait"
-    /\ (~tick_fired \/ terminated)
-    /\ pc' = [pc EXCEPT ![0] = "T_Loop"]
-    /\ UNCHANGED << channel, batch, in_flight, exported, dropped, total_sent,
-                    flush_pending, terminated, shutdown_sent, producer_phase,
-                    tick_fired, send_ok, msg, flush_requester >>
-
-timer == timer_T_Loop \/ timer_T_Wait
-
-\* Completer process
-completer ==
-    /\ pc[NumProducers + 1] = "C_Loop"
-    /\ IF ~terminated \/ in_flight > 0
-       THEN /\ in_flight > 0
-            /\ exported' = exported + 1
-            /\ in_flight' = in_flight - 1
-            /\ pc' = [pc EXCEPT ![NumProducers + 1] = "C_Loop"]
-       ELSE /\ pc' = [pc EXCEPT ![NumProducers + 1] = "Done"]
-            /\ UNCHANGED << in_flight, exported >>
-    /\ UNCHANGED << channel, batch, dropped, total_sent, flush_pending,
-                    terminated, shutdown_sent, producer_phase, tick_fired,
-                    send_ok, msg, flush_requester >>
-
-\* Exporter loop
-exporter_E_Loop ==
-    /\ pc[NumProducers + 2] = "E_Loop"
-    /\ IF ~terminated
-       THEN IF Len(channel) > 0
-            THEN /\ msg' = Head(channel)
-                 /\ channel' = Tail(channel)
-                 /\ IF msg' = MsgData
-                    THEN /\ batch' = Append(batch, MsgData)
-                         /\ IF Len(batch') >= BatchSize
-                            THEN /\ pc' = [pc EXCEPT ![NumProducers + 2] = "E_FlushBatch"]
-                            ELSE /\ pc' = [pc EXCEPT ![NumProducers + 2] = "E_Loop"]
-                         /\ UNCHANGED << flush_pending, flush_requester >>
-                    ELSE IF msg' = MsgFlush
-                    THEN /\ \E p \in {p2 \in Producers : producer_phase[p2] = "wait_flush" /\ p2 \notin flush_pending} :
-                              /\ flush_requester' = p
-                              /\ flush_pending' = flush_pending \union {p}
-                         /\ pc' = [pc EXCEPT ![NumProducers + 2] = "E_HandleFlush"]
-                         /\ batch' = batch
-                    ELSE IF msg' = MsgShut
-                    THEN /\ pc' = [pc EXCEPT ![NumProducers + 2] = "E_HandleShutdown"]
-                         /\ UNCHANGED << batch, flush_pending, flush_requester >>
-                    ELSE /\ pc' = [pc EXCEPT ![NumProducers + 2] = "E_Loop"]
-                         /\ UNCHANGED << batch, flush_pending, flush_requester >>
-                 /\ tick_fired' = tick_fired
-            ELSE IF tick_fired
-                 THEN /\ tick_fired' = FALSE
-                      /\ IF Len(batch) > 0
-                         THEN /\ pc' = [pc EXCEPT ![NumProducers + 2] = "E_FlushBatch"]
-                         ELSE /\ pc' = [pc EXCEPT ![NumProducers + 2] = "E_Loop"]
-                      /\ UNCHANGED << channel, batch, msg, flush_pending, flush_requester >>
-                 ELSE /\ pc' = [pc EXCEPT ![NumProducers + 2] = "E_Loop"]
-                      /\ UNCHANGED << channel, batch, tick_fired, msg,
-                                      flush_pending, flush_requester >>
-       ELSE /\ pc' = [pc EXCEPT ![NumProducers + 2] = "Done"]
-            /\ UNCHANGED << channel, batch, tick_fired, msg,
-                            flush_pending, flush_requester >>
-    /\ UNCHANGED << in_flight, exported, dropped, total_sent,
-                    terminated, shutdown_sent, producer_phase, send_ok >>
-
-exporter_E_FlushBatch ==
-    /\ pc[NumProducers + 2] = "E_FlushBatch"
-    /\ in_flight < MaxConcurrent
-    /\ in_flight' = in_flight + Len(batch)
-    /\ batch' = <<>>
-    /\ pc' = [pc EXCEPT ![NumProducers + 2] = "E_Loop"]
-    /\ UNCHANGED << channel, exported, dropped, total_sent, flush_pending,
-                    terminated, shutdown_sent, producer_phase, tick_fired,
-                    send_ok, msg, flush_requester >>
-
-exporter_E_HandleFlush ==
-    /\ pc[NumProducers + 2] = "E_HandleFlush"
-    /\ IF Len(batch) > 0
-       THEN /\ in_flight < MaxConcurrent
-            /\ in_flight' = in_flight + Len(batch)
-            /\ batch' = <<>>
-       ELSE /\ in_flight' = in_flight
-            /\ batch' = batch
-    /\ pc' = [pc EXCEPT ![NumProducers + 2] = "E_FlushDrain"]
-    /\ UNCHANGED << channel, exported, dropped, total_sent, flush_pending,
-                    terminated, shutdown_sent, producer_phase, tick_fired,
-                    send_ok, msg, flush_requester >>
-
-exporter_E_FlushDrain ==
-    /\ pc[NumProducers + 2] = "E_FlushDrain"
-    /\ IF Len(channel) > 0 /\ Head(channel) = MsgData
-       THEN /\ batch' = Append(batch, MsgData)
-            /\ channel' = Tail(channel)
-            /\ pc' = [pc EXCEPT ![NumProducers + 2] = "E_FlushDrain"]
-            /\ in_flight' = in_flight
-       ELSE /\ IF Len(batch) > 0
-               THEN /\ in_flight < MaxConcurrent
-                    /\ in_flight' = in_flight + Len(batch)
-                    /\ batch' = <<>>
-               ELSE /\ in_flight' = in_flight
-                    /\ batch' = batch
-            /\ pc' = [pc EXCEPT ![NumProducers + 2] = "E_WaitInFlight"]
-            /\ channel' = channel
-    /\ UNCHANGED << exported, dropped, total_sent, flush_pending,
-                    terminated, shutdown_sent, producer_phase, tick_fired,
-                    send_ok, msg, flush_requester >>
-
-exporter_E_WaitInFlight ==
-    /\ pc[NumProducers + 2] = "E_WaitInFlight"
-    /\ in_flight = 0
-    /\ flush_pending' = flush_pending \ {flush_requester}
-    /\ flush_requester' = 0
-    /\ pc' = [pc EXCEPT ![NumProducers + 2] = "E_Loop"]
-    /\ UNCHANGED << channel, batch, in_flight, exported, dropped, total_sent,
-                    terminated, shutdown_sent, producer_phase, tick_fired,
-                    send_ok, msg >>
-
-exporter_E_HandleShutdown ==
-    /\ pc[NumProducers + 2] = "E_HandleShutdown"
-    /\ IF Len(batch) > 0
-       THEN /\ in_flight < MaxConcurrent
-            /\ in_flight' = in_flight + Len(batch)
-            /\ batch' = <<>>
-       ELSE /\ in_flight' = in_flight
-            /\ batch' = batch
-    /\ pc' = [pc EXCEPT ![NumProducers + 2] = "E_ShutdownDrain"]
-    /\ UNCHANGED << channel, exported, dropped, total_sent, flush_pending,
-                    terminated, shutdown_sent, producer_phase, tick_fired,
-                    send_ok, msg, flush_requester >>
-
-exporter_E_ShutdownDrain ==
-    /\ pc[NumProducers + 2] = "E_ShutdownDrain"
-    /\ IF Len(channel) > 0
-       THEN /\ msg' = Head(channel)
-            /\ channel' = Tail(channel)
-            /\ IF msg' = MsgData
-               THEN /\ batch' = Append(batch, MsgData)
-               ELSE /\ batch' = batch
-            /\ pc' = [pc EXCEPT ![NumProducers + 2] = "E_ShutdownDrain"]
-            /\ in_flight' = in_flight
-       ELSE /\ IF Len(batch) > 0
-               THEN /\ in_flight < MaxConcurrent
-                    /\ in_flight' = in_flight + Len(batch)
-                    /\ batch' = <<>>
-               ELSE /\ in_flight' = in_flight
-                    /\ batch' = batch
-            /\ pc' = [pc EXCEPT ![NumProducers + 2] = "E_ShutdownWait"]
-            /\ UNCHANGED << channel, msg >>
-    /\ UNCHANGED << exported, dropped, total_sent, flush_pending,
-                    terminated, shutdown_sent, producer_phase, tick_fired,
-                    send_ok, flush_requester >>
-
-exporter_E_ShutdownWait ==
-    /\ pc[NumProducers + 2] = "E_ShutdownWait"
-    /\ in_flight = 0
-    /\ terminated' = TRUE
-    /\ pc' = [pc EXCEPT ![NumProducers + 2] = "E_Loop"]
-    /\ UNCHANGED << channel, batch, in_flight, exported, dropped, total_sent,
-                    flush_pending, shutdown_sent, producer_phase, tick_fired,
-                    send_ok, msg, flush_requester >>
-
-exporter_loop_proc ==
-    \/ exporter_E_Loop
-    \/ exporter_E_FlushBatch
-    \/ exporter_E_HandleFlush
-    \/ exporter_E_FlushDrain
-    \/ exporter_E_WaitInFlight
-    \/ exporter_E_HandleShutdown
-    \/ exporter_E_ShutdownDrain
-    \/ exporter_E_ShutdownWait
-
-\* Complete Next-state relation
-Next ==
-    \/ (\E self \in Producers: producer(self))
-    \/ timer
-    \/ completer
-    \/ exporter_loop_proc
-
-Spec == /\ Init
-        /\ [][Next]_vars
-        /\ \A self \in Producers : WF_vars(producer(self))
-        /\ WF_vars(timer_T_Loop)
-        /\ WF_vars(timer_T_Wait)
-        /\ WF_vars(completer)
-        /\ WF_vars(exporter_E_Loop)
-        /\ WF_vars(exporter_E_FlushBatch)
-        /\ WF_vars(exporter_E_HandleFlush)
-        /\ WF_vars(exporter_E_FlushDrain)
-        /\ WF_vars(exporter_E_WaitInFlight)
-        /\ WF_vars(exporter_E_HandleShutdown)
-        /\ WF_vars(exporter_E_ShutdownDrain)
-        /\ WF_vars(exporter_E_ShutdownWait)
-
-\* END TRANSLATION
-
-\* ===============================================================
-\* Safety Properties
-\* ===============================================================
-
-\* 1. Channel never exceeds its bounded capacity
-ChannelBounded == Len(channel) <= Capacity
-
-\* 2. Conservation: no messages lost or created out of thin air
-\*    dropped + in_channel + in_batch + in_flight + exported = total_sent
-Conservation ==
-    dropped + Len(channel) + Len(batch) + in_flight + exported
-    >= total_sent - Cardinality(flush_pending)
-
-\* Tight conservation for Data messages only (Flush/Shutdown are control msgs)
-\* Count only data messages in the channel
-DataInChannel == Len(SelectSeq(channel, LAMBDA m: m = MsgData))
-
+TypeOK ==
+    /\ queues \in [Signals -> Seq(Payloads)]
+    /\ nextPayload \in 1..(Len(PayloadCosts) + 1)
+    /\ nextSnapshot \in 1..(Len(SnapshotCosts) + 1)
+    /\ pending \in Snapshots \cup {0}
+    /\ dropped \subseteq Payloads /\ failed \subseteq Payloads
+    /\ taken \subseteq Payloads /\ stored \subseteq Payloads
+    /\ snapRetired \subseteq Snapshots
+    /\ holdBack \in [Signals -> BOOLEAN] /\ ready \in [Signals -> BOOLEAN]
+    /\ closed \in BOOLEAN /\ takeSnapshot \in BOOLEAN /\ flushDone \in BOOLEAN
+    /\ control \in {"none", "flushQueued", "flushDrain", "shutdownQueued", "shutdownDrain", "stopped"}
+    /\ \A k \in Slots :
+          /\ jobs[k].kind \in {"idle", "data", "snapshot"}
+          /\ jobs[k].phase \in {"idle", "upload", "append", "done"}
+          /\ jobs[k].signal \in Signals
+          /\ jobs[k].verdict \in Verdicts \cup {"Unknown"}
+ByteBounded == QueueBytes(queues) + FlightBytes <= ByteLimit
+FlightBounded == FlightBytes <= ByteLimit \div 2
+SnapshotBounded ==
+    /\ Cardinality(SnapFlight) <= 1
+    /\ \A p \in PendingIds \cup SnapFlight : SnapshotCosts[p] <= SnapshotLimit
+ConcurrencyBounded == Cardinality(Busy) <= MaxConcurrent
 DataConservation ==
-    dropped + DataInChannel + Len(batch) + in_flight + exported = total_sent
-
-\* 3. In-flight exports never exceed semaphore bound
-InFlightBounded == in_flight <= MaxConcurrent + BatchSize
-
-\* ===============================================================
-\* Liveness Properties (require fairness)
-\* ===============================================================
-
-\* 4. Every Flush eventually gets a reply
-FlushCompletes ==
-    \A p \in Producers :
-        (p \in flush_pending) ~> (p \notin flush_pending)
-
-\* 5. After Shutdown is sent, exporter eventually terminates
-ShutdownTerminates ==
-    shutdown_sent ~> terminated
-
-\* 6. Deadlock freedom: the system can always make progress or has terminated
-AllTerminated ==
-    \A self \in ProcSet : pc[self] = "Done"
-
-DeadlockFreedom == [](~AllTerminated => ENABLED(Next))
-
-=======================================================================
+    LET parts == <<QueueIds(queues), DataIds(jobs), dropped, failed, taken, stored>>
+    IN /\ UNION {parts[i] : i \in 1..Len(parts)} = 1..(nextPayload - 1)
+       /\ \A i, j \in 1..Len(parts) : i # j => parts[i] \cap parts[j] = {}
+       /\ \A s \in Signals : Cardinality(SeqSet(queues[s])) = Len(queues[s])
+       /\ \A s, t \in Signals : s # t => SeqSet(queues[s]) \cap SeqSet(queues[t]) = {}
+       /\ \A k, l \in Slots : k # l /\ jobs[k].kind = "data" /\ jobs[l].kind = "data"
+             /\ Active(jobs[k]) /\ Active(jobs[l]) => SeqSet(jobs[k].data) \cap SeqSet(jobs[l].data) = {}
+SnapshotConservation ==
+    /\ PendingIds \cup SnapFlight \cup snapRetired = 1..(nextSnapshot - 1)
+    /\ PendingIds \cap SnapFlight = {}
+    /\ (PendingIds \cup SnapFlight) \cap snapRetired = {}
+NoSnapshotSpill == \A k \in Slots : jobs[k].kind = "snapshot" => jobs[k].phase # "append"
+DrainSafety ==
+    /\ flushWitness = {} /\ shutdownWitness = {}
+    /\ control = "stopped" => closed /\ Busy = {} /\ QueueIds(queues) = {} /\ pending = 0
+FlushCompletes == (control = "flushQueued") ~> flushDone
+ShutdownTerminates == (control = "shutdownQueued") ~> (control = "stopped")
+=============================================================================
