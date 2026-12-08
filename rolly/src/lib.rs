@@ -2,6 +2,7 @@
 
 mod config;
 pub mod constants;
+mod headers;
 pub mod metrics;
 mod metrics_export;
 pub(crate) mod otlp_layer;
@@ -18,7 +19,8 @@ mod subscriber;
 pub mod trace_id;
 pub(crate) mod use_metrics;
 
-pub use config::{LayerConfig, TelemetryConfig};
+pub use config::{Compression, LayerConfig, TelemetryConfig};
+pub use headers::OtlpHeaders;
 pub use metrics::{counter, gauge, histogram, Counter, Gauge, Histogram, MetricsRegistry};
 pub use metrics_export::{
     collect_and_encode_metrics, collect_and_encode_registry, MetricsExportConfig,

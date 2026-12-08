@@ -19,6 +19,8 @@ _bench = ["rolly/_bench"]
 [dependencies]
 rolly.workspace = true
 bytes = "1"
+# Gzip request bodies; the pure-Rust miniz_oxide backend.
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 httpdate = "1"
 # Already used by reqwest; named directly to recognise a clean disconnect.
 hyper = { version = "1", default-features = false }

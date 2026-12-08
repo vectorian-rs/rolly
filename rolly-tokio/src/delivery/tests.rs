@@ -1,38 +1,78 @@
 use super::*;
-use crate::test_http::{read_request, reply, OK};
+use crate::test_http::{gunzip, header, read_request, read_request_with_headers, reply, OK};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use tokio::time::timeout;
 use tokio::{io::AsyncWriteExt, net::TcpListener};
 
-/// Serve one scripted response per connection and record each request.
-async fn scripted(
+/// A client with no configured headers.
+fn plain_client() -> reqwest::Client {
+    client(HeaderMap::new()).unwrap()
+}
+
+/// One request as the scripted server saw it.
+struct Recorded {
+    path: String,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+    at: Instant,
+}
+
+/// Serve one scripted response per connection, upload `payload` with
+/// `client` and `compression`, and record each request.
+async fn scripted_with(
     responses: Vec<Vec<u8>>,
+    client: &reqwest::Client,
+    payload: Bytes,
+    compression: Compression,
     deadline: Duration,
-) -> ((Outcome, Option<Instant>), Vec<(String, Vec<u8>, Instant)>) {
+) -> ((Outcome, Option<Instant>), Vec<Recorded>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}/v1/metrics", listener.local_addr().unwrap());
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let server = tokio::spawn(async move {
         for response in responses {
             let (mut stream, _) = listener.accept().await.unwrap();
-            let (path, body) = read_request(&mut stream).await;
-            tx.send((path, body, Instant::now())).unwrap();
+            let (path, headers, body) = read_request_with_headers(&mut stream).await;
+            let at = Instant::now();
+            tx.send(Recorded {
+                path,
+                headers,
+                body,
+                at,
+            })
+            .unwrap();
             // An empty response closes the connection without replying.
             let _ = stream.write_all(&response).await;
         }
     });
-    let result = upload(
-        &client().unwrap(),
-        &url,
-        Bytes::from_static(b"payload"),
-        deadline,
-    )
-    .await;
+    let result = upload(client, &url, payload, compression, deadline).await;
     server.abort();
     let mut requests = Vec::new();
     while let Ok(request) = rx.try_recv() {
         requests.push(request);
     }
+    (result, requests)
+}
+
+/// [`scripted_with`] for an uncompressed `payload` with no configured headers.
+async fn scripted(
+    responses: Vec<Vec<u8>>,
+    deadline: Duration,
+) -> ((Outcome, Option<Instant>), Vec<(String, Vec<u8>, Instant)>) {
+    let payload = Bytes::from_static(b"payload");
+    let (result, requests) = scripted_with(
+        responses,
+        &plain_client(),
+        payload,
+        Compression::None,
+        deadline,
+    )
+    .await;
+    let requests = requests
+        .into_iter()
+        .map(|r| (r.path, r.body, r.at))
+        .collect();
     (result, requests)
 }
 
@@ -224,6 +264,8 @@ fn verdicts_separate_answers_outages_and_other_failures() {
         (Outcome::Tls, Failed),
         (Outcome::InvalidRequest, Failed),
         (Outcome::Transport, Failed),
+        // Slow local compression says nothing about the collector.
+        (Outcome::CompressionDeadline, Failed),
     ] {
         assert_eq!(outcome.verdict(), verdict, "{outcome}");
     }
@@ -231,11 +273,12 @@ fn verdicts_separate_answers_outages_and_other_failures() {
 
 #[tokio::test]
 async fn invalid_urls_and_tls_failures_are_not_retried() {
-    let client = client().unwrap();
+    let client = plain_client();
     let outcome = upload(
         &client,
         "localhost:4318/v1/metrics",
         Bytes::new(),
+        Compression::None,
         Duration::from_secs(2),
     )
     .await
@@ -258,6 +301,7 @@ async fn invalid_urls_and_tls_failures_are_not_retried() {
         &client,
         &format!("https://{addr}/v1/metrics"),
         Bytes::new(),
+        Compression::None,
         Duration::from_secs(2),
     )
     .await
@@ -275,9 +319,10 @@ async fn refused_connections_are_retried_within_the_deadline() {
         .unwrap();
     let start = Instant::now();
     let outcome = upload(
-        &client().unwrap(),
+        &plain_client(),
         &format!("http://{addr}/v1/metrics"),
         Bytes::new(),
+        Compression::None,
         Duration::from_millis(400),
     )
     .await
@@ -298,9 +343,10 @@ async fn silent_collector_hits_the_deadline() {
         std::future::pending::<()>().await;
     });
     let outcome = upload(
-        &client().unwrap(),
+        &plain_client(),
         &url,
         Bytes::new(),
+        Compression::None,
         Duration::from_millis(300),
     )
     .await
@@ -331,9 +377,10 @@ async fn stalled_acknowledgment_after_a_retry_is_unconfirmed() {
     let outcome = timeout(
         Duration::from_secs(3),
         upload(
-            &client().unwrap(),
+            &plain_client(),
             &url,
             Bytes::new(),
+            Compression::None,
             Duration::from_millis(300),
         ),
     )
@@ -342,4 +389,94 @@ async fn stalled_acknowledgment_after_a_retry_is_unconfirmed() {
     .0;
     server.abort();
     assert_eq!(outcome, Outcome::Unconfirmed);
+}
+
+#[test]
+fn headers_build_a_sensitive_map_and_reject_invalid_ones_via_the_core_rules() {
+    let configured: OtlpHeaders = [
+        ("X-Api-Key", "secret-token"),
+        ("x-multi", "1"),
+        ("x-multi", "2"),
+    ]
+    .into();
+    let map = headers(&configured).unwrap();
+    assert_eq!(map["x-api-key"], "secret-token");
+    assert!(map["x-api-key"].is_sensitive());
+    assert_eq!(map.get_all("x-multi").iter().count(), 2);
+    assert!(!format!("{map:?}").contains("secret-token"));
+
+    // The full rule set is tested on `OtlpHeaders::validate`.
+    for invalid in [
+        ("Content-Type", "text/plain"),
+        ("x-api-key", "secret\ntoken"),
+    ] {
+        let error = headers(&OtlpHeaders::from([invalid])).unwrap_err();
+        assert!(!error.contains("secret"), "{error}");
+    }
+}
+
+#[tokio::test]
+async fn gzip_upload_compresses_once_and_sends_configured_headers_on_every_attempt() {
+    let client = client(headers(&[("x-api-key", "secret-token")].into()).unwrap()).unwrap();
+    let payload = Bytes::from(b"payload ".repeat(1000));
+    let ((outcome, _), requests) = scripted_with(
+        vec![
+            reply("503 Service Unavailable", "Retry-After: 0\r\n", b""),
+            OK.to_vec(),
+        ],
+        &client,
+        payload,
+        Compression::Gzip,
+        Duration::from_secs(5),
+    )
+    .await;
+    assert_eq!(outcome, Outcome::Delivered);
+    assert_eq!(requests.len(), 2);
+    for request in &requests {
+        let header = |name| header(&request.headers, name);
+        assert_eq!(header("x-api-key"), Some("secret-token"));
+        assert_eq!(header("content-encoding"), Some("gzip"));
+        assert_eq!(header("content-type"), Some("application/x-protobuf"));
+        assert!(
+            request.body.len() < 1000,
+            "compressed to {} bytes",
+            request.body.len()
+        );
+        assert_eq!(gunzip(&request.body), b"payload ".repeat(1000));
+    }
+    // A retry resends the same compressed bytes.
+    assert_eq!(requests[0].body, requests[1].body);
+}
+
+#[tokio::test]
+async fn uncompressed_upload_sends_no_content_encoding() {
+    let ((outcome, _), requests) = scripted_with(
+        vec![OK.to_vec()],
+        &plain_client(),
+        Bytes::from_static(b"payload"),
+        Compression::None,
+        Duration::from_secs(5),
+    )
+    .await;
+    assert_eq!(outcome, Outcome::Delivered);
+    assert_eq!(header(&requests[0].headers, "content-encoding"), None);
+    assert_eq!(requests[0].body, b"payload");
+}
+
+#[tokio::test]
+async fn compression_counts_against_the_deadline_and_then_nothing_is_sent() {
+    // 16 MiB of noise takes far longer than 1 ms to gzip.
+    let mut noise = vec![0; 16 << 20];
+    rand::fill(&mut noise[..]);
+    let ((outcome, retry_at), requests) = scripted_with(
+        vec![OK.to_vec()],
+        &plain_client(),
+        Bytes::from(noise),
+        Compression::Gzip,
+        Duration::from_millis(1),
+    )
+    .await;
+    assert_eq!(outcome, Outcome::CompressionDeadline);
+    assert_eq!(retry_at, None);
+    assert!(requests.is_empty());
 }

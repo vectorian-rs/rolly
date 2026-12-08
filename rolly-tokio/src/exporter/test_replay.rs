@@ -64,6 +64,46 @@ async fn an_unavailable_collector_spools_then_replays_in_order() {
 }
 
 #[tokio::test]
+async fn replayed_batches_carry_headers_and_are_gzipped_from_uncompressed_spool() {
+    use crate::test_http::{collector, gunzip, header, TempDir};
+    use std::sync::atomic::Ordering;
+    use tokio::time::timeout;
+
+    let dir = TempDir::new("replay-headers-gzip");
+    let mut collector = collector("503 Service Unavailable").await;
+    let (mut config, limits) = spooling_exporter(&collector.base, &dir.0);
+    config.headers = [("x-api-key", "secret-token")].into();
+    config.compression = Compression::Gzip;
+    let exporter = Exporter::start_with_limits(config, limits).unwrap();
+
+    // The first batch fails and is spooled; the second goes to disk untried.
+    exporter.send_traces(vec![1; 4]);
+    exporter.flush().await;
+    exporter.send_traces(vec![2; 4]);
+    exporter.flush().await;
+    collector.up.store(true, Ordering::SeqCst);
+    let (path, body) = timeout(Duration::from_secs(10), collector.delivered.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    exporter.shutdown().await;
+
+    // One merged replay. Had the spool kept compressed batches, this would
+    // be two gzip streams wrapped in a third, not the raw batches.
+    assert_eq!(path, "/v1/traces");
+    assert_eq!(gunzip(&body), [[1; 4], [2; 4]].concat());
+    assert!(spool_is_empty(&dir.0));
+    // Every attempt: the failed upload, any failed probes, and the replay.
+    let mut attempts = 0;
+    while let Ok((_, headers)) = collector.headers.try_recv() {
+        attempts += 1;
+        assert_eq!(header(&headers, "x-api-key"), Some("secret-token"));
+        assert_eq!(header(&headers, "content-encoding"), Some("gzip"));
+    }
+    assert!(attempts >= 2, "{attempts} requests");
+}
+
+#[tokio::test]
 async fn oversized_degraded_batches_count_each_payload_once() {
     use crate::test_http::{collector_asking_to_wait, TempDir};
 

@@ -117,26 +117,15 @@ pub fn try_init_global_with_limits(
         }
     }
 
-    let metrics_url = config
-        .otlp_metrics_endpoint
-        .as_deref()
-        .map(|ep| format!("{}/v1/metrics", ep));
-
     let exporter = if export_traces || export_logs || export_metrics {
-        let traces_url = config
-            .otlp_traces_endpoint
-            .as_deref()
-            .map(|ep| format!("{}/v1/traces", ep));
-        let logs_url = config
-            .otlp_logs_endpoint
-            .as_deref()
-            .map(|ep| format!("{}/v1/logs", ep));
         Some(TokioExporter::start_with_limits(
             ExporterConfig {
-                traces_url,
-                logs_url,
-                metrics_url,
+                traces_url: signal_url(config.otlp_traces_endpoint.as_deref(), "traces"),
+                logs_url: signal_url(config.otlp_logs_endpoint.as_deref(), "logs"),
+                metrics_url: signal_url(config.otlp_metrics_endpoint.as_deref(), "metrics"),
                 backpressure_strategy: config.backpressure_strategy,
+                headers: config.otlp_headers.clone(),
+                compression: config.otlp_compression,
                 ..ExporterConfig::default()
             },
             limits,
@@ -150,17 +139,15 @@ pub fn try_init_global_with_limits(
         None => Arc::new(NullSink),
     };
 
-    let layer_config = LayerConfig {
-        log_to_stderr: config.log_to_stderr,
-        export_traces,
-        export_logs,
-        service_name: config.service_name.clone(),
-        service_version: config.service_version.clone(),
-        environment: config.environment.clone(),
-        resource_attributes: config.resource_attributes.clone(),
-        sampling_rate: config.sampling_rate.unwrap_or(1.0),
-        ..LayerConfig::default()
-    };
+    let mut layer_config = LayerConfig::default();
+    layer_config.log_to_stderr = config.log_to_stderr;
+    layer_config.export_traces = export_traces;
+    layer_config.export_logs = export_logs;
+    layer_config.service_name = config.service_name.clone();
+    layer_config.service_version = config.service_version.clone();
+    layer_config.environment = config.environment.clone();
+    layer_config.resource_attributes = config.resource_attributes.clone();
+    layer_config.sampling_rate = config.sampling_rate.unwrap_or(1.0);
 
     let layer = rolly::build_layer(&layer_config, sink.clone());
 
@@ -205,4 +192,9 @@ pub fn try_init_global_with_limits(
     };
 
     Ok(TelemetryGuard::new(exporter, task_handles, metrics_flush))
+}
+
+/// The OTLP/HTTP URL of `signal` under a base endpoint, which may end in `/`.
+fn signal_url(endpoint: Option<&str>, signal: &str) -> Option<String> {
+    endpoint.map(|base| format!("{}/v1/{signal}", base.trim_end_matches('/')))
 }
