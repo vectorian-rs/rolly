@@ -1,23 +1,12 @@
 use tracing_subscriber::layer::SubscriberExt;
 
-use super::test_support::{mock_sink, MockMessage};
-use super::*;
+use super::{mock_sink, test_config, MockMessage};
+use crate::otlp_layer::*;
 
 #[test]
 fn layer_captures_event_and_sends_log() {
     let (sink, rx) = mock_sink();
-    let layer = OtlpLayer::new(OtlpLayerConfig {
-        sink,
-        service_name: "test-svc",
-        service_version: "0.0.1",
-        environment: "test",
-        resource_attributes: &[],
-        export_traces: true,
-        export_logs: true,
-        sampling_rate: 1.0,
-        scope_name: "rolly",
-        scope_version: "test",
-    });
+    let layer = OtlpLayer::new(test_config(sink));
     let subscriber = tracing_subscriber::registry().with(layer);
     let _guard = tracing::subscriber::set_default(subscriber);
 
@@ -38,18 +27,7 @@ fn layer_captures_event_and_sends_log() {
 #[test]
 fn layer_event_inside_span_carries_trace_context() {
     let (sink, rx) = mock_sink();
-    let layer = OtlpLayer::new(OtlpLayerConfig {
-        sink,
-        service_name: "test-svc",
-        service_version: "0.0.1",
-        environment: "test",
-        resource_attributes: &[],
-        export_traces: true,
-        export_logs: true,
-        sampling_rate: 1.0,
-        scope_name: "rolly",
-        scope_version: "test",
-    });
+    let layer = OtlpLayer::new(test_config(sink));
     let subscriber = tracing_subscriber::registry().with(layer);
     let _guard = tracing::subscriber::set_default(subscriber);
 
@@ -86,16 +64,8 @@ fn layer_event_inside_span_carries_trace_context() {
 fn layer_skips_log_export_when_disabled() {
     let (sink, rx) = mock_sink();
     let layer = OtlpLayer::new(OtlpLayerConfig {
-        sink,
-        service_name: "test-svc",
-        service_version: "0.0.1",
-        environment: "test",
-        resource_attributes: &[],
-        export_traces: true,
         export_logs: false,
-        sampling_rate: 1.0,
-        scope_name: "rolly",
-        scope_version: "test",
+        ..test_config(sink)
     });
     let subscriber = tracing_subscriber::registry().with(layer);
     let _guard = tracing::subscriber::set_default(subscriber);
@@ -121,16 +91,8 @@ fn layer_skips_log_export_when_disabled() {
 fn events_outside_spans_are_exported_regardless_of_sampling() {
     let (sink, rx) = mock_sink();
     let layer = OtlpLayer::new(OtlpLayerConfig {
-        sink,
-        service_name: "test-svc",
-        service_version: "0.0.1",
-        environment: "test",
-        resource_attributes: &[],
-        export_traces: true,
-        export_logs: true,
         sampling_rate: 0.0,
-        scope_name: "rolly",
-        scope_version: "test",
+        ..test_config(sink)
     });
     let subscriber = tracing_subscriber::registry().with(layer);
     let _guard = tracing::subscriber::set_default(subscriber);

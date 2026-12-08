@@ -228,7 +228,7 @@ We wrote 19 proof harnesses across four source files:
 - `hex_nibble` produces valid hex for all 256 byte values
 - `hex_to_bytes_16` rejects inputs that aren't exactly 32 characters
 
-**`src/metrics.rs`** (4 harnesses) — proves the attribute hashing and histogram bucket logic:
+**`src/metrics/kani_proofs.rs`** (4 harnesses) — proves the attribute hashing and histogram bucket logic:
 - `attrs_hash` never panics for any attribute slice
 - Hash is order-independent (commutativity of `wrapping_add`)
 - Empty attributes hash to zero

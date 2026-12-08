@@ -1,19 +1,9 @@
 //! Instrument registration, registry lifetime, and snapshot collection.
 
 use std::collections::HashMap;
-use std::sync::{OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::{OnceLock, RwLock};
 
-use super::{Counter, Gauge, Histogram, MetricSnapshot};
-
-/// Recover from lock poisoning instead of cascading panics.
-/// An observability library must never crash the application.
-fn read_lock<T>(lock: &RwLock<T>) -> RwLockReadGuard<'_, T> {
-    lock.read().unwrap_or_else(|p| p.into_inner())
-}
-
-fn write_lock<T>(lock: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
-    lock.write().unwrap_or_else(|p| p.into_inner())
-}
+use super::{read_lock, write_lock, Counter, Gauge, Histogram, MetricSnapshot};
 
 const DEFAULT_MAX_CARDINALITY: usize = 2000;
 

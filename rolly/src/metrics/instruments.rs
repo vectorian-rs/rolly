@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use super::attributes::{attrs_hash_unordered, attrs_match, owned_attrs, IdentityBuildHasher};
 use super::exemplars::capture_exemplar;
 use super::{
-    Attrs, CounterDataPoint, Exemplar, ExemplarValue, GaugeDataPoint, HistogramDataPoint,
+    lock, Attrs, CounterDataPoint, Exemplar, ExemplarValue, GaugeDataPoint, HistogramDataPoint,
     MetricSnapshot,
 };
 
@@ -62,7 +62,7 @@ impl Counter {
     }
 
     pub(super) fn snapshot(&self) -> Option<MetricSnapshot> {
-        let mut data = self.inner.data.lock().unwrap_or_else(|p| p.into_inner());
+        let mut data = lock(&self.inner.data);
         if data.is_empty() {
             return None;
         }
@@ -80,7 +80,7 @@ impl Counter {
 
     #[cfg(test)]
     pub(super) fn seed_test_exemplar(&self, exemplar: Exemplar) {
-        let mut data = self.inner.data.lock().unwrap_or_else(|p| p.into_inner());
+        let mut data = lock(&self.inner.data);
         for entry in data.values_mut() {
             entry.2 = Some(exemplar.clone());
         }
@@ -97,7 +97,7 @@ impl Counter {
         } else {
             attrs_hash_unordered(attrs)
         };
-        let mut data = self.inner.data.lock().unwrap_or_else(|p| p.into_inner());
+        let mut data = lock(&self.inner.data);
         if !data.contains_key(&key) && data.len() >= self.inner.max_cardinality {
             if !self
                 .inner
@@ -178,7 +178,7 @@ impl Gauge {
     }
 
     pub(super) fn snapshot(&self) -> Option<MetricSnapshot> {
-        let mut data = self.inner.data.lock().unwrap_or_else(|p| p.into_inner());
+        let mut data = lock(&self.inner.data);
         if data.is_empty() {
             return None;
         }
@@ -207,7 +207,7 @@ impl Gauge {
         } else {
             attrs_hash_unordered(attrs)
         };
-        let mut data = self.inner.data.lock().unwrap_or_else(|p| p.into_inner());
+        let mut data = lock(&self.inner.data);
         if !data.contains_key(&key) && data.len() >= self.inner.max_cardinality {
             if !self
                 .inner
@@ -304,7 +304,7 @@ impl Histogram {
     }
 
     pub(super) fn snapshot(&self) -> Option<MetricSnapshot> {
-        let mut data = self.inner.data.lock().unwrap_or_else(|p| p.into_inner());
+        let mut data = lock(&self.inner.data);
         if data.is_empty() {
             return None;
         }
@@ -343,7 +343,7 @@ impl Histogram {
         } else {
             attrs_hash_unordered(attrs)
         };
-        let mut data = self.inner.data.lock().unwrap_or_else(|p| p.into_inner());
+        let mut data = lock(&self.inner.data);
         if !data.contains_key(&key) && data.len() >= self.inner.max_cardinality {
             if !self
                 .inner

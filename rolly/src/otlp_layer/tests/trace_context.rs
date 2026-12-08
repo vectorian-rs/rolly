@@ -1,23 +1,12 @@
 use tracing_subscriber::layer::SubscriberExt;
 
-use super::test_support::{mock_sink, MockMessage};
-use super::*;
+use super::{mock_sink, test_config, MockMessage};
+use crate::otlp_layer::*;
 
 #[test]
 fn parent_span_id_propagated_to_child() {
     let (sink, rx) = mock_sink();
-    let layer = OtlpLayer::new(OtlpLayerConfig {
-        sink,
-        service_name: "test-svc",
-        service_version: "0.0.1",
-        environment: "test",
-        resource_attributes: &[],
-        export_traces: true,
-        export_logs: true,
-        sampling_rate: 1.0,
-        scope_name: "rolly",
-        scope_version: "test",
-    });
+    let layer = OtlpLayer::new(test_config(sink));
     let subscriber = tracing_subscriber::registry().with(layer);
     let _guard = tracing::subscriber::set_default(subscriber);
 
@@ -57,16 +46,8 @@ fn parent_span_id_propagated_to_child() {
 fn root_span_without_explicit_trace_id_gets_generated_nonzero_id() {
     let (sink, rx) = mock_sink();
     let layer = OtlpLayer::new(OtlpLayerConfig {
-        sink,
-        service_name: "test-svc",
-        service_version: "0.0.1",
-        environment: "test",
-        resource_attributes: &[],
-        export_traces: true,
         export_logs: false,
-        sampling_rate: 1.0,
-        scope_name: "rolly",
-        scope_version: "test",
+        ..test_config(sink)
     });
     let subscriber = tracing_subscriber::registry().with(layer);
     let _guard = tracing::subscriber::set_default(subscriber);
@@ -103,16 +84,8 @@ fn root_span_without_explicit_trace_id_gets_generated_nonzero_id() {
 fn child_span_inherits_trace_id_from_parent() {
     let (sink, rx) = mock_sink();
     let layer = OtlpLayer::new(OtlpLayerConfig {
-        sink,
-        service_name: "test-svc",
-        service_version: "0.0.1",
-        environment: "test",
-        resource_attributes: &[],
-        export_traces: true,
         export_logs: false,
-        sampling_rate: 1.0,
-        scope_name: "rolly",
-        scope_version: "test",
+        ..test_config(sink)
     });
     let subscriber = tracing_subscriber::registry().with(layer);
     let _guard = tracing::subscriber::set_default(subscriber);
@@ -170,16 +143,8 @@ fn child_span_inherits_trace_id_from_parent() {
 fn grandchild_inherits_trace_id_through_chain() {
     let (sink, rx) = mock_sink();
     let layer = OtlpLayer::new(OtlpLayerConfig {
-        sink,
-        service_name: "test-svc",
-        service_version: "0.0.1",
-        environment: "test",
-        resource_attributes: &[],
-        export_traces: true,
         export_logs: false,
-        sampling_rate: 1.0,
-        scope_name: "rolly",
-        scope_version: "test",
+        ..test_config(sink)
     });
     let subscriber = tracing_subscriber::registry().with(layer);
     let _guard = tracing::subscriber::set_default(subscriber);

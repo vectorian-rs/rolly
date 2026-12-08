@@ -5,10 +5,24 @@ mod exemplars;
 mod instruments;
 mod registry;
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 pub use instruments::{Counter, Gauge, Histogram};
 pub use registry::{global_registry, MetricsRegistry};
+
+// Recover from lock poisoning instead of cascading panics.
+// An observability library must never crash the application.
+fn lock<T>(lock: &Mutex<T>) -> MutexGuard<'_, T> {
+    lock.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+fn read_lock<T>(lock: &RwLock<T>) -> RwLockReadGuard<'_, T> {
+    lock.read().unwrap_or_else(|p| p.into_inner())
+}
+
+fn write_lock<T>(lock: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
+    lock.write().unwrap_or_else(|p| p.into_inner())
+}
 
 /// Snapshot of a single histogram data point.
 pub struct HistogramDataPoint {
