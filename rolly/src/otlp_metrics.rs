@@ -129,8 +129,11 @@ fn encode_histogram_data_point(
     encode_fixed64_field(buf, 3, time_unix_nano);
     // count: field 4, fixed64 — always encode
     encode_fixed64_field_always(buf, 4, dp.count);
-    // sum: field 5, double as fixed64 bits — always encode
-    encode_fixed64_field_always(buf, 5, dp.sum.to_bits());
+    // sum: field 5 (optional double), fixed64 bits. Encoded even when zero,
+    // but omitted when finite observations overflowed it to ±infinity.
+    if dp.sum.is_finite() {
+        encode_fixed64_field_always(buf, 5, dp.sum.to_bits());
+    }
     // bucket_counts: field 6, packed repeated fixed64
     encode_packed_fixed64_field(buf, 6, &dp.bucket_counts);
     // explicit_bounds: field 7, packed repeated double

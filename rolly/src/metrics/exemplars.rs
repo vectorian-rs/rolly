@@ -2,26 +2,27 @@
 
 use super::{Exemplar, ExemplarValue};
 
-/// Read the current span's trace_id and span_id from the tracing subscriber.
-/// Returns `None` when no span is active or no `SpanFields` extension is found.
+/// Read the trace context of the nearest span (current span first, then its
+/// ancestors) that carries rolly `SpanFields`.
+///
+/// Returns `None` when there is no such span, or when that span was not
+/// sampled: its trace is never exported, so an exemplar would link nowhere.
+/// An unsampled span does not fall back to a further ancestor; sampling is
+/// inherited, so the ancestors share its decision anyway.
 fn current_trace_context() -> Option<([u8; 16], [u8; 8])> {
     let mut result = None;
     tracing::Span::current().with_subscriber(|(id, dispatch)| {
         use tracing_subscriber::registry::LookupSpan;
-        if let Some(registry) = dispatch.downcast_ref::<tracing_subscriber::Registry>() {
-            if let Some(span_ref) = registry.span(id) {
-                let ext = span_ref.extensions();
-                if let Some(fields) = ext.get::<crate::otlp_layer::SpanFields>() {
-                    result = Some((fields.trace_id, fields.span_id));
-                } else {
-                    for ancestor in span_ref.scope().skip(1) {
-                        let ext = ancestor.extensions();
-                        if let Some(fields) = ext.get::<crate::otlp_layer::SpanFields>() {
-                            result = Some((fields.trace_id, fields.span_id));
-                            break;
-                        }
-                    }
-                }
+        let Some(registry) = dispatch.downcast_ref::<tracing_subscriber::Registry>() else {
+            return;
+        };
+        let Some(span_ref) = registry.span(id) else {
+            return;
+        };
+        for span in span_ref.scope() {
+            if let Some(fields) = span.extensions().get::<crate::otlp_layer::SpanFields>() {
+                result = fields.sampled.then_some((fields.trace_id, fields.span_id));
+                return;
             }
         }
     });
@@ -29,7 +30,7 @@ fn current_trace_context() -> Option<([u8; 16], [u8; 8])> {
 }
 
 /// Capture an exemplar from the current trace context if enabled and available.
-/// Skips all-zero trace_ids (no active trace).
+/// Skips unsampled spans and all-zero trace_ids (no active trace).
 pub(super) fn capture_exemplar(enabled: bool, value: ExemplarValue) -> Option<Exemplar> {
     // Fast bail: single Relaxed atomic load (~1ns) when no tracing subscriber is installed.
     if !enabled || !tracing::dispatcher::has_been_set() {

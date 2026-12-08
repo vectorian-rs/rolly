@@ -28,6 +28,9 @@ fn write_lock<T>(lock: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
 pub struct HistogramDataPoint {
     pub attrs: Arc<Vec<(String, String)>>,
     pub bucket_counts: Vec<u64>,
+    /// Sum of all observations. Each observation is finite, but the running
+    /// sum can overflow to ±infinity; it then stays non-finite, and the OTLP
+    /// encoder omits the optional `sum` field instead of exporting it.
     pub sum: f64,
     pub count: u64,
     pub min: f64,

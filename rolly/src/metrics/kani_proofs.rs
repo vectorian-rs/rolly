@@ -1,4 +1,5 @@
 use super::attributes::attrs_hash_unordered;
+use super::instruments::bucket_index;
 
 /// attrs_hash_unordered never panics for 0..=3 attributes
 /// with key/value lengths 0..=3 bytes each.
@@ -82,11 +83,14 @@ fn attrs_hash_empty_is_zero() {
     assert!(attrs_hash_unordered(empty) == 0);
 }
 
-/// partition_point on histogram boundaries never panics and returns
-/// a valid bucket index for any f64 value and any boundary set.
+/// `bucket_index` (the function `Histogram::observe` uses) never panics,
+/// returns a valid bucket for any finite value and sorted finite boundaries,
+/// and places the value by inclusive upper bounds: every boundary before the
+/// bucket is below the value, and every boundary from the bucket on is at or
+/// above it.
 #[kani::proof]
 #[kani::unwind(5)]
-fn partition_point_valid_bucket() {
+fn bucket_index_valid_and_inclusive() {
     let count: usize = kani::any();
     kani::assume(count <= 3);
 
@@ -104,7 +108,22 @@ fn partition_point_valid_bucket() {
     let value: f64 = kani::any();
     kani::assume(value.is_finite());
 
-    let idx = bounds.partition_point(|&b| b <= value);
+    let idx = bucket_index(bounds, value);
     // bucket_counts has len = boundaries.len() + 1
     assert!(idx <= count);
+    for (i, &bound) in bounds.iter().enumerate() {
+        if i < idx {
+            assert!(bound < value);
+        } else {
+            assert!(value <= bound);
+        }
+    }
+}
+
+/// A value exactly on a boundary stays in the bucket that boundary closes.
+#[kani::proof]
+#[kani::unwind(4)]
+fn bucket_index_exact_boundary() {
+    assert!(bucket_index(&[1.0, 5.0], 5.0) == 1);
+    assert!(bucket_index(&[1.0, 5.0], 1.0) == 0);
 }
