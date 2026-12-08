@@ -97,7 +97,17 @@ const DEFAULT_MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 // ── Public types ────────────────────────────────────────────────────────
 
 /// Where the spool lives and how much it may keep.
+///
+/// Start with [`Self::new`] and override the byte or age limits if needed.
+///
+/// Struct literals, even with struct update syntax, do not compile
+/// outside this crate:
+///
+/// ```compile_fail,E0639
+/// let config = rolly::spool::SpoolConfig { max_bytes: 1, ..rolly::spool::SpoolConfig::new("spool") };
+/// ```
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct SpoolConfig {
     /// Spool directory. Created if missing, as are its signal directories.
     ///

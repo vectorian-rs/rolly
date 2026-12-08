@@ -11,6 +11,7 @@ use tokio::sync::{mpsc, oneshot, Notify};
 use crate::buffer::{lock, Buffer, PAYLOAD_OVERHEAD};
 use crate::delivery;
 pub use rolly::BackpressureStrategy;
+use rolly::{Compression, OtlpHeaders};
 
 use self::worker::Worker;
 
@@ -28,6 +29,7 @@ const _: () = assert!(
 );
 
 /// Messages exposed by the test/benchmark exporter.
+#[cfg(any(test, feature = "_bench"))]
 #[derive(Debug)]
 pub enum ExportMessage {
     Traces(Bytes),
@@ -38,7 +40,18 @@ pub enum ExportMessage {
 }
 
 /// Configuration for the exporter.
+///
+/// Start from [`Self::default`] and assign the fields you want to override.
+/// The `Debug` output shows header names but not their values.
+///
+/// Struct literals, even with struct update syntax, do not compile
+/// outside this crate:
+///
+/// ```compile_fail,E0639
+/// let config = rolly_tokio::ExporterConfig { batch_size: 1, ..rolly_tokio::ExporterConfig::default() };
+/// ```
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct ExporterConfig {
     pub traces_url: Option<String>,
     pub logs_url: Option<String>,
@@ -50,6 +63,13 @@ pub struct ExporterConfig {
     pub flush_interval: Duration,
     pub max_concurrent_exports: usize,
     pub backpressure_strategy: BackpressureStrategy,
+    /// HTTP headers sent with every request, to every endpoint, such as an
+    /// API key. Checked by [`OtlpHeaders::validate`] when the exporter
+    /// starts. Values are never logged.
+    pub headers: OtlpHeaders,
+    /// Compression for request bodies, applied once per request, within its
+    /// export deadline. Spooled data is stored uncompressed.
+    pub compression: Compression,
 }
 
 impl Default for ExporterConfig {
@@ -62,12 +82,24 @@ impl Default for ExporterConfig {
             flush_interval: Duration::from_secs(1),
             max_concurrent_exports: 4,
             backpressure_strategy: BackpressureStrategy::Drop,
+            headers: OtlpHeaders::new(),
+            compression: Compression::None,
         }
     }
 }
 
 /// Memory budgets and delivery deadline for the Tokio exporter.
+///
+/// Start from [`Self::default`] and assign the limits you want to override.
+///
+/// Struct literals, even with struct update syntax, do not compile
+/// outside this crate:
+///
+/// ```compile_fail,E0639
+/// let config = rolly_tokio::ExporterLimits { disk: None, ..rolly_tokio::ExporterLimits::default() };
+/// ```
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct ExporterLimits {
     /// Memory for traces, logs and caller-supplied metrics, covering queued
     /// payloads and uploads in flight. Each payload is charged its size plus
@@ -79,7 +111,8 @@ pub struct ExporterLimits {
     /// Maximum size of each full cumulative snapshot. At most one is pending
     /// and one is in flight, with a separate budget from ordinary payloads.
     pub max_metrics_snapshot_bytes: usize,
-    /// Maximum time spent on one export, including all attempts and delays.
+    /// Maximum time spent on one export, including compression, all attempts
+    /// and delays.
     pub export_timeout: Duration,
     /// Opt-in disk spool. Batches that fail because the collector looks
     /// unavailable or does not answer are kept on disk, within a size and age
@@ -186,7 +219,8 @@ impl Exporter {
             ));
         }
 
-        let client = delivery::client().map_err(StartError::HttpClient)?;
+        let headers = delivery::headers(&config.headers).map_err(StartError::InvalidConfig)?;
+        let client = delivery::client(headers).map_err(StartError::HttpClient)?;
         let urls = [config.traces_url, config.logs_url, config.metrics_url];
         let shared = Arc::new(Shared {
             enabled: std::array::from_fn(|i| urls[i].is_some()),
@@ -206,6 +240,7 @@ impl Exporter {
         let worker = Worker::new(
             client,
             urls,
+            config.compression,
             shared.clone(),
             config.max_concurrent_exports.max(1),
             limits.export_timeout,
@@ -218,12 +253,14 @@ impl Exporter {
 
     /// Create an exporter for testing that doesn't spawn the HTTP loop.
     #[cfg(any(test, feature = "_bench"))]
+    #[doc(hidden)]
     pub fn start_test() -> (Self, mpsc::Receiver<ExportMessage>) {
         Self::start_test_with_capacity(64, BackpressureStrategy::Drop)
     }
 
     /// Create a test exporter with a specific channel capacity.
     #[cfg(any(test, feature = "_bench"))]
+    #[doc(hidden)]
     pub fn start_test_with_capacity(
         capacity: usize,
         _strategy: BackpressureStrategy,

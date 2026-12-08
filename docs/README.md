@@ -4,10 +4,11 @@
 
 - [Project README](../README.md): supported crates, setup examples, metrics, and Tokio delivery/disk-buffer semantics.
 - [Current state and path to 1.0](prds/prd-rolly-v3.md): supported scope, architecture, and release gates.
+- [Verification gaps and optional release checks](verification-gaps.md): open allocation failure, Vector runbook, and current exporter model scope.
 - [Benchmark methodology](benchmark-methodology.md): benchmark targets, reproducibility, and interpreting committed results.
 - [Source layout plan](source-layout-plan.md): proposed internal refactoring, not a description of completed work.
 
-The supported workspace is `rolly` + `rolly-tokio`, sharing one version. `rolly-monoio` is [parked outside the workspace](../rnd/README.md); it is not built, tested, or released with these crates. The runtime-agnostic core does not imply a supported transport for every runtime.
+The supported workspace is `rolly` + `rolly-tokio`, sharing one version. `rolly-monoio` is no longer in the repository (its 0.16 source remains at the `v0.16.0` tag); it is not built, tested, or released with these crates. The runtime-agnostic core does not imply a supported transport for every runtime.
 
 ## Historical material
 

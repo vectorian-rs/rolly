@@ -6,7 +6,8 @@ use std::sync::{Arc, Mutex};
 
 use super::attributes::{attrs_hash_unordered, attrs_match, owned_attrs, IdentityBuildHasher};
 use super::exemplars::capture_exemplar;
-use super::{lock, Attrs, Exemplar, ExemplarValue, HistogramDataPoint, MetricSnapshot};
+use super::lock;
+use super::snapshot::{Attrs, Exemplar, ExemplarValue, HistogramDataPoint, MetricSnapshot};
 
 // --- Shared metadata and storage ---
 

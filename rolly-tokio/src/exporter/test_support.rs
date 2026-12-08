@@ -11,6 +11,7 @@ pub(super) fn test_config(traces_url: Option<String>, logs_url: Option<String>) 
         flush_interval: Duration::from_secs(60),
         max_concurrent_exports: 4,
         backpressure_strategy: BackpressureStrategy::Drop,
+        ..ExporterConfig::default()
     }
 }
 

@@ -153,6 +153,7 @@ async fn exporter_explicit_flush_drains_batch() {
         flush_interval: Duration::from_secs(60), // long — won't trigger on time
         max_concurrent_exports: 4,
         backpressure_strategy: BackpressureStrategy::Drop,
+        ..ExporterConfig::default()
     };
     let exporter = Exporter::start(config).unwrap();
 
@@ -200,6 +201,7 @@ async fn exporter_shutdown_drains_remaining_batch() {
         flush_interval: Duration::from_secs(60),
         max_concurrent_exports: 4,
         backpressure_strategy: BackpressureStrategy::Drop,
+        ..ExporterConfig::default()
     };
     let exporter = Exporter::start(config).unwrap();
 
