@@ -3,7 +3,7 @@ members = ["rolly", "rolly-tokio"]
 resolver = "2"
 
 [workspace.package]
-version = "0.16.0"
+version = "1.0.0"
 edition = "2021"
 rust-version = "1.99.1"
 license = "MIT"
@@ -16,7 +16,7 @@ unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
 mod_module_files = "warn"
 
 [workspace.dependencies]
-rolly = { path = "rolly", version = "=0.16.0" }
+rolly = { path = "rolly", version = "=1.0.0" }
 # JSON-only formatting; retain the log bridge and smallvec optimization.
 tracing-subscriber = { version = "0.3", default-features = false, features = ["env-filter", "fmt", "json", "registry", "smallvec", "tracing-log"] }
 
