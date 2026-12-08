@@ -6,6 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 description = "Tokio-based transport for rolly observability. Exporter, init helpers, and TelemetryGuard."
+readme = "../README.md"
 keywords = ["observability", "tracing", "otlp", "telemetry", "tokio"]
 categories = ["development-tools::debugging", "development-tools::profiling"]
 

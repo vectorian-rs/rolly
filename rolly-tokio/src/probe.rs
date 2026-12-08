@@ -22,9 +22,6 @@ use crate::delivery::{self, Outcome};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum EndpointCheck {
-    /// The URL is not an `http://` or `https://` URL with a host and no
-    /// fragment.
-    Url,
     /// The host name did not resolve.
     Dns,
     /// No TCP connection could be opened: refused, reset, unreachable.
@@ -41,9 +38,6 @@ pub enum EndpointCheck {
 impl fmt::Display for EndpointCheck {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Url => {
-                f.write_str("invalid URL: expected http:// or https:// with a host and no fragment")
-            }
             Self::Dns => f.write_str("DNS lookup failed"),
             Self::Tcp => f.write_str("TCP connection failed"),
             Self::Tls => f.write_str("TLS handshake failed"),
@@ -93,7 +87,7 @@ const FIRST_BACKOFF: Duration = Duration::from_millis(100);
 const MAX_BACKOFF: Duration = Duration::from_secs(1);
 
 /// Check every configured URL (traces, logs, metrics order) concurrently,
-/// retrying transient failures until `timeout` has passed. Returns the
+/// after `delivery::valid_endpoint` has accepted each one, retrying transient failures until `timeout` has passed. Returns the
 /// first failure in signal order.
 pub(crate) async fn check_all(
     client: &reqwest::Client,
@@ -136,8 +130,9 @@ async fn check(
         check,
         source,
     };
-    let Some(url) = parse(url) else {
-        return Err(error(EndpointCheck::Url, None));
+    // The exporter validated the URL (`delivery::valid_endpoint`) already.
+    let Ok(url) = Url::parse(url) else {
+        return Err(error(EndpointCheck::Http, None));
     };
     let mut backoff = FIRST_BACKOFF;
     loop {
@@ -147,7 +142,6 @@ async fn check(
         };
         let retry = match check {
             EndpointCheck::Status(status) => matches!(status, 429 | 502 | 503 | 504),
-            EndpointCheck::Url => false,
             _ => true,
         };
         let now = Instant::now();
@@ -217,15 +211,6 @@ async fn step<T>(
         Ok(Err(error)) => Err((check, Some(Box::new(error)))),
         Err(_) => Err((check, Some(Box::new(timed_out())))),
     }
-}
-
-/// An `http` or `https` URL with a host and no fragment.
-fn parse(url: &str) -> Option<Url> {
-    let url = Url::parse(url).ok()?;
-    let usable = matches!(url.scheme(), "http" | "https")
-        && url.host_str().is_some_and(|host| !host.is_empty())
-        && url.fragment().is_none();
-    usable.then_some(url)
 }
 
 fn timed_out() -> io::Error {

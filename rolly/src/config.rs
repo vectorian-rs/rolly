@@ -72,7 +72,7 @@ pub struct TelemetryConfig {
     pub metrics_flush_interval: Option<Duration>,
     /// Probabilistic trace sampling rate: 1.0 = export all traces, 0.01 = export 1%.
     /// Sampling is deterministic based on trace_id, so the same trace always gets the
-    /// same decision across services. Metrics are never sampled.
+    /// same decision across services. Log and metric export are independent of this setting.
     /// Defaults to 1.0 (no sampling) if None.
     pub sampling_rate: Option<f64>,
     /// What to do when the export channel is full.
@@ -142,6 +142,7 @@ pub struct LayerConfig {
     /// custom values can override generated resource attributes.
     pub resource_attributes: Vec<(String, String)>,
     /// Probabilistic trace sampling rate (0.0–1.0). Defaults to 1.0.
+    /// Does not affect OTLP log export.
     pub sampling_rate: f64,
     /// Instrumentation scope name in exported OTLP data.
     pub scope_name: String,
@@ -195,7 +196,7 @@ pub struct ExporterLimits {
     /// and one is in flight, with a separate budget from ordinary payloads.
     pub max_metrics_snapshot_bytes: usize,
     /// Maximum time spent on one export, including compression, all attempts
-    /// and delays.
+    /// and delays. Must be nonzero and at most one hour.
     pub export_timeout: Duration,
     /// Opt-in disk spool. Batches that fail because the collector looks
     /// unavailable or does not answer are kept on disk, within a size and age

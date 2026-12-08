@@ -187,33 +187,6 @@ async fn https_to_a_plain_http_server_fails_the_tls_check() {
 }
 
 #[tokio::test]
-async fn invalid_urls_fail_at_once_without_echoing_them() {
-    for url in [
-        "not a url",
-        "ftp://user:secret@collector/v1/traces",
-        "http://user:secret@collector:4318/v1/traces#frag",
-        "http://",
-    ] {
-        let started = Instant::now();
-        let error = check_all(
-            &client(OtlpHeaders::new()),
-            &only_traces(url.into()),
-            Compression::None,
-            Duration::from_secs(5),
-        )
-        .await
-        .unwrap_err();
-        assert_eq!(error.check(), EndpointCheck::Url, "{url}");
-        assert!(started.elapsed() < Duration::from_secs(1), "{url}");
-        let text = error.to_string();
-        assert!(
-            !text.contains("secret") && !text.contains("collector"),
-            "{text}"
-        );
-    }
-}
-
-#[tokio::test]
 async fn failures_never_echo_the_url() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();

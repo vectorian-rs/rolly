@@ -71,12 +71,11 @@ The config says where each signal goes:
 | `otlp_compression` | `Compression::Gzip` or `Compression::None` (default). |
 | `limits` | Startup timeout, memory budgets, export deadline and the opt-in disk spool. |
 
-`init` returns an error, and installs nothing, if the configuration is invalid, a global tracing subscriber is already set, or a configured endpoint fails its startup checks:
+`init` returns an error, and installs nothing, if the configuration is invalid (including an endpoint that is not an absolute `http://` or `https://` URL), a global tracing subscriber is already set, or a configured endpoint fails its startup checks:
 
-1. The URL is an `http://` or `https://` URL with a host and no fragment.
-2. The host name resolves (DNS).
-3. A TCP connection opens, and for `https`, the TLS handshake completes.
-4. An empty OTLP export, sent with your headers and compression, is answered with HTTP 2xx. This proves that the path, the credentials and the protocol are right; an empty export adds no data.
+1. The host name resolves (DNS).
+2. A TCP connection opens, and for `https`, the TLS handshake completes.
+3. An empty OTLP export, sent with your headers and compression, is answered with HTTP 2xx. This proves that the path, the credentials and the protocol are right; an empty export adds no data.
 
 Network failures and HTTP 429, 502, 503 and 504 are retried with backoff until `config.limits.startup_timeout` (default 10 seconds), so a collector that starts a moment after your service is still found. Other statuses, such as 401 or 404, fail at once. The error names the signal and the failed check, never the URL:
 
@@ -377,7 +376,7 @@ Trace sampling is **deterministic based on trace_id** — the same trace always 
 - `Some(0.1)` — export 10% of traces
 - `Some(0.0)` — export no traces
 
-Child spans and log events within a sampled-out trace are suppressed. Metrics are never sampled.
+Child spans and span events within a sampled-out trace are suppressed. OTLP logs are exported independently of trace sampling and keep their correlation IDs, even if the corresponding trace was not exported. Metrics are never sampled.
 
 ## Why not OpenTelemetry SDK?
 

@@ -1,3 +1,5 @@
+use opentelemetry_proto::tonic::collector::logs::v1::ExportLogsServiceRequest;
+use prost::Message;
 use tracing_subscriber::layer::SubscriberExt;
 
 use super::test_support::{mock_sink, test_config, MockMessage};
@@ -52,25 +54,31 @@ fn should_sample_respects_rate_approximately() {
 }
 
 #[test]
-fn sampling_rate_zero_drops_all_traces_and_logs() {
-    let (sink, rx) = mock_sink();
-    let layer = OtlpLayer::new(OtlpLayerConfig {
-        sampling_rate: 0.0,
-        ..test_config(sink)
-    });
-    let subscriber = tracing_subscriber::registry().with(layer);
-    let _guard = tracing::subscriber::set_default(subscriber);
+fn sampling_rate_zero_keeps_correlated_logs_but_no_traces() {
+    for export_traces in [true, false] {
+        let (sink, rx) = mock_sink();
+        let layer = OtlpLayer::new(OtlpLayerConfig {
+            export_traces,
+            sampling_rate: 0.0,
+            ..test_config(sink)
+        });
+        let subscriber = tracing_subscriber::registry().with(layer);
+        let _guard = tracing::subscriber::set_default(subscriber);
+        let trace_id = "0102030405060708090a0b0c0d0e0f10";
+        tracing::info_span!("sampled-out-span", trace_id).in_scope(|| {
+            tracing::error!("keep this log");
+        });
 
-    {
-        let span = tracing::info_span!("sampled-out-span");
-        let _enter = span.enter();
-        tracing::info!("sampled-out-log");
+        let MockMessage::Logs(body) = rx.try_recv().expect("sampling must not drop logs") else {
+            panic!("expected a log, not a span");
+        };
+        let decoded = ExportLogsServiceRequest::decode(body.as_slice()).unwrap();
+        let log = &decoded.resource_logs[0].scope_logs[0].log_records[0];
+        assert_eq!(log.trace_id, hex_to_bytes_16(trace_id).unwrap());
+        assert_eq!(log.span_id.len(), 8);
+        assert!(log.span_id.iter().any(|&byte| byte != 0));
+        assert!(rx.try_recv().is_err(), "an unsampled span must not be sent");
     }
-
-    assert!(
-        rx.try_recv().is_err(),
-        "expected no messages when sampling_rate=0.0"
-    );
 }
 
 #[test]
@@ -98,6 +106,7 @@ fn sampling_rate_one_exports_all() {
 fn child_spans_inherit_parent_sampling_decision() {
     let (sink, rx) = mock_sink();
     let layer = OtlpLayer::new(OtlpLayerConfig {
+        export_logs: false,
         sampling_rate: 0.0,
         ..test_config(sink)
     });

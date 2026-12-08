@@ -390,7 +390,8 @@ where
             })
             .unwrap_or(([0u8; 16], [0u8; 8], true));
 
-        if !sampled {
+        let need_span_event = self.export_traces && sampled && parent_span.is_some();
+        if !self.export_logs && !need_span_event {
             return;
         }
 
@@ -399,8 +400,6 @@ where
             .message
             .take()
             .unwrap_or_else(|| event.metadata().name().to_string());
-
-        let need_span_event = self.export_traces && parent_span.is_some();
 
         // When both exports are enabled, clone attrs for span event; move into log.
         // When only one is enabled, no cloning needed.
