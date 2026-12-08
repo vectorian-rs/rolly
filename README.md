@@ -24,7 +24,7 @@ rolly-tokio = "0.16"
 use rolly_tokio::{init_global_once, TelemetryConfig, BackpressureStrategy};
 use std::time::Duration;
 
-let _guard = init_global_once(TelemetryConfig {
+let guard = init_global_once(TelemetryConfig {
     service_name: "my-service".into(),
     service_version: env!("CARGO_PKG_VERSION").into(),
     environment: "prod".into(),
@@ -43,6 +43,9 @@ let _guard = init_global_once(TelemetryConfig {
 tracing::info_span!("process_job", job_id = 42).in_scope(|| {
     tracing::info!("job completed");
 });
+
+// Wait for pending export attempts before the Tokio runtime exits.
+guard.shutdown().await;
 ```
 
 Set any endpoint to `None` to disable that signal. Hold the guard until shutdown and call `guard.shutdown().await` before stopping the Tokio runtime to wait for pending export attempts. Dropping the guard inside Tokio only starts a best-effort drain.
@@ -184,11 +187,14 @@ An HTTP 200 is read as an OTLP acknowledgment. Partial rejections and warnings a
 ```rust
 use rolly_tokio::{spool::SpoolConfig, try_init_global_with_limits, ExporterLimits};
 
-let _guard = try_init_global_with_limits(config, ExporterLimits {
+let guard = try_init_global_with_limits(config, ExporterLimits {
     // Defaults: 64 MiB, 24 hours.
     disk: Some(SpoolConfig::new("/var/lib/my-service/telemetry")),
     ..ExporterLimits::default()
 })?;
+
+// Run the service, then drain before stopping Tokio.
+guard.shutdown().await;
 ```
 
 When an upload fails because the collector looks unavailable (HTTP 429, 502, 503 or 504, a refused or dropped connection, a failed DNS lookup, or the export deadline), the batch is written to disk instead of being dropped. Each signal's endpoint is tracked on its own. While one looks unavailable, new batches of that signal go straight to disk, and the exporter probes the endpoint by replaying its oldest spooled data, with a backoff from 1 to 30 seconds that also honors `Retry-After`. Once it answers, spooled batches are replayed oldest first, merged into requests of up to 1 MiB (a single original batch can be larger), alongside live traffic and without using its concurrency slots. Rejected batches, partial rejections and unconfirmed deliveries are never spooled, and neither are cumulative metric snapshots: the next snapshot supersedes them.
