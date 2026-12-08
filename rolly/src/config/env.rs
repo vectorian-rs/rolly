@@ -109,15 +109,30 @@ pub(super) fn read(lookup: impl Fn(&str) -> Option<String>) -> (TelemetryConfig,
         &mut config.otlp_logs_endpoint,
         &mut config.otlp_metrics_endpoint,
     ];
-    let generic =
-        get("OTEL_EXPORTER_OTLP_ENDPOINT").map(|url| url.trim_end_matches('/').to_string());
-    for (endpoint, (variable, path)) in endpoints.into_iter().zip(SIGNAL_ENDPOINTS) {
+    // Warnings never echo a URL: it may carry credentials.
+    let generic = get("OTEL_EXPORTER_OTLP_ENDPOINT").and_then(|url| match split_url(&url) {
+        Some((origin, path)) => Some(format!("{origin}{}", path.trim_end_matches('/'))),
+        None => {
+            warnings.push(format!(
+                "ignoring OTEL_EXPORTER_OTLP_ENDPOINT: expected {URL_RULES}"
+            ));
+            None
+        }
+    });
+    for (endpoint, (variable, signal_path)) in endpoints.into_iter().zip(SIGNAL_ENDPOINTS) {
         *endpoint = generic.clone();
         if let Some(url) = get(variable) {
-            // rolly appends the signal path to a base URL.
-            match url.strip_suffix(path) {
-                Some(base) => *endpoint = Some(base.to_string()),
-                None => warnings.push(format!("ignoring {variable}: the URL must end with {path}")),
+            // rolly appends the signal path to a base URL, so only a URL whose
+            // path ends with it can be expressed.
+            let base = split_url(&url).and_then(|(origin, path)| {
+                path.strip_suffix(signal_path)
+                    .map(|prefix| format!("{origin}{prefix}"))
+            });
+            match base {
+                Some(base) => *endpoint = Some(base),
+                None => warnings.push(format!(
+                    "ignoring {variable}: expected {URL_RULES}, and a path ending in {signal_path}"
+                )),
             }
         }
     }
@@ -182,6 +197,60 @@ fn parse_list(value: &str) -> Option<Vec<(String, String)>> {
             (!key.is_empty()).then_some((key, value))
         })
         .collect()
+}
+
+const URL_RULES: &str = "an http:// or https:// URL with a host, an optional port, \
+                         and no query, fragment or whitespace";
+
+/// Split an OTLP/HTTP endpoint URL into its origin (scheme, optional
+/// userinfo, host and port) and its path, which is empty or starts with `/`.
+/// Returns `None` unless the URL follows [`URL_RULES`]. rolly appends the
+/// signal path, so a query or fragment would end up before it.
+fn split_url(url: &str) -> Option<(&str, &str)> {
+    if url.contains(|c: char| c.is_whitespace() || c.is_control() || c == '?' || c == '#') {
+        return None;
+    }
+    let scheme = ["http://", "https://"]
+        .into_iter()
+        .find(|scheme| {
+            url.get(..scheme.len())
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(scheme))
+        })?
+        .len();
+    let rest = &url[scheme..];
+    let authority = rest.find('/').unwrap_or(rest.len());
+    let host_port = match rest[..authority].rsplit_once('@') {
+        Some((_userinfo, host_port)) => host_port,
+        None => &rest[..authority],
+    };
+    let (host, port) = match host_port.strip_prefix('[') {
+        // An IPv6 literal.
+        Some(bracketed) => {
+            let (host, port) = bracketed.split_once(']')?;
+            let valid = !host.is_empty()
+                && host
+                    .bytes()
+                    .all(|b| b.is_ascii_hexdigit() || b == b':' || b == b'.');
+            (valid.then_some(host)?, port)
+        }
+        None => match host_port.find(':') {
+            Some(colon) => (&host_port[..colon], &host_port[colon..]),
+            None => (host_port, ""),
+        },
+    };
+    let host_ok = !host.is_empty()
+        && host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-._:%".contains(&b));
+    let port_ok = match port.strip_prefix(':') {
+        Some(digits) => {
+            !digits.is_empty()
+                && digits.bytes().all(|b| b.is_ascii_digit())
+                && digits.parse::<u16>().is_ok_and(|port| port > 0)
+        }
+        None => port.is_empty(),
+    };
+    (host_ok && port_ok).then(|| url.split_at(scheme + authority))
 }
 
 fn percent_decode(text: &str) -> Option<String> {

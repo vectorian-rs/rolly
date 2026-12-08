@@ -208,3 +208,84 @@ fn unsupported_protocols_and_variables_warn() {
         .any(|w| w.contains("OTEL_EXPORTER_OTLP_TIMEOUT")));
     assert!(warnings.iter().all(|w| !w.contains("secret")));
 }
+
+#[test]
+fn malformed_generic_endpoints_are_ignored_with_a_warning() {
+    for url in [
+        "collector without a scheme",
+        "collector:4318",
+        "ftp://collector:4318",
+        "http://",
+        "http:///v1",
+        "http://:4318",
+        "http://collector:",
+        "http://collector:0",
+        "http://collector:99999",
+        "http://collector:43a8",
+        "http://collector/base?token=secret",
+        "http://collector/#secret",
+        "http://[::1/",
+        "http://[]:4318",
+        "http://bad host",
+    ] {
+        let (config, warnings) = read_vars(&[("OTEL_EXPORTER_OTLP_ENDPOINT", url)]);
+        assert_eq!(config.otlp_traces_endpoint, None, "{url}");
+        assert_eq!(config.otlp_logs_endpoint, None, "{url}");
+        assert_eq!(config.otlp_metrics_endpoint, None, "{url}");
+        assert_eq!(warnings.len(), 1, "{url}");
+        assert!(warnings[0].contains("OTEL_EXPORTER_OTLP_ENDPOINT"), "{url}");
+        assert!(!warnings[0].contains("secret"), "{}", warnings[0]);
+    }
+}
+
+#[test]
+fn valid_generic_endpoints_keep_their_path() {
+    for (url, base) in [
+        ("http://collector", "http://collector"),
+        (
+            "HTTPS://Collector.Example:443/",
+            "HTTPS://Collector.Example:443",
+        ),
+        (
+            "https://otlp.example/base/path/",
+            "https://otlp.example/base/path",
+        ),
+        ("http://[::1]:4318", "http://[::1]:4318"),
+        ("http://127.0.0.1:4318", "http://127.0.0.1:4318"),
+        (
+            "https://user:pass@otlp.example",
+            "https://user:pass@otlp.example",
+        ),
+    ] {
+        let (config, warnings) = read_vars(&[("OTEL_EXPORTER_OTLP_ENDPOINT", url)]);
+        assert!(warnings.is_empty(), "{url}: {warnings:?}");
+        assert_eq!(config.otlp_traces_endpoint.as_deref(), Some(base), "{url}");
+    }
+}
+
+#[test]
+fn signal_path_is_checked_on_the_path_not_the_whole_url() {
+    for url in [
+        "https://example.test/other?next=/v1/traces",
+        "https://example.test/other#/v1/traces",
+        "https://example.test/v1/traces?x=1",
+        "example.test/v1/traces",
+        "https://user:pass@/v1/traces",
+        "https:///v1/traces",
+    ] {
+        let (config, warnings) = read_vars(&[("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", url)]);
+        assert_eq!(config.otlp_traces_endpoint, None, "{url}");
+        assert_eq!(warnings.len(), 1, "{url}");
+        assert!(warnings[0].contains("/v1/traces"), "{}", warnings[0]);
+        assert!(!warnings[0].contains("pass"), "{}", warnings[0]);
+    }
+    let (config, warnings) = read_vars(&[(
+        "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT",
+        "http://[::1]:4318/v1/traces",
+    )]);
+    assert!(warnings.is_empty());
+    assert_eq!(
+        config.otlp_traces_endpoint.as_deref(),
+        Some("http://[::1]:4318")
+    );
+}

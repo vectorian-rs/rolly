@@ -89,13 +89,17 @@ impl TelemetryConfig {
     /// | `OTEL_EXPORTER_OTLP_HEADERS` | `otlp_headers` |
     /// | `OTEL_EXPORTER_OTLP_COMPRESSION` | `otlp_compression`: `gzip` or `none` |
     ///
+    /// Endpoints must be `http://` or `https://` URLs with a host, an
+    /// optional port and path, and no query or fragment: rolly appends the
+    /// signal path to them.
+    ///
     /// Lists use the OpenTelemetry format: `key1=value1,key2=value2`, with
     /// percent-encoded values. A signal-specific endpoint overrides the
     /// generic one, and `OTEL_SERVICE_NAME` overrides `service.name`.
     /// Without an endpoint variable, export stays off.
     ///
     /// Invalid values are ignored with a warning on stderr that never
-    /// includes header values. So are variables rolly does not support:
+    /// includes a header value or an endpoint URL. So are variables rolly does not support:
     /// a protocol other than `http/protobuf`, signal-specific headers or
     /// compression, and timeouts (use the Tokio exporter's
     /// `ExporterLimits::export_timeout` instead).
