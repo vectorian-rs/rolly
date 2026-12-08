@@ -1,7 +1,7 @@
 # rolly — Current State and Path to 1.0
 
 **Status:** Active direction; supersedes the release scope in the [v2 PRD](prd-rolly-v2.md).
-**Workspace version:** 0.16.0, with further changes under Unreleased in the [changelog](../../CHANGELOG.md).
+**Workspace version:** 1.0.0 (unreleased until published; see the [changelog](../../CHANGELOG.md)).
 **License:** MIT.
 
 ## Supported scope
