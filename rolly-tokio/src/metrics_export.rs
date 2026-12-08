@@ -53,8 +53,17 @@ impl MetricsFlushState {
 
 /// Configuration for standalone metrics export.
 ///
+/// Start from [`Self::default`] and assign the fields you want to override.
 /// The `Debug` output shows header names but not their values.
+///
+/// Struct literals, even with struct update syntax, do not compile
+/// outside this crate:
+///
+/// ```compile_fail,E0639
+/// let config = rolly_tokio::MetricsConfig { interval: std::time::Duration::from_secs(1), ..rolly_tokio::MetricsConfig::default() };
+/// ```
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct MetricsConfig {
     pub service_name: String,
     pub service_version: String,
@@ -135,14 +144,11 @@ pub(super) fn metrics_encoding_config(
     environment: String,
     resource_attributes: Vec<(String, String)>,
 ) -> MetricsExportConfig {
-    MetricsExportConfig {
-        service_name,
-        service_version,
-        environment,
-        resource_attributes,
-        scope_name: constants::scope::DEFAULT_NAME.to_string(),
-        scope_version: constants::scope::DEFAULT_VERSION.to_string(),
-    }
+    let mut config = MetricsExportConfig::new(service_name);
+    config.service_version = service_version;
+    config.environment = environment;
+    config.resource_attributes = resource_attributes;
+    config
 }
 
 /// Start the metrics aggregation loop as a background tokio task.

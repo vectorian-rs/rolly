@@ -71,21 +71,14 @@ async fn init_creates_spans_that_arrive_as_otlp_protobuf() {
     });
 
     // Initialize telemetry pointing at our test server
-    let guard = rolly_tokio::init_global_once(rolly_tokio::TelemetryConfig {
-        service_name: "e2e-test-service".into(),
-        service_version: "0.0.1".into(),
-        environment: "test".into(),
-        otlp_traces_endpoint: Some(endpoint.to_string()),
-        otlp_logs_endpoint: Some(endpoint.to_string()),
-        otlp_metrics_endpoint: None,
-        log_to_stderr: false,
-        use_metrics_interval: None,
-        metrics_flush_interval: None,
-        sampling_rate: None,
-        backpressure_strategy: rolly::BackpressureStrategy::Drop,
-        resource_attributes: vec![],
-        ..rolly_tokio::TelemetryConfig::default()
-    });
+    let mut config = rolly_tokio::TelemetryConfig::default();
+    config.service_name = "e2e-test-service".into();
+    config.service_version = "0.0.1".into();
+    config.environment = "test".into();
+    config.otlp_traces_endpoint = Some(endpoint.to_string());
+    config.otlp_logs_endpoint = Some(endpoint.to_string());
+    config.log_to_stderr = false;
+    let guard = rolly_tokio::init_global_once(config);
 
     // Create a span with a known trace_id
     let trace_id_hex = "aabbccddaabbccddaabbccddaabbccdd";

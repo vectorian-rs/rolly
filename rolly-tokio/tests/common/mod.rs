@@ -104,31 +104,20 @@ pub fn make_layer_and_exporter(
     impl tracing_subscriber::Layer<tracing_subscriber::Registry>,
     rolly_tokio::TokioExporter,
 ) {
-    use rolly_tokio::{BackpressureStrategy, ExporterConfig, LayerConfig, TelemetrySink};
+    use rolly_tokio::{ExporterConfig, LayerConfig, TelemetrySink};
 
-    let exporter = rolly_tokio::TokioExporter::start(ExporterConfig {
-        traces_url: Some(format!("http://{}/v1/traces", addr)),
-        logs_url: None,
-        metrics_url: None,
-        flush_interval: std::time::Duration::from_millis(10),
-        backpressure_strategy: BackpressureStrategy::Drop,
-        ..ExporterConfig::default()
-    })
-    .unwrap();
+    let mut config = ExporterConfig::default();
+    config.traces_url = Some(format!("http://{}/v1/traces", addr));
+    config.flush_interval = std::time::Duration::from_millis(10);
+    let exporter = rolly_tokio::TokioExporter::start(config).unwrap();
 
     let sink: Arc<dyn TelemetrySink> = Arc::new(exporter.clone());
-    let layer_config = LayerConfig {
-        log_to_stderr: false,
-        export_traces: true,
-        export_logs: false,
-        service_name: "test-svc".into(),
-        service_version: "0.0.1".into(),
-        environment: "test".into(),
-        resource_attributes: vec![],
-        sampling_rate: 1.0,
-        scope_name: "rolly".to_string(),
-        scope_version: "test".to_string(),
-    };
+    let mut layer_config = LayerConfig::default();
+    layer_config.export_logs = false;
+    layer_config.service_name = "test-svc".into();
+    layer_config.service_version = "0.0.1".into();
+    layer_config.environment = "test".into();
+    layer_config.scope_version = "test".to_string();
     let layer = rolly::build_layer(&layer_config, sink);
     (layer, exporter)
 }

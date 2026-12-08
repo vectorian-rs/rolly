@@ -45,22 +45,15 @@ async fn histogram_arrives_at_collector_with_unit_buckets_counts_and_instance_id
         std::process::id(),
         std::time::SystemTime::now()
     );
-    let config = MetricsConfig::default();
+    let mut config = MetricsConfig::default();
     assert_eq!(config.interval, Duration::from_secs(60));
-    let guard = start_metrics(
-        "http://127.0.0.1:14318/v1/metrics",
-        registry,
-        MetricsConfig {
-            service_name: "roundtrip-test".into(),
-            resource_attributes: vec![("service.instance.id".into(), instance_id.clone())],
-            interval: Duration::from_millis(100),
-            // The Collector must accept gzip bodies and ignore extra headers.
-            compression: Compression::Gzip,
-            headers: [("x-rolly-test", "roundtrip")].into(),
-            ..config
-        },
-    )
-    .unwrap();
+    config.service_name = "roundtrip-test".into();
+    config.resource_attributes = vec![("service.instance.id".into(), instance_id.clone())];
+    config.interval = Duration::from_millis(100);
+    // The Collector must accept gzip bodies and ignore extra headers.
+    config.compression = Compression::Gzip;
+    config.headers = [("x-rolly-test", "roundtrip")].into();
+    let guard = start_metrics("http://127.0.0.1:14318/v1/metrics", registry, config).unwrap();
     for value in [0.0625, 0.125, 0.25, 1.0] {
         duration.observe(value, &[]);
     }

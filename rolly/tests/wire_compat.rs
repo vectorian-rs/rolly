@@ -44,14 +44,11 @@ fn app_registry_encodes_instrument_units_and_only_captures_opt_in_exemplars() {
         gauge.set(3.0, &[]);
         histogram.observe(0.25, &[]);
     });
-    let config = MetricsExportConfig {
-        service_name: "app".into(),
-        service_version: "test".into(),
-        environment: "test".into(),
-        resource_attributes: vec![],
-        scope_name: "test".into(),
-        scope_version: "test".into(),
-    };
+    let mut config = MetricsExportConfig::new("app");
+    config.service_version = "test".into();
+    config.environment = "test".into();
+    config.scope_name = "test".into();
+    config.scope_version = "test".into();
     for (registry, expected_exemplars, expected_metrics) in
         [(&no_exemplars, 0, 3), (&with_exemplars, 1, 1)]
     {
@@ -751,14 +748,11 @@ fn decode_histogram_point(
     for &value in values {
         histogram.observe(value, &[]);
     }
-    let config = MetricsExportConfig {
-        service_name: "app".into(),
-        service_version: "test".into(),
-        environment: "test".into(),
-        resource_attributes: vec![],
-        scope_name: "test".into(),
-        scope_version: "test".into(),
-    };
+    let mut config = MetricsExportConfig::new("app");
+    config.service_version = "test".into();
+    config.environment = "test".into();
+    config.scope_name = "test".into();
+    config.scope_version = "test".into();
     let payload = collect_and_encode_registry(&registry, &config).unwrap();
     let request = ExportMetricsServiceRequest::decode(payload.as_slice()).unwrap();
     match request.resource_metrics[0].scope_metrics[0].metrics[0]

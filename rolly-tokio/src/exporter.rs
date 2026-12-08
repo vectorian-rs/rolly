@@ -27,8 +27,17 @@ pub enum ExportMessage {
 
 /// Configuration for the exporter.
 ///
+/// Start from [`Self::default`] and assign the fields you want to override.
 /// The `Debug` output shows header names but not their values.
+///
+/// Struct literals, even with struct update syntax, do not compile
+/// outside this crate:
+///
+/// ```compile_fail,E0639
+/// let config = rolly_tokio::ExporterConfig { batch_size: 1, ..rolly_tokio::ExporterConfig::default() };
+/// ```
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct ExporterConfig {
     pub traces_url: Option<String>,
     pub logs_url: Option<String>,
@@ -66,7 +75,17 @@ impl Default for ExporterConfig {
 }
 
 /// Memory budgets and delivery deadline for the Tokio exporter.
+///
+/// Start from [`Self::default`] and assign the limits you want to override.
+///
+/// Struct literals, even with struct update syntax, do not compile
+/// outside this crate:
+///
+/// ```compile_fail,E0639
+/// let config = rolly_tokio::ExporterLimits { disk: None, ..rolly_tokio::ExporterLimits::default() };
+/// ```
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct ExporterLimits {
     /// Memory for traces, logs and caller-supplied metrics, covering queued
     /// payloads and uploads in flight. Each payload is charged its size plus

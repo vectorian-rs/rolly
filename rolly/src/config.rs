@@ -19,22 +19,33 @@ pub enum Compression {
 
 /// Configuration for the telemetry stack.
 ///
-/// Construct with struct literal + `..Default::default()` to be forward-compatible
-/// when new fields are added:
+/// Start from [`Self::default`] or [`Self::from_env`], then assign any
+/// fields you want to override:
 ///
 /// ```
 /// use rolly::TelemetryConfig;
 ///
+/// let mut config = TelemetryConfig::default();
+/// config.service_name = "my-service".into();
+/// config.service_version = "0.1.0".into();
+/// config.otlp_traces_endpoint = Some("http://collector:4318".into());
+/// ```
+///
+/// Even struct update syntax requires the full struct definition, so it
+/// cannot be used from another crate:
+///
+/// ```compile_fail,E0639
+/// use rolly::TelemetryConfig;
+///
 /// let config = TelemetryConfig {
 ///     service_name: "my-service".into(),
-///     service_version: "0.1.0".into(),
-///     otlp_traces_endpoint: Some("http://collector:4318".into()),
-///     ..Default::default()
+///     ..TelemetryConfig::default()
 /// };
 /// ```
 ///
 /// The `Debug` output shows header names but not their values.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct TelemetryConfig {
     pub service_name: String,
     pub service_version: String,
@@ -103,15 +114,13 @@ impl TelemetryConfig {
     /// compression, and timeouts (use the Tokio exporter's
     /// `ExporterLimits::export_timeout` instead).
     ///
-    /// Fields listed explicitly in a struct literal take precedence:
+    /// To override environment settings, assign fields after calling this method:
     ///
     /// ```
     /// use rolly::TelemetryConfig;
     ///
-    /// let config = TelemetryConfig {
-    ///     service_version: "1.2.3".into(),
-    ///     ..TelemetryConfig::from_env()
-    /// };
+    /// let mut config = TelemetryConfig::from_env();
+    /// config.service_version = "1.2.3".into();
     /// ```
     pub fn from_env() -> Self {
         let (config, warnings) = env::read(|name| std::env::var(name).ok());
@@ -144,7 +153,17 @@ impl Default for TelemetryConfig {
 }
 
 /// Configuration for building telemetry layers.
+///
+/// Start from [`Self::default`] and assign the fields you want to override.
+///
+/// Struct literals, even with struct update syntax, do not compile
+/// outside this crate:
+///
+/// ```compile_fail,E0639
+/// let config = rolly::LayerConfig { export_logs: false, ..rolly::LayerConfig::default() };
+/// ```
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct LayerConfig {
     /// Whether to emit JSON-formatted logs to stderr.
     pub log_to_stderr: bool,
