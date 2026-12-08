@@ -109,6 +109,15 @@ pub(super) fn read(lookup: impl Fn(&str) -> Option<String>) -> (TelemetryConfig,
         *endpoint = generic.clone();
         if let Some(url) = get(variable) {
             if valid_url(&url) {
+                if has_no_path(&url) {
+                    // Used as-is, so requests go to `/`, which collectors
+                    // usually answer with 404: most likely a base URL.
+                    warnings.push(format!(
+                        "{variable} has no path and is used as-is; OTLP/HTTP collectors \
+                         usually expect /v1/<signal>. Use OTEL_EXPORTER_OTLP_ENDPOINT \
+                         for a base URL"
+                    ));
+                }
                 *endpoint = Some(OtlpEndpoint::full(url));
             } else {
                 warnings.push(format!("ignoring {variable}: expected {URL_RULES}"));
@@ -215,6 +224,13 @@ fn valid_url(url: &str) -> bool {
         None => port.is_empty(),
     };
     host_ok && port_ok
+}
+
+/// Whether a URL that passed [`valid_url`] has an empty or `/` path.
+fn has_no_path(url: &str) -> bool {
+    let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
+    let rest = &rest[..rest.find(['?', '#']).unwrap_or(rest.len())];
+    rest.find('/').is_none_or(|slash| &rest[slash..] == "/")
 }
 
 fn percent_decode(text: &str) -> Option<String> {

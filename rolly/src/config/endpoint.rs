@@ -28,6 +28,26 @@ impl OtlpEndpoint {
         }
     }
 
+    /// The configured URL, as given.
+    ///
+    /// ```
+    /// use rolly::OtlpEndpoint;
+    ///
+    /// let endpoint = OtlpEndpoint::full("http://collector:4318/v1/traces");
+    /// assert_eq!(endpoint.url(), "http://collector:4318/v1/traces");
+    /// assert!(endpoint.is_full());
+    /// assert!(!OtlpEndpoint::from("http://collector:4318").is_full());
+    /// ```
+    pub fn url(&self) -> &str {
+        &self.url
+    }
+
+    /// Whether the URL is used as-is ([`Self::full`]) rather than as a base
+    /// URL the exporter appends the signal's path to ([`Self::base`]).
+    pub fn is_full(&self) -> bool {
+        self.full
+    }
+
     /// Resolve the URL for a standard OTLP path such as `/v1/traces`.
     /// For base URLs, append the path before any query, keeping the query intact.
     pub fn resolve(&self, signal_path: &str) -> String {
