@@ -48,7 +48,7 @@ tracing::info_span!("process_job", job_id = 42).in_scope(|| {
 guard.shutdown().await;
 ```
 
-Set any endpoint to `None` to disable that signal. Hold the guard until shutdown and call `guard.shutdown().await` before stopping the Tokio runtime to wait for pending export attempts. Dropping the guard inside Tokio only starts a best-effort drain.
+Set any endpoint to `None` to disable that signal. Hold the guard until shutdown and call `guard.shutdown().await` before stopping the Tokio runtime to wait for pending export attempts. Dropping the guard also drains, waiting at most one export deadline plus a second, except on a current-thread runtime, where it can only start the drain.
 
 ## Composable Setup (no global subscriber)
 

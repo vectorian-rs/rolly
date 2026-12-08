@@ -110,6 +110,8 @@ struct Shared {
     /// Set when the buffer drops payloads. The worker prints the warning:
     /// writing to stderr could block the producer.
     full: AtomicBool,
+    /// The deadline of one export, including retries.
+    export_timeout: Duration,
 }
 
 struct SnapshotSlot {
@@ -188,6 +190,7 @@ impl Exporter {
             },
             wake: Notify::new(),
             full: AtomicBool::new(false),
+            export_timeout: limits.export_timeout,
         });
         let (tx, rx) = mpsc::channel(CONTROL_CAPACITY);
         let worker = Worker::new(
@@ -276,6 +279,16 @@ impl Exporter {
     /// are pending.
     pub async fn flush(&self) {
         self.control(false).await;
+    }
+
+    /// How long dropping a [`crate::TelemetryGuard`] waits for this exporter
+    /// to drain: one export deadline, plus a second to hand off the request.
+    pub(crate) fn drop_wait(&self) -> Duration {
+        match &self.transport {
+            Transport::Http(_, shared) => shared.export_timeout + Duration::from_secs(1),
+            #[cfg(any(test, feature = "_bench"))]
+            Transport::Test(_) => Duration::from_secs(1),
+        }
     }
 
     /// Signal the exporter to stop after attempting delivery of queued data.

@@ -1,5 +1,9 @@
 //! Shutdown and flush reliability tests.
 
+// Build configs from `Default` and assign fields, as downstream code must once
+// they are `#[non_exhaustive]` (#71); until then clippy prefers literals.
+#![allow(clippy::field_reassign_with_default)]
+
 mod common;
 
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -143,7 +147,7 @@ async fn telemetry_guard_shutdown_drains_on_current_thread_runtime() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn dropping_a_guard_inside_a_local_set_starts_a_drain() {
+async fn dropping_a_guard_inside_a_local_set_waits_for_the_drain() {
     local_set_guard(false).await;
 }
 
@@ -152,8 +156,18 @@ async fn explicitly_shutting_down_a_guard_inside_a_local_set_waits_for_the_drain
     local_set_guard(true).await;
 }
 
+/// An exporter whose small batch is sent only by a drain, never by the
+/// periodic flush.
+fn drain_only_exporter(addr: std::net::SocketAddr) -> rolly_tokio::TokioExporter {
+    let mut config = rolly_tokio::ExporterConfig::default();
+    config.traces_url = Some(format!("http://{addr}/v1/traces"));
+    config.batch_size = 64;
+    config.flush_interval = Duration::from_secs(3_600);
+    rolly_tokio::TokioExporter::start(config).unwrap()
+}
+
 async fn local_set_guard(explicit: bool) {
-    use rolly_tokio::{ExporterConfig, TelemetryGuard, TokioExporter};
+    use rolly_tokio::TelemetryGuard;
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -168,39 +182,95 @@ async fn local_set_guard(explicit: bool) {
             .unwrap();
     });
 
-    let body = tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(Duration::from_secs(5), async {
         tokio::task::LocalSet::new()
             .run_until(async {
-                // The batch is too small to send before the timer ticks; it
-                // should be sent by the guard, not by periodic flushing.
-                let exporter = TokioExporter::start(ExporterConfig {
-                    traces_url: Some(format!("http://{addr}/v1/traces")),
-                    batch_size: 64,
-                    flush_interval: Duration::from_secs(3_600),
-                    ..ExporterConfig::default()
-                })
-                .unwrap();
+                let exporter = drain_only_exporter(addr);
                 exporter.send_traces(b"local-set-drain".to_vec());
                 let guard = TelemetryGuard::from(exporter);
                 if explicit {
                     guard.shutdown().await;
                 } else {
+                    // Must not panic, though the LocalSet forbids block_in_place.
                     drop(guard);
                 }
             })
             .await;
-
-        if explicit {
-            // Explicit shutdown must have finished the upload before returning.
-            received
-                .try_recv()
-                .expect("shutdown returned before upload")
-        } else {
-            // Drop schedules the drain on the runtime, not on the LocalSet.
-            received.await.unwrap()
-        }
     })
     .await
-    .expect("guard did not drain queued telemetry");
+    .expect("guard did not finish draining");
+    // Both paths must have finished the upload before returning.
+    let body = received
+        .try_recv()
+        .expect("guard returned before the upload");
     assert_eq!(body, b"local-set-drain");
+}
+
+/// The README pattern: the guard is dropped as `#[tokio::main]` returns, and
+/// the runtime shuts down right after. The final batch must still arrive.
+#[test]
+fn dropping_a_guard_at_the_end_of_tokio_main_delivers_before_the_runtime_stops() {
+    use rolly_tokio::TelemetryGuard;
+    use std::io::{Read, Write};
+
+    // A collector on a plain thread, independent of the app's runtime.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (arrived, received) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut request = Vec::new();
+        let mut chunk = [0; 4096];
+        while !request.windows(9).any(|w| w == b"main-exit") {
+            let n = stream.read(&mut chunk).unwrap();
+            assert!(n > 0, "connection closed before the batch arrived");
+            request.extend_from_slice(&chunk[..n]);
+        }
+        let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+        let _ = arrived.send(());
+    });
+
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let exporter = drain_only_exporter(addr);
+        let _guard = TelemetryGuard::from(exporter.clone());
+        exporter.send_traces(b"main-exit".to_vec());
+    });
+    drop(runtime);
+    // Never connected means never drained: fail instead of waiting forever.
+    received
+        .recv_timeout(Duration::from_secs(10))
+        .expect("the final batch never arrived");
+}
+
+/// Outside Tokio, with the exporter's own runtime not running, Drop gives up
+/// after its wait instead of blocking forever.
+#[test]
+fn dropping_a_guard_outside_tokio_is_bounded_when_the_exporter_cannot_run() {
+    use rolly_tokio::{ExporterConfig, ExporterLimits, TelemetryGuard, TokioExporter};
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let guard = runtime.block_on(async {
+        let mut config = ExporterConfig::default();
+        config.traces_url = Some("http://127.0.0.1:1/v1/traces".into());
+        let mut limits = ExporterLimits::default();
+        limits.export_timeout = Duration::from_millis(200);
+        TelemetryGuard::from(TokioExporter::start_with_limits(config, limits).unwrap())
+    });
+    // `runtime` is idle from here on, so the exporter never answers.
+    let start = std::time::Instant::now();
+    drop(guard);
+    let waited = start.elapsed();
+    assert!(waited < Duration::from_secs(5), "Drop waited {waited:?}");
+    drop(runtime);
 }

@@ -93,8 +93,8 @@ async fn init_creates_spans_that_arrive_as_otlp_protobuf() {
         let _enter = span.enter();
     }
 
-    // Drop guard in a separate thread to avoid "runtime within runtime" panic.
-    // The guard's Drop impl creates a new current_thread runtime for flushing.
+    // This test runs on a current-thread runtime, where Drop cannot wait for
+    // the drain. Dropped on another thread, outside Tokio, the guard waits.
     std::thread::spawn(move || drop(guard)).join().unwrap();
 
     // Collect received bodies with timeout
