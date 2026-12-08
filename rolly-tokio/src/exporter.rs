@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bytes::Bytes;
-use rolly::spool::{SpoolConfig, LOGS, METRICS, TRACES};
+use rolly::spool::{Signal, SpoolConfig};
 use tokio::sync::{mpsc, oneshot, Notify};
 
 use crate::buffer::{lock, Buffer, PAYLOAD_OVERHEAD};
@@ -13,6 +13,13 @@ use crate::delivery;
 pub use rolly::BackpressureStrategy;
 
 use self::worker::Worker;
+
+// Slots in the live buffer and endpoint state. Convert to `Signal` at the
+// spool boundary; the core spool API does not expose these indexes.
+pub(super) const SIGNALS: [Signal; 3] = [Signal::Traces, Signal::Logs, Signal::Metrics];
+pub(super) const TRACES: usize = 0;
+const LOGS: usize = 1;
+const METRICS: usize = 2;
 
 /// Messages exposed by the test/benchmark exporter.
 #[derive(Debug)]

@@ -12,12 +12,13 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bytes::Bytes;
-use rolly::spool::{Chunk, Discards, Spool, SpoolConfig, SIGNALS};
+use rolly::spool::{Chunk, Discards, Spool, SpoolConfig};
 use tokio::sync::Semaphore;
 use tokio::task::spawn_blocking;
 use tokio::time::timeout;
 
 use crate::buffer::lock;
+use crate::exporter::SIGNALS;
 
 /// Why a batch goes to the spool.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -73,7 +74,9 @@ impl Spooler {
             );
         }
         Some(Arc::new(Self {
-            has_data: std::array::from_fn(|signal| AtomicBool::new(spool.has_data(signal))),
+            has_data: std::array::from_fn(|signal| {
+                AtomicBool::new(spool.has_data(SIGNALS[signal]))
+            }),
             spool: Mutex::new(Some(spool)),
             on: AtomicBool::new(true),
             turn: Arc::new(Semaphore::new(1)),
@@ -107,7 +110,7 @@ impl Spooler {
             Spill::UploadFailed => 0,
         };
         self.blocking(lost, move |spool| {
-            let discards = spool.append(signal, &body, items)?;
+            let discards = spool.append(SIGNALS[signal], &body, items)?;
             Ok((discards.oversized == 0, discards))
         })
         .await
@@ -117,7 +120,7 @@ impl Spooler {
     /// The oldest spooled batches of `signal` within the age limit, merged
     /// up to `max_bytes` (zero: exactly one), if any.
     pub(crate) async fn read(self: &Arc<Self>, signal: usize, max_bytes: usize) -> Option<Chunk> {
-        self.blocking(0, move |spool| spool.read(signal, max_bytes))
+        self.blocking(0, move |spool| spool.read(SIGNALS[signal], max_bytes))
             .await
             .flatten()
     }
@@ -174,7 +177,7 @@ impl Spooler {
         match op(spool) {
             Ok((value, discards)) => {
                 for (signal, flag) in self.has_data.iter().enumerate() {
-                    flag.store(spool.has_data(signal), Ordering::Relaxed);
+                    flag.store(spool.has_data(SIGNALS[signal]), Ordering::Relaxed);
                 }
                 drop(guard);
                 self.report(discards);

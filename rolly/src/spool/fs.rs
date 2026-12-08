@@ -10,7 +10,7 @@ use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use super::SIGNALS;
+use super::Signal;
 
 pub(super) const LOCK_FILE: &str = ".lock";
 /// How often, and how far apart, `open` tries a lock that looks held.
@@ -251,8 +251,9 @@ pub(super) fn lock_dir(dir: &Path) -> io::Result<File> {
 
 /// `<dir>/<signal>/<seq>.<ext>`. 20 digits fit any u64, so file names
 /// sort like their numbers.
-pub(super) fn segment_path(dir: &Path, signal: usize, seq: u64, ext: &str) -> PathBuf {
-    dir.join(SIGNALS[signal]).join(format!("{seq:020}.{ext}"))
+pub(super) fn segment_path(dir: &Path, signal: Signal, seq: u64, ext: &str) -> PathBuf {
+    dir.join(signal.directory_name())
+        .join(format!("{seq:020}.{ext}"))
 }
 
 /// Parse a segment file name into (seq, active). `None` for anything else.

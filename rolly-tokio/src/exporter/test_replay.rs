@@ -1,4 +1,4 @@
-use rolly::spool::SIGNALS;
+use rolly::spool::Signal;
 
 use super::test_support::in_child_process;
 use super::*;
@@ -21,7 +21,7 @@ fn spooling_exporter(base: &str, dir: &std::path::Path) -> (ExporterConfig, Expo
 
 fn spool_is_empty(dir: &std::path::Path) -> bool {
     let spool = rolly::spool::Spool::open(SpoolConfig::new(dir.to_path_buf())).unwrap();
-    !(0..SIGNALS.len()).any(|signal| spool.has_data(signal))
+    !SIGNALS.into_iter().any(|signal| spool.has_data(signal))
 }
 
 #[tokio::test]
@@ -125,7 +125,7 @@ async fn failed_disk_writes_count_as_drops_only_for_batches_never_sent() {
 
     // The next write must delete that batch's segment to make room. Put a
     // file where its directory was, so that fails.
-    let traces = dir.0.join(SIGNALS[TRACES]);
+    let traces = dir.0.join(Signal::Traces.directory_name());
     std::fs::rename(&traces, dir.0.join("moved")).unwrap();
     std::fs::write(&traces, b"").unwrap();
 
@@ -243,7 +243,7 @@ async fn rejected_merged_replays_shrink_until_drained() {
         let dir = TempDir::new("split-replay");
         let mut spool = rolly::spool::Spool::open(SpoolConfig::new(dir.0.clone())).unwrap();
         for id in 1..=4 {
-            spool.append(TRACES, &[id; 4], 1).unwrap();
+            spool.append(Signal::Traces, &[id; 4], 1).unwrap();
         }
         drop(spool);
 
@@ -281,7 +281,7 @@ async fn rejected_merged_replays_shrink_until_drained() {
 fn spool_traces(dir: &std::path::Path, batches: &[u8]) {
     let mut spool = rolly::spool::Spool::open(SpoolConfig::new(dir.to_path_buf())).unwrap();
     for &id in batches {
-        spool.append(TRACES, &[id; 4], 1).unwrap();
+        spool.append(Signal::Traces, &[id; 4], 1).unwrap();
     }
 }
 

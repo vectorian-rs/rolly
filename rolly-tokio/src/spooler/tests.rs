@@ -1,6 +1,6 @@
 use super::*;
+use crate::exporter::TRACES;
 use crate::test_http::TempDir;
-use rolly::spool::TRACES;
 use tokio::time::Instant;
 
 async fn spooler(dir: &TempDir, limit: Duration) -> Arc<Spooler> {
