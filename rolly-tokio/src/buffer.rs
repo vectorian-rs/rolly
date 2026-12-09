@@ -25,6 +25,8 @@ pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 pub(crate) struct Buffer {
     limit: usize,
     batch_size: usize,
+    /// Largest request body a batch may form.
+    max_request: usize,
     state: Mutex<State>,
 }
 
@@ -70,19 +72,26 @@ fn cost(data: &[u8]) -> usize {
 }
 
 impl Buffer {
-    pub(crate) fn new(limit: usize, batch_size: usize) -> Self {
+    pub(crate) fn new(limit: usize, batch_size: usize, max_request: usize) -> Self {
         Self {
             limit,
             batch_size,
+            max_request,
             state: Mutex::default(),
         }
+    }
+
+    /// Whether a payload of this size can never be sent: it is larger than
+    /// a request may be, or than uploads in flight may use.
+    pub(crate) fn too_large(&self, len: usize) -> bool {
+        len > self.max_request || len + PAYLOAD_OVERHEAD > self.limit / 2
     }
 
     /// Queue a payload and return how many payloads were dropped to make room,
     /// including this one if it can never fit. `wake` is notified when the
     /// signal has a full batch.
     pub(crate) fn push(&self, signal: usize, data: Vec<u8>, wake: &Notify) -> u64 {
-        if cost(&data) > self.limit / 2 {
+        if self.too_large(data.len()) {
             return 1;
         }
         let data = Bytes::from(data.into_boxed_slice());
@@ -116,8 +125,9 @@ impl Buffer {
         dropped.len() as u64
     }
 
-    /// Take the next batch for a signal, limited to `batch_size` payloads and
-    /// to what keeps uploads in flight within half the budget. Without
+    /// Take the next batch for a signal, limited to `batch_size` payloads, to
+    /// a body of at most `max_request` bytes, and to what keeps uploads in
+    /// flight within half the budget. Without
     /// `partial`, wait for a full batch. With a barrier, take only payloads
     /// queued before it.
     pub(crate) fn take(
@@ -128,6 +138,7 @@ impl Buffer {
     ) -> Option<Batch> {
         let mut payloads = Vec::new();
         let mut batch_cost = 0;
+        let mut body_len = 0;
         let mut state = lock(&self.state);
         if !partial && state.queues[signal].len() < self.batch_size {
             return None;
@@ -137,13 +148,16 @@ impl Buffer {
             let Some(front) = state.queues[signal].front() else {
                 break;
             };
+            // `push` keeps every payload within `max_request` on its own.
             if barrier.is_some_and(|barrier| front.seq >= barrier)
                 || batch_cost + cost(&front.data) > room
+                || body_len + front.data.len() > self.max_request
             {
                 break;
             }
             let entry = state.queues[signal].pop_front().unwrap();
             batch_cost += cost(&entry.data);
+            body_len += entry.data.len();
             payloads.push(entry.data);
         }
         if payloads.is_empty() {

@@ -17,6 +17,7 @@ use crate::otlp_trace::{
 };
 use crate::resource::resource_attributes;
 use crate::trace_id::{random_bytes, random_span_id, random_trace_id};
+use crate::LayerConfig;
 
 /// Maximum events stored per span to prevent unbounded memory growth.
 const MAX_SPAN_EVENTS: usize = 128;
@@ -51,6 +52,8 @@ pub struct SpanFields {
 /// Visitor that collects tracing fields into KeyValue pairs.
 /// Used for both span attributes and event fields.
 struct FieldCollector {
+    /// Longest string value kept, in bytes.
+    max_value: usize,
     attrs: Vec<KeyValue>,
     trace_id: Option<[u8; 16]>,
     message: Option<String>,
@@ -60,8 +63,9 @@ struct FieldCollector {
 }
 
 impl FieldCollector {
-    fn new() -> Self {
+    fn new(max_value: usize) -> Self {
         Self {
+            max_value,
             attrs: Vec::new(),
             trace_id: None,
             message: None,
@@ -71,11 +75,23 @@ impl FieldCollector {
         }
     }
 
+    fn push(&mut self, field: &Field, value: AnyValue) {
+        self.attrs.push(KeyValue {
+            key: field.name().to_string(),
+            value,
+        });
+    }
+
+    /// `value`, cut at a character boundary to at most `max_value` bytes.
+    fn owned(&self, value: &str) -> String {
+        value[..value.floor_char_boundary(self.max_value)].to_string()
+    }
+
     /// Shared field-matching logic used by both record_str and record_debug.
     fn record_field(&mut self, field: &Field, value: &str) {
         match field.name() {
             "message" => {
-                self.message = Some(value.to_string());
+                self.message = Some(self.owned(value));
             }
             // Kept as a span attribute so trace_id is visible in backends
             // that display raw attributes (e.g. Jaeger, Grafana Tempo).
@@ -96,13 +112,11 @@ impl FieldCollector {
                 self.status_code = parse_status_code(value);
             }
             fields::OTEL_STATUS_MESSAGE => {
-                self.status_message = Some(value.to_string());
+                self.status_message = Some(self.owned(value));
             }
             _ => {
-                self.attrs.push(KeyValue {
-                    key: field.name().to_string(),
-                    value: AnyValue::String(value.to_string()),
-                });
+                let value = AnyValue::String(self.owned(value));
+                self.push(field, value);
             }
         }
     }
@@ -125,31 +139,19 @@ impl Visit for FieldCollector {
     }
 
     fn record_i64(&mut self, field: &Field, value: i64) {
-        self.attrs.push(KeyValue {
-            key: field.name().to_string(),
-            value: AnyValue::Int(value),
-        });
+        self.push(field, AnyValue::Int(value));
     }
 
     fn record_u64(&mut self, field: &Field, value: u64) {
-        self.attrs.push(KeyValue {
-            key: field.name().to_string(),
-            value: AnyValue::Int(value.min(i64::MAX as u64) as i64),
-        });
+        self.push(field, AnyValue::Int(value.min(i64::MAX as u64) as i64));
     }
 
     fn record_bool(&mut self, field: &Field, value: bool) {
-        self.attrs.push(KeyValue {
-            key: field.name().to_string(),
-            value: AnyValue::Bool(value),
-        });
+        self.push(field, AnyValue::Bool(value));
     }
 
     fn record_f64(&mut self, field: &Field, value: f64) {
-        self.attrs.push(KeyValue {
-            key: field.name().to_string(),
-            value: AnyValue::Double(value),
-        });
+        self.push(field, AnyValue::Double(value));
     }
 }
 
@@ -280,6 +282,8 @@ pub struct OtlpLayer {
     export_traces: bool,
     export_logs: bool,
     log_level: crate::LogLevel,
+    /// Longest string value exported from application fields.
+    max_value: usize,
     /// Sampling rate: 1.0 = all, 0.0 = none. Deterministic based on trace_id.
     sampling_rate: f64,
     fill_id: fn(&mut [u8]) -> Option<()>,
@@ -301,6 +305,7 @@ impl OtlpLayer {
             export_traces: config.export_traces,
             export_logs: config.export_logs,
             log_level: crate::LogLevel::INFO,
+            max_value: LayerConfig::default().max_attribute_value_bytes,
             sampling_rate: config.sampling_rate,
             fill_id: random_bytes,
         }
@@ -308,6 +313,11 @@ impl OtlpLayer {
 
     pub(crate) fn with_log_level(mut self, log_level: crate::LogLevel) -> Self {
         self.log_level = log_level;
+        self
+    }
+
+    pub(crate) fn with_max_value_bytes(mut self, max_value: usize) -> Self {
+        self.max_value = max_value;
         self
     }
 
@@ -392,7 +402,7 @@ where
             span.extensions_mut().insert(fields);
             return;
         }
-        let mut visitor = FieldCollector::new();
+        let mut visitor = FieldCollector::new(self.max_value);
         attrs.record(&mut visitor);
         fields.attrs = visitor.attrs;
         fields.span_kind = visitor.span_kind.unwrap_or(SpanKind::Internal);
@@ -417,7 +427,7 @@ where
         let span = ctx.span(id).expect("span not found");
         let mut ext = span.extensions_mut();
         if let Some(fields) = ext.get_mut::<SpanFields>().filter(|fields| fields.sampled) {
-            let mut visitor = FieldCollector::new();
+            let mut visitor = FieldCollector::new(self.max_value);
             values.record(&mut visitor);
             // Replace existing attributes by key, append new ones.
             for new_kv in visitor.attrs {
@@ -471,7 +481,7 @@ where
             return;
         }
 
-        let mut visitor = FieldCollector::new();
+        let mut visitor = FieldCollector::new(self.max_value);
         event.record(&mut visitor);
         let time = now_nanos();
         let event_name = visitor

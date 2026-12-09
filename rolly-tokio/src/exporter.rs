@@ -116,6 +116,9 @@ struct Shared {
     /// Set when the buffer drops payloads. The worker prints the warning:
     /// writing to stderr could block the producer.
     full: AtomicBool,
+    /// Set when a payload larger than a request may be is dropped. The
+    /// worker prints the warning.
+    oversized: AtomicBool,
     shutdown_timeout: Duration,
     shutdown: watch::Sender<Option<Instant>>,
     stopped: watch::Receiver<()>,
@@ -168,6 +171,9 @@ impl Prepared {
             return Err(StartError::InvalidConfig(
                 "max_buffered_bytes must be at least 128",
             ));
+        }
+        if limits.max_request_bytes == 0 {
+            return Err(StartError::InvalidConfig("max_request_bytes must be > 0"));
         }
         if limits.max_metrics_snapshot_bytes == 0 || limits.export_timeout.is_zero() {
             return Err(StartError::InvalidConfig(
@@ -241,14 +247,18 @@ impl Prepared {
             buffer: Arc::new(Buffer::new(
                 limits.max_buffered_bytes,
                 config.batch_size.max(1),
+                limits.max_request_bytes,
             )),
             snapshots: SnapshotSlot {
-                limit: limits.max_metrics_snapshot_bytes,
+                limit: limits
+                    .max_metrics_snapshot_bytes
+                    .min(limits.max_request_bytes),
                 state: Mutex::default(),
                 warned_oversized: AtomicBool::new(false),
             },
             wake: Notify::new(),
             full: AtomicBool::new(false),
+            oversized: AtomicBool::new(false),
             shutdown_timeout: limits.shutdown_timeout,
             shutdown,
             stopped,
@@ -261,6 +271,7 @@ impl Prepared {
             shared.clone(),
             config.max_concurrent_exports.max(1),
             limits.export_timeout,
+            limits.max_request_bytes,
         );
         let mut deadline_rx = shutdown_rx.clone();
         tokio::spawn(async move {
@@ -581,6 +592,10 @@ impl Shared {
         if !self.enabled[signal] {
             return 0;
         }
+        if self.buffer.too_large(data.len()) {
+            self.oversized.store(true, Ordering::Relaxed);
+            return 1;
+        }
         let dropped = self.buffer.push(signal, data, &self.wake);
         if dropped > 0 {
             self.full.store(true, Ordering::Relaxed);
@@ -605,7 +620,7 @@ impl SnapshotSlot {
             if !self.warned_oversized.swap(true, Ordering::Relaxed) {
                 tracing::warn!(target: crate::DIAGNOSTICS,
                     snapshot_bytes = data.len(), limit_bytes = self.limit,
-                    "Dropping oversized metrics snapshot; raise ExporterLimits::max_metrics_snapshot_bytes"
+                    "Dropping oversized metrics snapshot; raise ExporterLimits::max_metrics_snapshot_bytes or max_request_bytes"
                 );
             }
             rolly::increment_dropped_total();

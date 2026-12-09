@@ -74,6 +74,7 @@ The config says where each signal goes:
 | `otlp_headers` | HTTP headers sent with every request, such as an API key. |
 | `otlp_compression` | `Compression::Gzip` or `Compression::None` (default). |
 | `otlp_log_level` | Minimum severity for OTLP log records (`LogLevel::INFO` by default). Set `LogLevel::TRACE` for every application log level or `LogLevel::OFF` to disable log records. Does not affect stderr, traces or span events. |
+| `max_attribute_value_bytes` | Longest exported string from application fields: attribute values, log bodies, span event names and status messages (32 KiB by default). Longer values are cut at a character boundary. |
 | `limits` | Startup timeout, memory budgets, export deadline and the opt-in disk spool. |
 
 `init` returns an error, and installs nothing, if the configuration is invalid (including an endpoint that is not an absolute `http://` or `https://` URL), a global tracing subscriber is already set, or a configured endpoint fails its startup checks:

@@ -133,6 +133,7 @@ pub async fn init(config: TelemetryConfig) -> Result<TelemetryGuard, InitError> 
     layer_config.resource_attributes = config.resource_attributes.clone();
     layer_config.sampling_rate = config.sampling_rate.unwrap_or(1.0);
     layer_config.otlp_log_level = config.otlp_log_level;
+    layer_config.max_attribute_value_bytes = config.max_attribute_value_bytes;
 
     let layer = rolly::build_layer(&layer_config, sink.clone());
 

@@ -32,7 +32,10 @@ pub(super) struct Worker {
     /// The disk spool, if one is configured and open.
     disk: Option<Disk>,
     health: Health,
+    /// Most body bytes one replay request merges, within the request limit.
+    max_replay: usize,
     warned_full: bool,
+    warned_oversized: bool,
 }
 
 /// Whether each endpoint looks down, kept with or without a disk spool so
@@ -75,6 +78,7 @@ impl Health {
 struct Disk {
     spool: Arc<Spooler>,
     endpoints: [Endpoint; SIGNALS.len()],
+    max_replay: usize,
 }
 
 /// Replay state of one signal's endpoint.
@@ -117,11 +121,11 @@ impl Endpoint {
     }
 }
 
-impl Default for Endpoint {
-    fn default() -> Self {
+impl Endpoint {
+    fn new(replay_limit: usize) -> Self {
         Self {
             replay: None,
-            replay_limit: REPLAY_BYTES,
+            replay_limit,
             probe: None,
         }
     }
@@ -201,7 +205,7 @@ enum Collector {
 }
 
 /// Replay merges consecutive spooled batches of one signal into requests of
-/// up to this size.
+/// up to this size, or the request limit if that is smaller.
 const REPLAY_BYTES: usize = 1024 * 1024;
 const PROBE_MIN: Duration = Duration::from_secs(1);
 const PROBE_MAX: Duration = Duration::from_secs(30);
@@ -214,6 +218,7 @@ impl Worker {
         shared: Arc<Shared>,
         concurrency: usize,
         timeout: Duration,
+        max_request: usize,
     ) -> Self {
         Self {
             uploader: Uploader {
@@ -227,7 +232,9 @@ impl Worker {
             jobs: JoinSet::new(),
             next_signal: 0,
             ready: [false; 3],
+            max_replay: REPLAY_BYTES.min(max_request),
             warned_full: false,
+            warned_oversized: false,
             disk: None,
             health: Health::default(),
         }
@@ -244,7 +251,8 @@ impl Worker {
             let spool = Spooler::open(config, self.uploader.timeout).await;
             self.disk = spool.map(|spool| Disk {
                 spool,
-                endpoints: Default::default(),
+                endpoints: [Endpoint::new(self.max_replay); SIGNALS.len()],
+                max_replay: self.max_replay,
             });
         }
         let shared = self.shared.clone();
@@ -257,7 +265,7 @@ impl Worker {
                 self.drain(true).await;
                 break;
             }
-            self.warn_if_full();
+            self.warn_about_drops();
             self.dispatch(None, &mut true);
             let probe_at = self.start_replays();
             tokio::select! {
@@ -304,7 +312,7 @@ impl Worker {
                 None => break,
             }
         }
-        self.warn_if_full();
+        self.warn_about_drops();
         if shutdown {
             // Release the spool directory before acknowledging shutdown.
             self.disk = None;
@@ -338,11 +346,17 @@ impl Worker {
         }
     }
 
-    fn warn_if_full(&mut self) {
+    fn warn_about_drops(&mut self) {
         if !self.warned_full && self.shared.full.load(Ordering::Relaxed) {
             self.warned_full = true;
             tracing::warn!(target: crate::DIAGNOSTICS,
                 "Export buffer full; dropping the oldest queued telemetry (counted by telemetry_dropped_total)"
+            );
+        }
+        if !self.warned_oversized && self.shared.oversized.load(Ordering::Relaxed) {
+            self.warned_oversized = true;
+            tracing::warn!(target: crate::DIAGNOSTICS,
+                "Dropping telemetry larger than ExporterLimits::max_request_bytes (counted by telemetry_dropped_total)"
             );
         }
     }
@@ -506,7 +520,7 @@ impl Disk {
         for (signal, endpoint) in self.endpoints.iter_mut().enumerate() {
             if !self.spool.has_data(signal) {
                 endpoint.probe = None;
-                endpoint.replay_limit = REPLAY_BYTES;
+                endpoint.replay_limit = self.max_replay;
             }
         }
     }

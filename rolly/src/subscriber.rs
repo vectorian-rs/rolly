@@ -56,6 +56,7 @@ pub fn build_layer(
         scope_version: &config.scope_version,
     })
     .with_log_level(config.otlp_log_level)
+    .with_max_value_bytes(config.max_attribute_value_bytes)
     // `log` records bridged by `LogTracer` share one callsite per level, but
     // `LogTracer` asks `enabled` with the record's own target before each
     // dispatch, so this also keeps bridged records out.

@@ -18,7 +18,7 @@ fn drain_bodies(buffer: &Arc<Buffer>, signal: usize) -> Vec<Bytes> {
 
 #[test]
 fn drops_the_oldest_payloads_of_the_largest_queue() {
-    let buffer = Arc::new(Buffer::new(4 * COST, 1));
+    let buffer = Arc::new(Buffer::new(4 * COST, 1, usize::MAX));
     let wake = Notify::new();
     for byte in 1..=3 {
         assert_eq!(buffer.push(0, vec![byte; PAYLOAD], &wake), 0);
@@ -41,7 +41,7 @@ fn drops_the_oldest_payloads_of_the_largest_queue() {
 
 #[test]
 fn empty_payloads_still_use_the_budget() {
-    let buffer = Arc::new(Buffer::new(4 * PAYLOAD_OVERHEAD, 512));
+    let buffer = Arc::new(Buffer::new(4 * PAYLOAD_OVERHEAD, 512, usize::MAX));
     let wake = Notify::new();
     let dropped: u64 = (0..10).map(|_| buffer.push(0, Vec::new(), &wake)).sum();
     assert_eq!(dropped, 6);
@@ -50,7 +50,7 @@ fn empty_payloads_still_use_the_budget() {
 
 #[test]
 fn uploads_in_flight_use_at_most_half_and_are_never_dropped() {
-    let buffer = Arc::new(Buffer::new(6 * COST, 512));
+    let buffer = Arc::new(Buffer::new(6 * COST, 512, usize::MAX));
     let wake = Notify::new();
     for byte in 0..6 {
         buffer.push(0, vec![byte; PAYLOAD], &wake);
@@ -77,7 +77,7 @@ fn uploads_in_flight_use_at_most_half_and_are_never_dropped() {
 
 #[test]
 fn payloads_too_large_for_half_the_budget_are_dropped() {
-    let buffer = Arc::new(Buffer::new(2 * COST, 512));
+    let buffer = Arc::new(Buffer::new(2 * COST, 512, usize::MAX));
     let wake = Notify::new();
     assert_eq!(buffer.push(0, vec![0; PAYLOAD + 1], &wake), 1);
     assert_eq!(buffer.push(0, vec![0; PAYLOAD], &wake), 0);
@@ -86,7 +86,7 @@ fn payloads_too_large_for_half_the_budget_are_dropped() {
 
 #[test]
 fn a_barrier_limits_a_drain_to_earlier_payloads() {
-    let buffer = Arc::new(Buffer::new(16 * COST, 512));
+    let buffer = Arc::new(Buffer::new(16 * COST, 512, usize::MAX));
     let wake = Notify::new();
     buffer.push(0, vec![1; PAYLOAD], &wake);
     buffer.push(0, vec![2; PAYLOAD], &wake);
@@ -102,7 +102,7 @@ fn a_barrier_limits_a_drain_to_earlier_payloads() {
 
 #[tokio::test]
 async fn wakes_the_worker_once_a_batch_is_full() {
-    let buffer = Arc::new(Buffer::new(16 * COST, 2));
+    let buffer = Arc::new(Buffer::new(16 * COST, 2, usize::MAX));
     let wake = Notify::new();
     buffer.push(0, vec![1; PAYLOAD], &wake);
     assert!(
@@ -116,4 +116,33 @@ async fn wakes_the_worker_once_a_batch_is_full() {
     );
     buffer.push(0, vec![2; PAYLOAD], &wake);
     wake.notified().await;
+}
+
+#[test]
+fn batches_stop_before_the_request_limit() {
+    // Three 4-byte payloads with a 9-byte request limit: two fit, one waits.
+    let buffer = Arc::new(Buffer::new(64 * COST, 512, 2 * PAYLOAD + 1));
+    let wake = Notify::new();
+    for byte in 1..=3 {
+        assert_eq!(buffer.push(0, vec![byte; PAYLOAD], &wake), 0);
+    }
+    let bodies = drain_bodies(&buffer, 0);
+    assert_eq!(
+        bodies,
+        [
+            [vec![1; PAYLOAD], vec![2; PAYLOAD]].concat(),
+            vec![3; PAYLOAD]
+        ]
+    );
+}
+
+#[test]
+fn a_payload_larger_than_a_request_is_dropped() {
+    let buffer = Arc::new(Buffer::new(64 * COST, 512, PAYLOAD - 1));
+    let wake = Notify::new();
+    assert!(buffer.too_large(PAYLOAD));
+    assert_eq!(buffer.push(0, vec![1; PAYLOAD], &wake), 1);
+    assert_eq!(queued(&buffer), ([0; 3], 0));
+    // A payload exactly at the limit is sent.
+    assert!(!buffer.too_large(PAYLOAD - 1));
 }
