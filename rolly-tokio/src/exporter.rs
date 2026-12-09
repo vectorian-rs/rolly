@@ -1,4 +1,7 @@
+mod stats;
 mod worker;
+
+pub use self::stats::{EndpointStats, ExporterStats};
 
 use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -119,6 +122,7 @@ struct Shared {
     /// Set when a payload larger than a request may be is dropped. The
     /// worker prints the warning.
     oversized: AtomicBool,
+    stats: stats::Stats,
     shutdown_timeout: Duration,
     shutdown: watch::Sender<Option<Instant>>,
     stopped: watch::Receiver<()>,
@@ -127,7 +131,8 @@ struct Shared {
 struct SnapshotSlot {
     limit: usize,
     state: Mutex<SnapshotState>,
-    warned_oversized: AtomicBool,
+    /// Set when a snapshot over `limit` is dropped. The worker warns.
+    oversized: AtomicBool,
 }
 
 #[derive(Default)]
@@ -254,11 +259,12 @@ impl Prepared {
                     .max_metrics_snapshot_bytes
                     .min(limits.max_request_bytes),
                 state: Mutex::default(),
-                warned_oversized: AtomicBool::new(false),
+                oversized: AtomicBool::new(false),
             },
             wake: Notify::new(),
             full: AtomicBool::new(false),
             oversized: AtomicBool::new(false),
+            stats: stats::Stats::default(),
             shutdown_timeout: limits.shutdown_timeout,
             shutdown,
             stopped,
@@ -397,6 +403,19 @@ impl Exporter {
             },
             rx,
         )
+    }
+
+    /// Health statistics: per-endpoint state, accepted and failed requests,
+    /// and memory use. Cheap enough to read on every health check.
+    pub fn stats(&self) -> ExporterStats {
+        match &self.transport {
+            Transport::Http(_, shared) => {
+                let (queued, in_flight) = shared.buffer.usage_by_signal();
+                shared.stats.read(shared.enabled, queued, in_flight)
+            }
+            #[cfg(any(test, feature = "_bench"))]
+            Transport::Test(_) => ExporterStats::default(),
+        }
     }
 
     /// Send encoded trace data to the exporter (non-blocking).
@@ -617,12 +636,7 @@ impl Shared {
 impl SnapshotSlot {
     fn replace(&self, data: Vec<u8>, wake: &Notify) {
         if data.len() > self.limit {
-            if !self.warned_oversized.swap(true, Ordering::Relaxed) {
-                tracing::warn!(target: crate::DIAGNOSTICS,
-                    snapshot_bytes = data.len(), limit_bytes = self.limit,
-                    "Dropping oversized metrics snapshot; raise ExporterLimits::max_metrics_snapshot_bytes or max_request_bytes"
-                );
-            }
+            self.oversized.store(true, Ordering::Relaxed);
             rolly::increment_dropped_total();
             return;
         }

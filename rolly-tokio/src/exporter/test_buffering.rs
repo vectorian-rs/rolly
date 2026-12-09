@@ -111,11 +111,12 @@ async fn a_panicking_snapshot_upload_releases_the_slot() {
         snapshots: SnapshotSlot {
             limit: 16,
             state: Mutex::default(),
-            warned_oversized: AtomicBool::new(false),
+            oversized: AtomicBool::new(false),
         },
         wake: Notify::new(),
         full: AtomicBool::new(false),
         oversized: AtomicBool::new(false),
+        stats: super::stats::Stats::default(),
         shutdown_timeout: Duration::from_secs(1),
         shutdown: tokio::sync::watch::channel(None).0,
         stopped: tokio::sync::watch::channel(()).1,

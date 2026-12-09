@@ -611,3 +611,44 @@ async fn endpoint_outages_are_reported_when_they_start_and_end() {
     exporter.flush().await;
     exporter.shutdown().await;
 }
+
+#[tokio::test]
+async fn stats_follow_an_outage_and_its_recovery() {
+    use crate::test_http::collector;
+    use std::sync::atomic::Ordering;
+
+    let collector = collector("503 Service Unavailable").await;
+    let mut config = test_config(Some(format!("{}/v1/traces", collector.base)), None);
+    config.batch_size = 1;
+    let mut limits = ExporterLimits::default();
+    limits.export_timeout = Duration::from_millis(300);
+    let exporter = Exporter::start_unchecked(config, limits).unwrap();
+
+    let stats = exporter.stats();
+    assert!(stats.traces.configured && !stats.logs.configured && !stats.metrics.configured);
+    assert_eq!(
+        stats.traces,
+        EndpointStats {
+            configured: true,
+            ..Default::default()
+        }
+    );
+
+    exporter.send_traces(vec![1; 4]);
+    exporter.flush().await;
+    let traces = exporter.stats().traces;
+    assert_eq!((traces.exports_accepted, traces.exports_failed), (0, 1));
+    assert!(traces.down_for.is_some(), "{traces:?}");
+
+    collector.up.store(true, Ordering::SeqCst);
+    exporter.send_traces(vec![2; 4]);
+    exporter.flush().await;
+    let stats = exporter.stats();
+    assert_eq!(
+        (stats.traces.exports_accepted, stats.traces.exports_failed),
+        (1, 1)
+    );
+    assert_eq!(stats.traces.down_for, None);
+    assert_eq!((stats.traces.queued_bytes, stats.in_flight_bytes), (0, 0));
+    exporter.shutdown().await;
+}

@@ -319,6 +319,8 @@ Both global-init and standalone metrics export every **60 seconds** by default. 
 
 Traces, logs, and caller-supplied metrics share one 8 MiB memory budget covering queued payloads and uploads in flight; each payload is charged its size plus 64 bytes. When the budget is full, the oldest queued payloads are dropped, starting with whichever signal holds the most, and producers never block. The first drop emits one warning, and every drop is counted by `telemetry_dropped_total()`. Uploads in flight use at most half the budget, so new data always has room (batch assembly may briefly use one extra batch copy).
 
+Every request body is at most `max_request_bytes` before compression (4 MiB by default, the OpenTelemetry Collector's default gRPC limit; set it to your collector's or vendor's limit). Batches stop growing before they pass it, disk replays merge at most that much, and a single payload or snapshot larger than it is dropped and counted, with one warning. Application strings are bounded earlier: `max_attribute_value_bytes` (32 KiB by default) cuts attribute values, log bodies, span event names and status messages.
+
 Built-in periodic metrics use a separate budget: at most one snapshot in flight and the newest pending snapshot, up to 4 MiB each. Replaced snapshots can lose intermediate gauge values and exemplars, but later cumulative counts include earlier observations. An oversized snapshot is dropped with a one-time warning, without replacing a valid pending snapshot.
 
 Each upload has a 10-second deadline covering compression, retries, server-directed delays, and the response. Only HTTP 429, 502, 503 and 504, refused connections, and connections closed before a response are retried, with jittered backoff and `Retry-After` honored; a retry that would not fit the deadline is not attempted. Other statuses (including 204, 401 and 500), redirects, TLS failures and invalid URLs are not retried. A retry after a dropped connection can duplicate data, so delivery is at-least-once at best.
@@ -327,7 +329,34 @@ An HTTP 200 is read as an OTLP acknowledgment. Partial rejections and warnings a
 
 **Exporter diagnostics:** the `rolly_tokio::diagnostics` target follows the app's tracing subscriber. With built-in JSON stderr output, for example, `RUST_LOG=info,rolly_tokio::diagnostics=warn` shows exporter warnings and errors. Rolly never exports that target as OTLP logs or span events. Diagnostics are emitted when a subscriber is installed; startup failures returned by `init` can be reported by the caller.
 
-Each Collector endpoint (traces, logs, metrics) is tracked separately. Rolly warns once when it goes down (no connection, no answer in time, or HTTP 429, 502, 503 or 504), and emits an `INFO` recovery event with `outage_seconds` when it answers again. Other failures, such as HTTP 401 or 500, neither start nor end an outage.
+The policy: diagnostics never repeat per batch, carry no URLs, credentials or collector-provided text, and are emitted by the exporter's worker, never on the thread that records telemetry.
+
+| Event | Level | How often |
+|---|---|---|
+| Collector endpoint is down | `WARN` | Once per outage, per endpoint |
+| Collector endpoint is back (`outage_seconds`) | `INFO` | Once per outage, per endpoint |
+| Collector export or replay did not complete cleanly (`outcome`, `kept_on_disk`, `not_reported`) | `WARN` | First failure at once, then at most once a minute per endpoint; `not_reported` counts the failures in between. Reset when the endpoint answers again |
+| Export buffer full; payload larger than `max_request_bytes`; oversized metrics snapshot | `WARN` | Once per exporter; every drop is counted by `telemetry_dropped_total()` |
+| Disk buffer disabled, or spool segments skipped or dropped | `WARN` | Once per cause |
+| Endpoint path is `/`; shutdown deadline expired | `WARN` | Once |
+| Export task failed (a panic) | `ERROR` | Each time |
+
+Each Collector endpoint (traces, logs, metrics) is tracked separately. It counts as down after no connection, no answer in time, or HTTP 429, 502, 503 or 504, and back once it takes or refuses a request. Other failures, such as HTTP 401 or 500, neither start nor end an outage.
+
+**Exporter health:** `TokioExporter::stats()`, or `TelemetryGuard::exporter_stats()` after `init`, returns an `ExporterStats`: per endpoint whether it is configured, its queued bytes, requests accepted and failed (including replays and metric snapshots) and how long it has looked down; plus bytes in flight and `telemetry_dropped_total()`. It takes two short locks, so a health check can read it on every probe:
+
+```rust
+# #[tokio::main]
+# async fn main() -> Result<(), Box<dyn std::error::Error>> {
+# let guard = rolly_tokio::init(rolly_tokio::TelemetryConfig::default()).await?;
+if let Some(stats) = guard.exporter_stats() {
+    if let Some(down_for) = stats.traces.down_for {
+        eprintln!("traces collector down for {down_for:?}, {} bytes queued", stats.traces.queued_bytes);
+    }
+}
+# Ok(())
+# }
+```
 
 Rolly suppresses instrumentation while polling its own HTTP operations. To catch events from detached HTTP tasks as well, OTLP excludes the targets `h2`, `hyper`, `hyper_rustls`, `hyper_util`, `reqwest`, `rustls`, `tokio_rustls`, `want` and their module targets at every level, including when those libraries are used by the app. This backstop does not filter other subscriber outputs.
 

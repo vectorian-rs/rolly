@@ -56,3 +56,21 @@ fn endpoints_are_tracked_separately() {
         Some(HealthChange::Back(Duration::ZERO))
     );
 }
+
+#[test]
+fn failures_are_reported_at_once_then_at_most_once_a_minute() {
+    let mut log = super::FailureLog::default();
+    let start = tokio::time::Instant::now();
+    let at = |seconds| start + Duration::from_secs(seconds);
+    assert_eq!(log.allow(0, at(0)), Some(0));
+    assert_eq!(log.allow(0, at(1)), None);
+    assert_eq!(log.allow(0, at(2)), None);
+    // Endpoints are limited separately.
+    assert_eq!(log.allow(1, at(2)), Some(0));
+    // The next report says how many were not reported.
+    assert_eq!(log.allow(0, at(61)), Some(2));
+    assert_eq!(log.allow(0, at(62)), None);
+    // Once the endpoint answers again, its next failure is news.
+    log.reset(0);
+    assert_eq!(log.allow(0, at(63)), Some(1));
+}

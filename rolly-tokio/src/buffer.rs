@@ -195,6 +195,12 @@ impl Buffer {
         lock(&self.state).next_seq
     }
 
+    /// Charged bytes queued per signal, and in flight.
+    pub(crate) fn usage_by_signal(&self) -> ([usize; 3], usize) {
+        let state = lock(&self.state);
+        (state.queued, state.in_flight)
+    }
+
     /// Charged bytes queued and in flight.
     #[cfg(test)]
     pub(crate) fn usage(&self) -> (usize, usize) {
