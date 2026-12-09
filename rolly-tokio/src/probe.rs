@@ -1,8 +1,9 @@
-//! Startup checks: each configured endpoint must resolve, accept a TCP
-//! connection, complete TLS for `https`, and answer an empty OTLP export
-//! with 2xx before the exporter starts. The export request itself opens the
-//! connection, so a check adds one request per signal and no extra
-//! connections.
+//! Startup checks: each configured endpoint must accept a connection,
+//! complete TLS for `https`, and answer an empty OTLP export with HTTP 200,
+//! as every export must, before the exporter starts. The export request
+//! itself opens the connection, through a proxy if the client uses one, so
+//! a check adds one request per signal and no extra connections or DNS
+//! lookups.
 
 use std::error::Error;
 use std::fmt;
@@ -10,9 +11,8 @@ use std::io;
 use std::time::Duration;
 
 use bytes::Bytes;
-use reqwest::Url;
+use reqwest::{StatusCode, Url};
 use rolly::Compression;
-use tokio::net::lookup_host;
 use tokio::time::{sleep, timeout_at, Instant};
 
 use crate::delivery::{self, Outcome};
@@ -22,24 +22,24 @@ use crate::exporter::SIGNALS;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum EndpointCheck {
-    /// The host name did not resolve.
-    Dns,
-    /// No TCP connection could be opened: refused, reset, unreachable.
-    Tcp,
+    /// No connection could be opened: the host name did not resolve, or the
+    /// connection was refused, reset or unreachable. Through a proxy, the
+    /// proxy may also report these.
+    Connect,
     /// The TLS handshake failed (`https` only).
     Tls,
     /// No HTTP response arrived before the startup deadline, or the
     /// request failed for another reason.
     Http,
-    /// The endpoint answered an empty OTLP export with this non-2xx status.
+    /// The endpoint answered an empty OTLP export with this status instead
+    /// of 200.
     Status(u16),
 }
 
 impl fmt::Display for EndpointCheck {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Dns => f.write_str("DNS lookup failed"),
-            Self::Tcp => f.write_str("TCP connection failed"),
+            Self::Connect => f.write_str("connection failed"),
             Self::Tls => f.write_str("TLS handshake failed"),
             Self::Http => f.write_str("HTTP request failed"),
             Self::Status(status) => write!(f, "answered an empty OTLP export with HTTP {status}"),
@@ -146,9 +146,12 @@ async fn check(
             Ok(()) => return Ok(()),
             Err(failure) => failure,
         };
+        // A TLS failure is a certificate or protocol mismatch; retrying
+        // would only delay the error.
         let retry = match check {
             EndpointCheck::Status(status) => delivery::transient_status(status),
-            _ => true,
+            EndpointCheck::Connect | EndpointCheck::Http => true,
+            EndpointCheck::Tls => false,
         };
         let now = Instant::now();
         if !retry || deadline.saturating_duration_since(now) <= backoff {
@@ -161,8 +164,8 @@ async fn check(
 
 type Failure = (EndpointCheck, Option<Box<dyn Error + Send + Sync>>);
 
-/// One pass: resolve the host, then send an empty export, which opens the
-/// TCP connection and, for `https`, the TLS session. Bounded by `deadline`.
+/// One pass: send an empty export, which opens the TCP connection and, for
+/// `https`, the TLS session. Bounded by `deadline`.
 async fn attempt(
     client: &reqwest::Client,
     url: &Url,
@@ -170,47 +173,22 @@ async fn attempt(
     gzipped: bool,
     deadline: Instant,
 ) -> Result<(), Failure> {
-    let host = url.host_str().unwrap_or_default();
-    // IPv6 literals keep their brackets in the URL but not in a lookup.
-    let host = host.trim_start_matches('[').trim_end_matches(']');
-    let port = url.port_or_known_default().unwrap_or(80);
-    let resolved = step(EndpointCheck::Dns, deadline, lookup_host((host, port))).await?;
-    if resolved.count() == 0 {
-        return Err((EndpointCheck::Dns, None));
-    }
-
     let request = delivery::export_request(client, url.clone(), body, gzipped);
-    let response = match timeout_at(deadline, request.send()).await {
-        Ok(Ok(response)) => response,
-        Ok(Err(error)) => {
-            let check = match delivery::transport_failure(&error) {
-                Outcome::Tls => EndpointCheck::Tls,
-                Outcome::Unreachable | Outcome::ConnectFailed => EndpointCheck::Tcp,
-                _ => EndpointCheck::Http,
-            };
-            return Err((check, Some(Box::new(error.without_url()))));
-        }
+    let error = match timeout_at(deadline, request.send()).await {
+        // Exports count only 200 as delivered; so does the check.
+        Ok(Ok(response)) if response.status() == StatusCode::OK => return Ok(()),
+        Ok(Ok(response)) => return Err((EndpointCheck::Status(response.status().as_u16()), None)),
+        Ok(Err(error)) => error,
         Err(_) => return Err((EndpointCheck::Http, Some(Box::new(timed_out())))),
     };
-    let status = response.status();
-    if status.is_success() {
-        Ok(())
-    } else {
-        Err((EndpointCheck::Status(status.as_u16()), None))
-    }
-}
-
-/// Run one network step before `deadline`, labelling its failure.
-async fn step<T>(
-    check: EndpointCheck,
-    deadline: Instant,
-    future: impl std::future::Future<Output = io::Result<T>>,
-) -> Result<T, Failure> {
-    match timeout_at(deadline, future).await {
-        Ok(Ok(value)) => Ok(value),
-        Ok(Err(error)) => Err((check, Some(Box::new(error)))),
-        Err(_) => Err((check, Some(Box::new(timed_out())))),
-    }
+    let check = match delivery::transport_failure(&error) {
+        Outcome::Tls => EndpointCheck::Tls,
+        // reqwest does not say which connect errors are DNS failures, and a
+        // local lookup could fail a host that only a proxy can resolve.
+        Outcome::Unreachable | Outcome::ConnectFailed => EndpointCheck::Connect,
+        _ => EndpointCheck::Http,
+    };
+    Err((check, Some(Box::new(error.without_url()))))
 }
 
 fn timed_out() -> io::Error {

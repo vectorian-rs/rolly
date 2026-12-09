@@ -19,8 +19,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.99.1
       - uses: Swatinem/rust-cache@v2
       - run: cargo check --workspace --all-targets
-      # The exporter builds without tracing, and the core never pulls in a
-      # logging or tracing library.
+      # The exporter builds without the frontend; core has no logging or tracing.
       - run: cargo check -p rolly-tokio --no-default-features
       - name: rolly has no logging or tracing dependency
         run: |

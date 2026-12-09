@@ -9,10 +9,10 @@ No `opentelemetry`, `tonic`, or `prost`. The core has 5 direct dependencies and 
 | Crate | Description |
 |-------|-------------|
 | [`rolly`](https://crates.io/crates/rolly) | Core. OTLP encoding, metrics, disk spool, configuration. No runtime, and no logging or tracing library. |
-| [`rolly-tracing`](https://crates.io/crates/rolly-tracing) | The `tracing` layer: spans and events become OTLP traces and logs. The only crate that depends on `tracing`. |
+| [`rolly-tracing`](https://crates.io/crates/rolly-tracing) | The `tracing` layer: spans and events become OTLP traces and logs. |
 | [`rolly-tokio`](https://crates.io/crates/rolly-tokio) | Tokio transport: batching HTTP exporter via reqwest, and `init`. |
 
-All three share a workspace version. Most applications add only `rolly-tokio`: it re-exports everything from `rolly` and, with its default `tracing` feature, the `rolly-tracing` layer (`build_layer`, `LayerConfig`) and `init`. See [Without tracing](#without-tracing) for the exporter alone.
+All three share a workspace version. Most applications add only `rolly-tokio`: it re-exports everything from `rolly` and, with its default `tracing` feature, the `rolly-tracing` layer (`build_layer`, `LayerConfig`) and `init`. See [Transport only](#transport-only) for the exporter alone.
 
 Upgrading? See the [0.16 → 1.0 migration guide](docs/migration-1.0.md).
 
@@ -79,11 +79,10 @@ The config says where each signal goes:
 
 `init` returns an error, and installs nothing, if the configuration is invalid (including an endpoint that is not an absolute `http://` or `https://` URL), a global tracing subscriber is already set, or a configured endpoint fails its startup checks:
 
-1. The host name resolves (DNS).
-2. A TCP connection opens, and for `https`, the TLS handshake completes.
-3. An empty OTLP export, sent with your headers and compression, is answered with HTTP 2xx. This proves that the path, the credentials and the protocol are right; an empty export adds no data.
+1. A connection opens, directly or through a proxy, and for `https`, the TLS handshake completes.
+2. An empty OTLP export, sent with your headers and compression, is answered with HTTP 200, as every export must be. This proves that the path, the credentials and the protocol are right; an empty export adds no data.
 
-Network failures and HTTP 429, 502, 503 and 504 are retried with backoff until `config.limits.startup_timeout` (default 10 seconds), so a collector that starts a moment after your service is still found. Other statuses, such as 401 or 404, fail at once. The error names the signal and the failed check, never the URL:
+Connection failures (including a host name that does not resolve), timeouts and HTTP 429, 502, 503 and 504 are retried with backoff until `config.limits.startup_timeout` (default 10 seconds), so a collector that starts a moment after your service is still found. TLS failures and other statuses, such as 401, 404 or 204, fail at once. The error names the signal and the failed check, never the URL:
 
 ```rust
 # #[tokio::main]
@@ -234,9 +233,9 @@ let layer = build_layer(&config, Arc::new(NullSink));
 tracing_subscriber::registry().with(layer).init();
 ```
 
-## Without tracing
+## Transport only
 
-`rolly` and the `rolly-tokio` exporter do not depend on `tracing` or `log`. Turn off `rolly-tokio`'s default `tracing` feature to use the exporter and metrics export without them; `init` and `build_layer` need the feature.
+Turn off `rolly-tokio`'s default `tracing` feature to omit `rolly-tracing`, `tracing-subscriber`, and the `init` and `build_layer` APIs. The exporter and standalone metrics still work. The transport uses `tracing` to emit diagnostics and suppress instrumentation around its own HTTP work; it does not install a subscriber. The `rolly` core itself has no logging or tracing dependencies.
 
 ```toml
 [dependencies]
@@ -345,7 +344,7 @@ Each Collector endpoint (traces, logs, metrics) is tracked separately. Rolly war
 
 Rolly suppresses instrumentation while polling its own HTTP operations. To catch events from detached HTTP tasks as well, OTLP excludes the targets `h2`, `hyper`, `hyper_rustls`, `hyper_util`, `reqwest`, `rustls`, `tokio_rustls`, `want` and their module targets at every level, including when those libraries are used by the app. This backstop does not filter other subscriber outputs.
 
-**Shutdown:** `ExporterLimits::shutdown_timeout` defaults to **5 seconds** for the whole shutdown, independent of upload queue depth. Inside Tokio, `Drop` only schedules a best-effort drain. Call and await `shutdown()` before stopping the runtime. Under Kubernetes’ default 30-second termination grace period, a 5-second drain leaves 25 seconds for the rest of the application’s shutdown if started promptly. At expiry the exporter cancels unfinished network work and counts abandoned live payloads as drops. Previously spooled data stays available for replay; blocking disk operations already in progress may still finish. A timed-out upload may already have reached the receiver.
+**Shutdown:** `ExporterLimits::shutdown_timeout` defaults to **5 seconds** for the whole shutdown, independent of upload queue depth. Inside Tokio, `Drop` only schedules a best-effort drain. Call and await `shutdown()` before stopping the runtime. Under Kubernetes’ default 30-second termination grace period, a 5-second drain leaves 25 seconds for the rest of the application’s shutdown if started promptly. At expiry the exporter cancels unfinished network work and counts abandoned live payloads as drops. Previously spooled data stays available for replay; blocking disk operations already in progress may still finish, and until they do they keep the spool directory locked. An exporter started again in the same process on the same directory right after such a shutdown may therefore not acquire it, and then runs without the disk buffer. A timed-out upload may already have reached the receiver.
 
 ### Tokio disk buffer (opt-in)
 
@@ -443,6 +442,8 @@ Trace sampling is **deterministic based on trace_id** — the same trace always 
 - `Some(0.0)` — export no traces
 
 Child spans and span events within a sampled-out trace are suppressed. OTLP logs are exported independently of trace sampling and keep their correlation IDs, even if the corresponding trace was not exported. Metrics are never sampled.
+
+Random trace and span IDs come from a per-thread generator seeded once from the operating system. A process that forks after creating spans, without `exec`, continues that generator in both parent and child, so both produce the same IDs on the forking thread. Fork before creating spans, or `exec` after forking.
 
 ## Why not OpenTelemetry SDK?
 

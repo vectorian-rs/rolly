@@ -100,8 +100,8 @@ async fn init_fails_naming_the_signal_when_its_collector_is_down() {
         panic!("expected the logs endpoint check to fail");
     };
     assert_eq!(error.signal(), "logs");
-    assert_eq!(error.check(), EndpointCheck::Tcp);
-    assert_eq!(error.to_string(), "logs endpoint: TCP connection failed");
+    assert_eq!(error.check(), EndpointCheck::Connect);
+    assert_eq!(error.to_string(), "logs endpoint: connection failed");
 }
 
 #[tokio::test]

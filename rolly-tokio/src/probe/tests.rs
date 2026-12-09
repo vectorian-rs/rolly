@@ -109,6 +109,42 @@ async fn a_rejecting_status_fails_at_once_naming_signal_and_status() {
 }
 
 #[tokio::test]
+async fn a_2xx_other_than_200_fails_because_exports_would_fail() {
+    // Exports count only 200 as delivered, so a 204 must not pass the check.
+    let (base, count) = server(&["204 No Content"]).await;
+    let error = check_all(
+        &client(OtlpHeaders::new()),
+        &only_traces(format!("{base}/v1/traces")),
+        Compression::None,
+        Duration::from_secs(5),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.check(), EndpointCheck::Status(204));
+    assert_eq!(count.load(Ordering::SeqCst), 1, "204 is not retried");
+}
+
+#[tokio::test]
+async fn a_host_only_a_proxy_can_resolve_passes() {
+    // The proxy answers 200 for any request; `.invalid` never resolves
+    // here (RFC 2606), so only the proxy can reach the collector.
+    let (proxy, count) = server(&["200 OK"]).await;
+    let client = reqwest::Client::builder()
+        .proxy(reqwest::Proxy::http(&proxy).unwrap())
+        .build()
+        .unwrap();
+    check_all(
+        &client,
+        &only_traces("http://collector.invalid:4318/v1/traces".into()),
+        Compression::None,
+        Duration::from_secs(2),
+    )
+    .await
+    .unwrap();
+    assert_eq!(count.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
 async fn unavailable_statuses_are_retried_until_one_passes() {
     let (base, count) =
         server(&["503 Service Unavailable", "429 Too Many Requests", "200 OK"]).await;
@@ -124,7 +160,7 @@ async fn unavailable_statuses_are_retried_until_one_passes() {
 }
 
 #[tokio::test]
-async fn a_refused_connection_fails_the_tcp_check_after_the_deadline() {
+async fn a_refused_connection_fails_the_connect_check_after_the_deadline() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}/v1/traces", listener.local_addr().unwrap());
     drop(listener);
@@ -137,7 +173,7 @@ async fn a_refused_connection_fails_the_tcp_check_after_the_deadline() {
     )
     .await
     .unwrap_err();
-    assert_eq!(error.check(), EndpointCheck::Tcp);
+    assert_eq!(error.check(), EndpointCheck::Connect);
     let elapsed = started.elapsed();
     assert!(
         elapsed >= Duration::from_millis(200),
@@ -147,7 +183,7 @@ async fn a_refused_connection_fails_the_tcp_check_after_the_deadline() {
 }
 
 #[tokio::test]
-async fn an_unresolvable_host_fails_the_dns_check() {
+async fn an_unresolvable_host_fails_the_connect_check() {
     // `.invalid` never resolves (RFC 2606).
     let error = check_all(
         &client(OtlpHeaders::new()),
@@ -157,11 +193,11 @@ async fn an_unresolvable_host_fails_the_dns_check() {
     )
     .await
     .unwrap_err();
-    assert_eq!(error.check(), EndpointCheck::Dns);
+    assert_eq!(error.check(), EndpointCheck::Connect);
 }
 
 #[tokio::test]
-async fn https_to_a_plain_http_server_fails_the_tls_check() {
+async fn https_to_a_plain_http_server_fails_the_tls_check_at_once() {
     // A plain HTTP server answers the TLS hello with an HTTP error.
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("https://{}/v1/traces", listener.local_addr().unwrap());
@@ -175,15 +211,18 @@ async fn https_to_a_plain_http_server_fails_the_tls_check() {
                 .await;
         }
     });
+    let started = Instant::now();
     let error = check_all(
         &client(OtlpHeaders::new()),
         &only_traces(url),
         Compression::None,
-        Duration::from_millis(300),
+        Duration::from_secs(5),
     )
     .await
     .unwrap_err();
     assert_eq!(error.check(), EndpointCheck::Tls);
+    // A TLS failure does not change on retry; fail without waiting.
+    assert!(started.elapsed() < Duration::from_secs(1), "not retried");
 }
 
 #[tokio::test]

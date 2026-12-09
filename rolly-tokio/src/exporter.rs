@@ -140,6 +140,22 @@ struct Prepared {
     limits: ExporterLimits,
     client: reqwest::Client,
     urls: [Option<String>; SIGNALS.len()],
+    root_paths: RootPaths,
+}
+
+/// Signals whose endpoint URL has the root path `/`, so data goes to `/`
+/// instead of `/v1/<signal>`. Warned about once a subscriber can see it:
+/// `init` starts the exporter before it installs the subscriber.
+#[must_use]
+pub(crate) struct RootPaths(Vec<Signal>);
+
+impl RootPaths {
+    pub(crate) fn warn(self) {
+        for signal in self.0 {
+            tracing::warn!(target: crate::DIAGNOSTICS, signal = signal.directory_name(),
+                "Collector endpoint has no non-root path; sending to /");
+        }
+    }
 }
 
 impl Prepared {
@@ -180,12 +196,12 @@ impl Prepared {
                 "invalid metrics endpoint: expected an absolute HTTP(S) URL",
             ),
         ];
+        let mut root_paths = Vec::new();
         for (signal, (url, message)) in SIGNALS.into_iter().zip(endpoints) {
             let Some(url) = url else { continue };
             OtlpEndpoint::validate_url(url).map_err(|_| StartError::InvalidConfig(message))?;
             if reqwest::Url::parse(url).is_ok_and(|url| url.path() == "/") {
-                tracing::warn!(target: crate::DIAGNOSTICS, signal = signal.directory_name(),
-                    "Collector endpoint has no non-root path; sending to /");
+                root_paths.push(signal);
             }
         }
 
@@ -206,6 +222,7 @@ impl Prepared {
             config,
             limits,
             client,
+            root_paths: RootPaths(root_paths),
         })
     }
 
@@ -215,6 +232,7 @@ impl Prepared {
             limits,
             client,
             urls,
+            root_paths: _,
         } = self;
         let (shutdown, shutdown_rx) = watch::channel(None);
         let (running, stopped) = watch::channel(());
@@ -297,11 +315,12 @@ impl Exporter {
 
     /// Check every configured endpoint, then start the exporter.
     ///
-    /// Each endpoint must resolve, accept a TCP connection, complete TLS
-    /// for `https`, and answer an empty OTLP export with 2xx, sent with the
-    /// configured headers and compression. Network failures and HTTP 429,
-    /// 502, 503 and 504 are retried until
-    /// [`ExporterLimits::startup_timeout`]; other statuses fail at once.
+    /// Each endpoint must accept a connection, complete TLS for `https`, and
+    /// answer an empty OTLP export with HTTP 200, like every export, sent
+    /// with the configured headers and compression. Connection failures,
+    /// timeouts and HTTP 429, 502, 503 and 504 are retried until
+    /// [`ExporterLimits::startup_timeout`]; TLS failures and other statuses
+    /// fail at once.
     ///
     /// # Errors
     ///
@@ -312,7 +331,18 @@ impl Exporter {
         config: ExporterConfig,
         limits: ExporterLimits,
     ) -> Result<Self, StartError> {
-        let prepared = Prepared::new(config, limits)?;
+        let (exporter, root_paths) = Self::start_checked(config, limits).await?;
+        root_paths.warn();
+        Ok(exporter)
+    }
+
+    /// [`Self::start_with_limits`], returning the root-path warnings for the
+    /// caller to emit.
+    pub(crate) async fn start_checked(
+        config: ExporterConfig,
+        limits: ExporterLimits,
+    ) -> Result<(Self, RootPaths), StartError> {
+        let mut prepared = Prepared::new(config, limits)?;
         crate::probe::check_all(
             &prepared.client,
             &prepared.urls,
@@ -321,7 +351,8 @@ impl Exporter {
         )
         .await
         .map_err(StartError::Unreachable)?;
-        Ok(prepared.spawn())
+        let root_paths = std::mem::replace(&mut prepared.root_paths, RootPaths(Vec::new()));
+        Ok((prepared.spawn(), root_paths))
     }
 
     /// Start without the endpoint checks, for tests whose collector is
@@ -430,6 +461,9 @@ impl Exporter {
     /// Stop the exporter after attempting delivery, within
     /// [`ExporterLimits::shutdown_timeout`]. At expiry, queued and unfinished
     /// live payloads are counted as dropped; existing spool data is preserved.
+    /// A blocking disk operation already running is not waited for; it keeps
+    /// the spool directory locked until it finishes, so an exporter started
+    /// at once on the same directory may run without the disk buffer.
     pub async fn shutdown(&self) {
         self.shutdown_at(self.shutdown_deadline()).await;
     }

@@ -28,6 +28,10 @@ pub fn random_bytes(bytes: &mut [u8]) -> Option<()> {
 /// A trace ID derived from a nonempty request ID, or a random UUID-v4-shaped
 /// ID for `None`, empty input or `"-"`. Returns `None` if randomness is
 /// unavailable or if the resulting deterministic ID would be all zero.
+///
+/// Random IDs come from a per-thread generator seeded once from the
+/// operating system. After a `fork` without `exec`, parent and child
+/// continue the forking thread's generator and produce the same IDs.
 pub fn generate_trace_id(request_id: Option<&str>) -> Option<[u8; 16]> {
     if let Some(id) = request_id.filter(|id| !id.is_empty() && *id != "-") {
         let hash = blake3::hash(id.as_bytes());
