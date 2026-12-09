@@ -576,9 +576,8 @@ async fn endpoint_outages_are_reported_when_they_start_and_end() {
         module_path!(),
         "endpoint_outages_are_reported_when_they_start_and_end",
     ) {
-        let down =
-            "rolly-tokio: traces endpoint is down; reporting again when it accepts an export";
-        let back = "rolly-tokio: traces endpoint is back: accepted an export after ";
+        let down = "Collector endpoint is down";
+        let back = "Collector endpoint is back";
         assert_eq!(stderr.matches(down).count(), 1, "{stderr}");
         assert_eq!(stderr.matches(back).count(), 1, "{stderr}");
         assert!(stderr.find(down) < stderr.find(back), "{stderr}");
@@ -588,6 +587,10 @@ async fn endpoint_outages_are_reported_when_they_start_and_end() {
     use crate::test_http::collector;
     use std::sync::atomic::Ordering;
 
+    tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
+        .with_ansi(false)
+        .init();
     let collector = collector("503 Service Unavailable").await;
     let mut config = test_config(Some(format!("{}/v1/traces", collector.base)), None);
     config.batch_size = 1;

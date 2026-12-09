@@ -46,6 +46,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Breaking:** `MetricsRegistry::collect` and raw snapshot types are internal. Custom OTLP exporters can use `collect_and_encode_registry`; benchmarks can use `rolly::bench::collect_metrics` with `_bench`. There is no public API for reading individual metric values; tests that need them can decode the encoded request. Tokio's `ExportMessage` is now exposed only through `rolly_tokio::bench` with `_bench`.
 
 ### Fixed
+- Tokio exporter diagnostics now use structured, redacted `tracing` events under `rolly_tokio::diagnostics` instead of writing directly to stderr. The application subscriber controls the output; Rolly never sends these events through its own OTLP exporter.
 - Prevent HTTP transport diagnostics from feeding back into export. Suppress tracing while polling exporter HTTP work and exclude known transport targets from OTLP at every level, including bridged `log` records from detached HTTP tasks.
 - Trace ID and span ID generation returns `Option`; if randomness is unavailable, the tracing layer skips the affected spans rather than panicking.
 - Tokio exporters reject invalid HTTP(S) endpoints at startup without exposing their URLs. Export timeouts above one hour are rejected rather than risking deadline overflow.

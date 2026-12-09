@@ -317,22 +317,19 @@ Both global-init and standalone metrics export every **60 seconds** by default. 
 
 ### Tokio export limits and delivery
 
-Traces, logs, and caller-supplied metrics share one 8 MiB memory budget covering queued payloads and uploads in flight; each payload is charged its size plus 64 bytes. When the budget is full, the oldest queued payloads are dropped, starting with whichever signal holds the most, and producers never block. The first drop prints one warning, and every drop is counted by `telemetry_dropped_total()`. Uploads in flight use at most half the budget, so new data always has room (batch assembly may briefly use one extra batch copy).
+Traces, logs, and caller-supplied metrics share one 8 MiB memory budget covering queued payloads and uploads in flight; each payload is charged its size plus 64 bytes. When the budget is full, the oldest queued payloads are dropped, starting with whichever signal holds the most, and producers never block. The first drop emits one warning, and every drop is counted by `telemetry_dropped_total()`. Uploads in flight use at most half the budget, so new data always has room (batch assembly may briefly use one extra batch copy).
 
 Built-in periodic metrics use a separate budget: at most one snapshot in flight and the newest pending snapshot, up to 4 MiB each. Replaced snapshots can lose intermediate gauge values and exemplars, but later cumulative counts include earlier observations. An oversized snapshot is dropped with a one-time warning, without replacing a valid pending snapshot.
 
 Each upload has a 10-second deadline covering compression, retries, server-directed delays, and the response. Only HTTP 429, 502, 503 and 504, refused connections, and connections closed before a response are retried, with jittered backoff and `Retry-After` honored; a retry that would not fit the deadline is not attempted. Other statuses (including 204, 401 and 500), redirects, TLS failures and invalid URLs are not retried. A retry after a dropped connection can duplicate data, so delivery is at-least-once at best.
 
-An HTTP 200 is read as an OTLP acknowledgment. Partial rejections and warnings are reported but not retried, and a malformed, truncated or oversized acknowledgment is reported as unconfirmed delivery rather than success. Reports go to stderr without URLs, credentials or collector-provided text. Set custom budgets or deadline via `TelemetryConfig::limits`, `TokioExporter::start_with_limits`, or `MetricsConfig::limits`.
+An HTTP 200 is read as an OTLP acknowledgment. Partial rejections and warnings are reported but not retried, and a malformed, truncated or oversized acknowledgment is reported as unconfirmed delivery rather than success. Reports are structured `tracing` events without URLs, credentials or collector-provided text. Set custom budgets or deadline via `TelemetryConfig::limits`, `TokioExporter::start_with_limits`, or `MetricsConfig::limits`.
 
-**Collector outages:** each endpoint (traces, logs, metrics) is tracked on its own, with or without the disk buffer. The first export that finds it unavailable (no connection, no answer in time, or HTTP 429, 502, 503 or 504) prints one line, and the first export it accepts afterwards prints another with the outage length:
+**Exporter diagnostics:** the `rolly_tokio::diagnostics` target follows the app's tracing subscriber. With built-in JSON stderr output, for example, `RUST_LOG=info,rolly_tokio::diagnostics=warn` shows exporter warnings and errors. Rolly never exports that target as OTLP logs or span events. Diagnostics are emitted when a subscriber is installed; startup failures returned by `init` can be reported by the caller.
 
-```text
-rolly-tokio: traces endpoint is down; reporting again when it accepts an export
-rolly-tokio: traces endpoint is back: accepted an export after 42.3s down
-```
+Each Collector endpoint (traces, logs, metrics) is tracked separately. Rolly warns once when it goes down (no connection, no answer in time, or HTTP 429, 502, 503 or 504), and emits an `INFO` recovery event with `outage_seconds` when it answers again. Other failures, such as HTTP 401 or 500, neither start nor end an outage.
 
-Failures in between print only their per-export lines. Other failures, such as HTTP 401 or 500, neither start nor end an outage.
+Rolly suppresses instrumentation while polling its own HTTP operations. To catch events from detached HTTP tasks as well, OTLP excludes the targets `h2`, `hyper`, `hyper_rustls`, `hyper_util`, `reqwest`, `rustls`, `tokio_rustls`, `want` and their module targets at every level, including when those libraries are used by the app. This backstop does not filter other subscriber outputs.
 
 **Shutdown:** `ExporterLimits::shutdown_timeout` defaults to **5 seconds** for the whole shutdown, independent of upload queue depth. Inside Tokio, `Drop` only schedules a best-effort drain. Call and await `shutdown()` before stopping the runtime. Under Kubernetes’ default 30-second termination grace period, a 5-second drain leaves 25 seconds for the rest of the application’s shutdown if started promptly. At expiry the exporter cancels unfinished network work and counts abandoned live payloads as drops. Previously spooled data stays available for replay; blocking disk operations already in progress may still finish. A timed-out upload may already have reached the receiver.
 

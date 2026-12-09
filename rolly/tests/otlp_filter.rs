@@ -112,6 +112,7 @@ fn log_threshold_does_not_change_traces_or_span_events() {
             tracing::debug_span!("app span").in_scope(|| {
                 tracing::trace!("app event");
                 tracing::error!(target: "reqwest::connect", "hidden transport event");
+                tracing::error!(target: "rolly_tokio::diagnostics", "hidden exporter diagnostic");
             });
         });
         let spans = sink.spans();

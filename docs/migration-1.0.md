@@ -31,7 +31,9 @@ Replace `init_global_once` / `try_init_global` with `rolly_tokio::init(config).a
 - Replace numeric spool signal IDs with `rolly::spool::Signal`.
 - Remove `MetricsExportConfig::start_time`; the registry supplies the start time. Global metrics default to 60 seconds; set `metrics_flush_interval` if you need the former 10-second cadence. App-owned registries opt into exemplars with `MetricsRegistry::with_exemplars()`.
 - Use `collect_and_encode_registry` for custom OTLP metrics exporters; raw snapshots and test messages are not stable APIs. Set units and cardinality together with `InstrumentOptions`.
-- Trace sampling no longer suppresses OTLP log records. Trace and span ID generation returns `Option` when an ID cannot be generated.
+- Trace sampling no longer suppresses OTLP log records. The default OTLP log level is now `INFO`; set `config.otlp_log_level = rolly_tokio::LogLevel::TRACE` to include application `DEBUG` and `TRACE` again. This setting does not affect traces, span events or stderr.
+- Tokio exporter diagnostics now use your tracing subscriber under `rolly_tokio::diagnostics`, instead of always writing to stderr. Enable that target in your subscriber (or use Rolly’s built-in stderr output). Rolly does not send its own diagnostics through OTLP.
+- Trace and span ID generation returns `Option` when an ID cannot be generated.
 - Rename queries for `deployment.environment` to `deployment.environment.name`. Add the old key as a separate resource attribute if dashboards still need it. The canonical custom key overrides the typed field.
 - To inspect the HTTP client error, use the standard error source chain. The public error no longer exposes a reqwest type.
 

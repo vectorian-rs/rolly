@@ -69,25 +69,24 @@ impl Spooler {
         let spool = match timeout(limit, spawn_blocking(move || Spool::open(config))).await {
             Ok(Ok(Ok(spool))) => spool,
             Ok(Ok(Err(error))) => {
-                eprintln!("rolly-tokio: disk buffer disabled: {error}");
+                tracing::warn!(target: crate::DIAGNOSTICS, error_kind = ?error.kind(),
+                    "Disk buffer disabled: could not open spool");
                 return None;
             }
             Ok(Err(error)) => {
-                eprintln!("rolly-tokio: disk buffer disabled: opening it failed: {error}");
+                tracing::warn!(target: crate::DIAGNOSTICS, cancelled = error.is_cancelled(),
+                    "Disk buffer disabled: spool open task failed");
                 return None;
             }
             Err(_) => {
-                eprintln!("rolly-tokio: disk buffer disabled: opening it timed out");
+                tracing::warn!(target: crate::DIAGNOSTICS, "Disk buffer disabled: spool open timed out");
                 return None;
             }
         };
         let skipped = spool.skipped_segments();
         if skipped > 0 {
-            eprintln!(
-                "rolly-tokio: disk buffer: ignoring {skipped} segment file(s) that are not \
-                 regular files owned by this user with mode 0600, or whose sequence number \
-                 another segment file already uses; fix or rename them and restart to \
-                 replay them"
+            tracing::warn!(target: crate::DIAGNOSTICS, skipped_segments = skipped,
+                "Ignoring unsafe or duplicate spool segments; fix or rename them and restart to replay them"
             );
         }
         Some(Arc::new(Self {
@@ -181,7 +180,7 @@ impl Spooler {
             Ok(Ok(value)) => value,
             Ok(Err(_)) => None,
             Err(_) => {
-                self.turn_off("a disk operation timed out");
+                self.turn_off("disk operation timed out", None);
                 None
             }
         }
@@ -205,16 +204,16 @@ impl Spooler {
                 // Release the directory; the next start recovers the files.
                 *guard = None;
                 drop(guard);
-                self.turn_off(&format!("an I/O error: {}", error.kind()));
+                self.turn_off("disk I/O error", Some(error.kind()));
                 None
             }
         }
     }
 
-    fn turn_off(&self, reason: &str) {
+    fn turn_off(&self, reason: &'static str, error_kind: Option<io::ErrorKind>) {
         self.turn.close();
         if self.on.swap(false, Ordering::Relaxed) {
-            eprintln!("rolly-tokio: disk buffer disabled after {reason}");
+            tracing::warn!(target: crate::DIAGNOSTICS, reason, ?error_kind, "Disk buffer disabled");
         }
     }
 
@@ -242,7 +241,8 @@ impl Spooler {
                 continue;
             }
             if !warned.swap(true, Ordering::Relaxed) {
-                eprintln!("rolly-tokio: {message} (counted by telemetry_dropped_total)");
+                tracing::warn!(target: crate::DIAGNOSTICS, dropped_payloads = count,
+                    "{message} (counted by telemetry_dropped_total)");
             }
             rolly::add_dropped_total(count);
         }

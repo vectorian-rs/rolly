@@ -77,12 +77,13 @@ const EXPORTER_CRATES: [&str; 8] = [
     "want",
 ];
 
-/// Whether `target` belongs to one of [`EXPORTER_CRATES`]: the crate itself
-/// or one of its modules, so `hyper` does not match `hyperion`.
+/// Exclude exporter diagnostics and transport crates, including their module
+/// targets, but not unrelated targets such as `hyperion`.
 pub(crate) fn excluded_otlp_target(target: &str) -> bool {
-    EXPORTER_CRATES.iter().any(|name| {
-        target
-            .strip_prefix(name)
-            .is_some_and(|rest| rest.is_empty() || rest.starts_with("::"))
-    })
+    target == "rolly_tokio::diagnostics"
+        || EXPORTER_CRATES.iter().any(|name| {
+            target
+                .strip_prefix(name)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with("::"))
+        })
 }

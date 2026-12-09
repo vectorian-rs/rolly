@@ -186,7 +186,7 @@ impl Prepared {
             if let Some(url) = url {
                 OtlpEndpoint::validate_url(url).map_err(|_| StartError::InvalidConfig(message))?;
                 if reqwest::Url::parse(url).is_ok_and(|url| url.path() == "/") {
-                    eprintln!("rolly-tokio: {signal} endpoint has no non-root path; sending to /");
+                    tracing::warn!(target: crate::DIAGNOSTICS, signal, "Collector endpoint has no non-root path; sending to /");
                 }
             }
         }
@@ -265,7 +265,7 @@ impl Prepared {
             };
             tokio::select! {
                 biased;
-                _ = deadline => eprintln!("rolly-tokio: shutdown deadline expired; discarding unfinished telemetry"),
+                _ = deadline => tracing::warn!(target: crate::DIAGNOSTICS, "Shutdown deadline expired; discarding unfinished telemetry"),
                 _ = worker.run(rx, shutdown_rx, config.flush_interval, limits.disk) => {},
             }
         });
@@ -570,11 +570,9 @@ impl SnapshotSlot {
     fn replace(&self, data: Vec<u8>, wake: &Notify) {
         if data.len() > self.limit {
             if !self.warned_oversized.swap(true, Ordering::Relaxed) {
-                eprintln!(
-                    "rolly-tokio: dropping a {}-byte metrics snapshot over the {}-byte limit; \
-                     raise ExporterLimits::max_metrics_snapshot_bytes",
-                    data.len(),
-                    self.limit
+                tracing::warn!(target: crate::DIAGNOSTICS,
+                    snapshot_bytes = data.len(), limit_bytes = self.limit,
+                    "Dropping oversized metrics snapshot; raise ExporterLimits::max_metrics_snapshot_bytes"
                 );
             }
             rolly::increment_dropped_total();
