@@ -1504,8 +1504,6 @@ dependencies = [
  "serde_json",
  "stats_alloc",
  "toml",
- "tracing",
- "tracing-subscriber",
  "url",
 ]
 
@@ -1527,9 +1525,21 @@ dependencies = [
  "rand 0.9.5",
  "reqwest",
  "rolly",
+ "rolly-tracing",
  "serde_json",
  "tokio",
  "toml",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
+name = "rolly-tracing"
+version = "0.16.0"
+dependencies = [
+ "opentelemetry-proto",
+ "prost",
+ "rolly",
  "tracing",
  "tracing-subscriber",
 ]

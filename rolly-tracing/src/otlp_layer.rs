@@ -1,5 +1,3 @@
-use std::time::SystemTime;
-
 use tracing::field::{Field, Visit};
 use tracing::span::{Attributes, Id, Record};
 use tracing::Subscriber;
@@ -9,14 +7,12 @@ use tracing_subscriber::Layer;
 
 use std::sync::Arc;
 
-use crate::constants::fields;
-use crate::otlp_log::{encode_export_logs_request, LogData, SeverityNumber};
-use crate::otlp_trace::{
-    encode_export_trace_request, AnyValue, KeyValue, SpanData, SpanEvent, SpanKind, SpanStatus,
-    StatusCode,
+use rolly::__private::{
+    encode_export_logs_request, encode_export_trace_request, hex_to_bytes_16, now_nanos,
+    random_bytes, random_span_id, random_trace_id, resource_attributes, should_sample, AnyValue,
+    KeyValue, LogData, SeverityNumber, SpanData, SpanEvent, SpanKind, SpanStatus, StatusCode,
 };
-use crate::resource::resource_attributes;
-use crate::trace_id::{random_bytes, random_span_id, random_trace_id};
+use rolly::constants::fields;
 
 /// Maximum events stored per span to prevent unbounded memory growth.
 const MAX_SPAN_EVENTS: usize = 128;
@@ -155,28 +151,6 @@ impl Visit for FieldCollector {
 
 // --- Helpers ---
 
-pub(crate) fn hex_to_bytes_16(s: &str) -> Result<[u8; 16], ()> {
-    if s.len() != 32 {
-        return Err(());
-    }
-    let mut out = [0u8; 16];
-    for (i, chunk) in s.as_bytes().chunks(2).enumerate() {
-        let hi = hex_nibble(chunk[0]).ok_or(())?;
-        let lo = hex_nibble(chunk[1]).ok_or(())?;
-        out[i] = (hi << 4) | lo;
-    }
-    Ok(out)
-}
-
-fn hex_nibble(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
-}
-
 fn parse_span_kind(s: &str) -> Option<SpanKind> {
     match s {
         "server" | "SERVER" => Some(SpanKind::Server),
@@ -197,13 +171,6 @@ fn parse_status_code(s: &str) -> Option<StatusCode> {
     }
 }
 
-pub(crate) fn now_nanos() -> u64 {
-    SystemTime::now()
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos() as u64
-}
-
 fn level_to_severity(level: &tracing::Level) -> SeverityNumber {
     match *level {
         tracing::Level::TRACE => SeverityNumber::Trace,
@@ -214,26 +181,11 @@ fn level_to_severity(level: &tracing::Level) -> SeverityNumber {
     }
 }
 
-/// Deterministic sampling decision based on trace_id.
-/// Uses the first 8 bytes of trace_id as a u64, maps to [0.0, 1.0) and compares
-/// against the sampling rate. The same trace_id always produces the same decision.
-pub fn should_sample(trace_id: [u8; 16], sampling_rate: f64) -> bool {
-    if sampling_rate >= 1.0 {
-        return true;
-    }
-    if sampling_rate <= 0.0 {
-        return false;
-    }
-    let hash = u64::from_le_bytes(trace_id[..8].try_into().unwrap());
-    let normalized = (hash as f64) / (u64::MAX as f64);
-    normalized < sampling_rate
-}
-
 // --- Layer ---
 
 /// Configuration for constructing an `OtlpLayer`.
 pub struct OtlpLayerConfig<'a> {
-    pub sink: Arc<dyn crate::TelemetrySink>,
+    pub sink: Arc<dyn rolly::TelemetrySink>,
     pub service_name: &'a str,
     pub service_version: &'a str,
     pub environment: &'a str,
@@ -251,7 +203,7 @@ pub(crate) struct MissingTraceContext;
 
 /// Custom tracing Layer that encodes spans/events as OTLP protobuf and sends via TelemetrySink.
 pub struct OtlpLayer {
-    sink: Arc<dyn crate::TelemetrySink>,
+    sink: Arc<dyn rolly::TelemetrySink>,
     resource_attrs: Vec<KeyValue>,
     scope_name: String,
     scope_version: String,
@@ -264,6 +216,9 @@ pub struct OtlpLayer {
 
 impl OtlpLayer {
     pub fn new(config: OtlpLayerConfig<'_>) -> Self {
+        // Metric exemplars read the spans this layer records. The first layer
+        // built in a process registers the source; later ones share it.
+        rolly::metrics::set_trace_context_source(crate::exemplars::current_trace_context);
         let resource_attrs = resource_attributes(
             config.service_name,
             config.service_version,
@@ -300,7 +255,7 @@ where
         if parent_failed {
             span.extensions_mut().insert(MissingTraceContext);
             if self.export_traces {
-                crate::add_dropped_total(1);
+                rolly::add_dropped_total(1);
             }
             return;
         }
@@ -321,7 +276,7 @@ where
         let (Some(trace_id), Some(span_id)) = (trace_id, random_span_id(self.fill_id)) else {
             span.extensions_mut().insert(MissingTraceContext);
             if self.export_traces {
-                crate::add_dropped_total(1);
+                rolly::add_dropped_total(1);
             }
             static WARNED: std::sync::atomic::AtomicBool =
                 std::sync::atomic::AtomicBool::new(false);
@@ -561,6 +516,8 @@ where
 }
 
 #[cfg(test)]
+mod test_exemplars;
+#[cfg(test)]
 mod test_fields;
 #[cfg(test)]
 mod test_logs;
@@ -572,43 +529,3 @@ mod test_spans;
 mod test_support;
 #[cfg(test)]
 mod test_trace_context;
-
-#[cfg(kani)]
-mod kani_proofs {
-    use super::*;
-
-    #[kani::proof]
-    fn should_sample_boundary() {
-        let trace_id: [u8; 16] = kani::any();
-        // rate >= 1.0 → always true
-        assert!(should_sample(trace_id, 1.0));
-        // rate <= 0.0 → always false
-        assert!(!should_sample(trace_id, 0.0));
-        // rate 0.5 → exercises the hash path; no panics
-        let _ = should_sample(trace_id, 0.5);
-    }
-
-    #[kani::proof]
-    fn hex_nibble_all_bytes() {
-        let b: u8 = kani::any();
-        let result = hex_nibble(b);
-        if (b >= b'0' && b <= b'9') || (b >= b'a' && b <= b'f') || (b >= b'A' && b <= b'F') {
-            assert!(result.is_some());
-            assert!(result.unwrap() < 16);
-        } else {
-            assert!(result.is_none());
-        }
-    }
-
-    #[kani::proof]
-    #[kani::unwind(2)]
-    fn hex_to_bytes_16_length_check() {
-        let len: usize = kani::any();
-        kani::assume(len <= 34);
-        kani::assume(len != 32);
-        let buf: [u8; 34] = [b'0'; 34];
-        // SAFETY: all bytes are 0x30 ('0'), valid UTF-8
-        let s = unsafe { core::str::from_utf8_unchecked(&buf[..len]) };
-        assert!(hex_to_bytes_16(s).is_err());
-    }
-}

@@ -79,7 +79,7 @@ impl MetricsRegistry {
             histograms: RwLock::new(HashMap::new()),
             default_max_cardinality: max_cardinality,
             capture_exemplars,
-            start_time_unix_nano: crate::otlp_layer::now_nanos(),
+            start_time_unix_nano: crate::trace_id::now_nanos(),
         }
     }
 
@@ -107,10 +107,9 @@ impl MetricsRegistry {
         };
 
         if conflict {
-            tracing::warn!(
-                metric = name,
-                requested = kind.as_str(),
-                "metric name already registered as a different instrument type"
+            eprintln!(
+                "rolly: metric {name:?}: already registered as a different instrument type than {}",
+                kind.as_str()
             );
         }
     }
@@ -300,12 +299,16 @@ impl MetricsRegistry {
     ) -> I {
         if let Some(existing) = read_lock(instruments).get(name) {
             if let Some(what) = mismatch(existing) {
-                tracing::warn!(
-                    metric = name,
-                    "{} re-registered with different {}; using original",
-                    kind.as_str(),
-                    what
-                );
+                // Lookups are frequent; report the first mismatch only.
+                static WARNED: std::sync::atomic::AtomicBool =
+                    std::sync::atomic::AtomicBool::new(false);
+                if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                    eprintln!(
+                        "rolly: metric {name:?}: {} re-registered with different {what}; \
+                         using the original (further mismatches are not reported)",
+                        kind.as_str()
+                    );
+                }
             }
             return existing.clone();
         }

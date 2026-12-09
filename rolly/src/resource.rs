@@ -9,7 +9,7 @@ const IDENTITY_KEYS: [&str; 3] = [
     DEPLOYMENT_ENVIRONMENT_NAME,
 ];
 
-pub(crate) fn identity<'a>(defaults: [&'a str; 3], custom: &'a [(String, String)]) -> [&'a str; 3] {
+pub fn identity<'a>(defaults: [&'a str; 3], custom: &'a [(String, String)]) -> [&'a str; 3] {
     std::array::from_fn(|i| {
         custom
             .iter()
@@ -19,7 +19,7 @@ pub(crate) fn identity<'a>(defaults: [&'a str; 3], custom: &'a [(String, String)
     })
 }
 
-pub(crate) fn resource_attributes(
+pub fn resource_attributes(
     service_name: &str,
     service_version: &str,
     environment: &str,

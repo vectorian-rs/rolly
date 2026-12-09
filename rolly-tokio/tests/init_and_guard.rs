@@ -185,7 +185,7 @@ fn build_layer_with_null_sink_works() {
     config.service_version = "0.0.1".into();
     config.environment = "test".into();
     config.scope_version = "test".to_string();
-    let layer = rolly::build_layer(&config, Arc::new(NullSink));
+    let layer = rolly_tokio::build_layer(&config, Arc::new(NullSink));
     let subscriber = tracing_subscriber::registry().with(layer);
     let _guard = tracing::subscriber::set_default(subscriber);
 

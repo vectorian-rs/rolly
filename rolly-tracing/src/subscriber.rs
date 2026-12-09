@@ -6,7 +6,9 @@ use tracing_subscriber::filter::{filter_fn, FilterExt};
 use tracing_subscriber::{fmt, EnvFilter, Layer};
 
 use crate::otlp_layer::{OtlpLayer, OtlpLayerConfig};
-use crate::{LayerConfig, TelemetrySink};
+use rolly::TelemetrySink;
+
+use crate::LayerConfig;
 
 /// Build telemetry layers without installing a global subscriber.
 ///

@@ -8,6 +8,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- `rolly-tracing`, a new crate with the `tracing` layer: `build_layer`, `LayerConfig` and `validate_otlp_filter`. It is the only rolly crate that depends on `tracing`.
+- `rolly::metrics::set_trace_context_source` tells metric exemplars how to find the current trace context. `rolly-tracing` sets it when it builds its layer.
+- `rolly-tokio` has a default `tracing` feature for `init` and the re-exported layer. Without it, the exporter and metrics export build without `tracing`.
 - `rolly_tokio::init(config).await` is the one way to set up telemetry: it checks every configured endpoint, starts the exporter and installs the global subscriber, and returns `Result<TelemetryGuard, InitError>`. Each endpoint must resolve, accept a TCP connection, complete TLS for `https`, and answer an empty OTLP export with 2xx, sent with the configured headers and compression. Network failures and HTTP 429, 502, 503 and 504 are retried until `ExporterLimits::startup_timeout` (default 10 seconds); other statuses fail at once. `StartError::Unreachable` holds an `EndpointError` that names the signal and the failed `EndpointCheck`, never the URL.
 - The Tokio exporter prints one stderr line when a signal's endpoint goes down (no connection, no answer, or HTTP 429, 502, 503 or 504) and one when it accepts an export again, with the outage length. Works with or without the disk spool.
 - `TelemetryConfig::limits` sets the startup timeout, memory budgets, export and shutdown deadlines, and disk spool for `init`.
@@ -21,6 +24,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Gzip request compression: `rolly::Compression`, set with `TelemetryConfig::otlp_compression`, `ExporterConfig::compression` or `MetricsConfig::compression`. Each request is compressed once, at the fastest gzip level, on Tokio's blocking pool and within its export deadline, and retries resend the same bytes. If compression uses up the deadline, nothing is sent, the batch is reported as failed, and the collector is not treated as unavailable. Spooled data is stored uncompressed. Off by default.
 
 ### Changed
+- **Breaking:** The `tracing` layer moved from `rolly` to `rolly-tracing`. `rolly` no longer depends on `tracing` or `tracing-subscriber`. Use `rolly_tracing::{build_layer, LayerConfig, validate_otlp_filter}`; `rolly-tokio` still re-exports them, so `rolly_tokio::build_layer` is unchanged.
+- **Breaking:** Metric registry warnings (an instrument registered as another type, options that differ from the first registration, a cardinality limit reached) go to stderr instead of being emitted as `tracing::warn!` events. A differing-options warning is printed once per process.
 - **Breaking:** OTLP export is filtered by the new `TelemetryConfig::otlp_filter` and `LayerConfig::otlp_filter` (`RUST_LOG` directive syntax, default `"info"`), for spans and events. Previously every level was exported, including `DEBUG` and `TRACE`. Set `"trace"` to keep the old behavior. `init` rejects invalid directives with `InitError::InvalidConfig`; `rolly::validate_otlp_filter` checks them for `build_layer` users.
 - **Breaking:** `init_global_once` and `try_init_global` are removed; use `init(config).await`. It returns an error instead of panicking, including when a global subscriber is already set.
 - **Breaking:** `TokioExporter::start`, `TokioExporter::start_with_limits` and `start_metrics` are `async` and check their endpoints the same way before starting. A collector that is down at startup is now an error.

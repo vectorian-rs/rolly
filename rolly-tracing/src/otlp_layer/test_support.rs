@@ -14,7 +14,7 @@ struct MockSink {
     tx: std::sync::mpsc::Sender<MockMessage>,
 }
 
-impl crate::TelemetrySink for MockSink {
+impl rolly::TelemetrySink for MockSink {
     fn send_traces(&self, data: Vec<u8>) {
         let _ = self.tx.send(MockMessage::Traces(data));
     }
@@ -27,7 +27,7 @@ impl crate::TelemetrySink for MockSink {
 }
 
 pub(super) fn mock_sink() -> (
-    Arc<dyn crate::TelemetrySink>,
+    Arc<dyn rolly::TelemetrySink>,
     std::sync::mpsc::Receiver<MockMessage>,
 ) {
     let (tx, rx) = std::sync::mpsc::channel();
@@ -36,7 +36,7 @@ pub(super) fn mock_sink() -> (
 
 /// Layer config shared by the tests: all signals exported, every trace sampled.
 /// Override individual fields with struct-update syntax.
-pub(super) fn test_config(sink: Arc<dyn crate::TelemetrySink>) -> super::OtlpLayerConfig<'static> {
+pub(super) fn test_config(sink: Arc<dyn rolly::TelemetrySink>) -> super::OtlpLayerConfig<'static> {
     super::OtlpLayerConfig {
         sink,
         service_name: "test-svc",

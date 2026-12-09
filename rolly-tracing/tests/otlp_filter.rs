@@ -7,7 +7,8 @@ use opentelemetry_proto::tonic::collector::logs::v1::ExportLogsServiceRequest;
 use opentelemetry_proto::tonic::collector::trace::v1::ExportTraceServiceRequest;
 use opentelemetry_proto::tonic::common::v1::any_value::Value;
 use prost::Message;
-use rolly::{build_layer, LayerConfig, TelemetrySink};
+use rolly::TelemetrySink;
+use rolly_tracing::{build_layer, LayerConfig};
 use tracing_subscriber::layer::SubscriberExt;
 
 #[derive(Default)]
@@ -154,6 +155,6 @@ fn spans_under_a_filtered_span_stay_in_its_trace() {
 
 #[test]
 fn invalid_directives_are_reported() {
-    assert!(rolly::validate_otlp_filter("info,my_app=debug").is_ok());
-    assert!(rolly::validate_otlp_filter("my_app=loud").is_err());
+    assert!(rolly_tracing::validate_otlp_filter("info,my_app=debug").is_ok());
+    assert!(rolly_tracing::validate_otlp_filter("my_app=loud").is_err());
 }

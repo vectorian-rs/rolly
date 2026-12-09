@@ -153,10 +153,9 @@ impl<P> Series<P> {
         }
         if data.len() >= self.meta.max_cardinality {
             if !self.overflow_warned.swap(true, Ordering::Relaxed) {
-                tracing::warn!(
-                    metric = self.meta.name,
-                    limit = self.meta.max_cardinality,
-                    "metric cardinality limit reached, dropping new attribute sets"
+                eprintln!(
+                    "rolly: metric {:?}: cardinality limit {} reached; dropping new attribute sets",
+                    self.meta.name, self.meta.max_cardinality
                 );
             }
             return;

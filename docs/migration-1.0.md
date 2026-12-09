@@ -1,6 +1,6 @@
 # Migrate Rolly 0.16 to 1.0
 
-Upgrade `rolly` and `rolly-tokio` together. The core is runtime independent; use the Tokio crate for built-in OTLP/HTTP Protobuf transport. The old `rolly-monoio` 0.16 release remains on crates.io and is not part of 1.0.
+Upgrade `rolly`, `rolly-tracing` and `rolly-tokio` together. The core is runtime independent and does not depend on `tracing`; use the Tokio crate for built-in OTLP/HTTP Protobuf transport. The old `rolly-monoio` 0.16 release remains on crates.io and is not part of 1.0.
 
 ## Application settings
 
@@ -22,6 +22,15 @@ config.otlp_metrics_endpoint = None;
 
 The global endpoint fields now hold `Option<OtlpEndpoint>`, not `Option<String>`. A base gets the signal's standard path appended; a full URL is used as given (no path sends to `/`). To migrate existing base-URL values, use `old.map(OtlpEndpoint::try_base).transpose()?`. Read the original value with `url()` (don't log it; it may contain credentials); use `is_full()` to check its interpretation. `start_metrics` and the low-level `ExporterConfig::*_url` fields still take complete URLs, with no path appended.
 
+## Tracing layer
+
+The `tracing` layer moved out of `rolly` into the new `rolly-tracing` crate.
+
+- `rolly::build_layer`, `rolly::LayerConfig` and `rolly::validate_otlp_filter` are now `rolly_tracing::build_layer`, `rolly_tracing::LayerConfig` and `rolly_tracing::validate_otlp_filter`. `rolly-tokio` re-exports them with its default `tracing` feature, so `rolly_tokio::build_layer` keeps working.
+- Applications that depended on `rolly` only for the layer (for example CLI tools with `NullSink`) add `rolly-tracing`.
+- Metric warnings (an instrument type conflict, options that differ from the first registration, a cardinality limit reached) are printed to stderr instead of being emitted as `tracing` events.
+- Exemplars find the current span through `rolly::metrics::set_trace_context_source`, which `rolly-tracing` calls when it builds its layer. Nothing changes for applications using the layer.
+
 ## Export and shutdown
 
 Replace `init_global_once` / `try_init_global` with `rolly_tokio::init(config).await?`. Global init, `TokioExporter::start*`, and `start_metrics` now check configured endpoints before starting. If the Collector can be down at application boot, decide explicitly whether to retry startup or proceed without telemetry. For global init, assign limits on `config.limits`.
@@ -35,4 +44,4 @@ Replace `init_global_once` / `try_init_global` with `rolly_tokio::init(config).a
 - Rename queries for `deployment.environment` to `deployment.environment.name`. Add the old key as a separate resource attribute if dashboards still need it. The canonical custom key overrides the typed field.
 - To inspect the HTTP client error, use the standard error source chain. The public error no longer exposes a reqwest type.
 
-The public APIs of the core and Tokio crates follow SemVer; `_bench` is excluded. Production deployments should test their Collector, credentials, spool settings and termination grace period before rolling out.
+The public APIs of the core, tracing and Tokio crates follow SemVer; `_bench` and `rolly::__private` are excluded. Production deployments should test their Collector, credentials, spool settings and termination grace period before rolling out.

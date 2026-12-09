@@ -195,6 +195,6 @@ pub async fn make_layer_and_exporter(
     layer_config.service_version = "0.0.1".into();
     layer_config.environment = "test".into();
     layer_config.scope_version = "test".to_string();
-    let layer = rolly::build_layer(&layer_config, sink);
+    let layer = rolly_tokio::build_layer(&layer_config, sink);
     (layer, exporter)
 }

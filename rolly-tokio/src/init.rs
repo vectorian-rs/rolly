@@ -2,7 +2,8 @@ use std::sync::Arc;
 
 #[cfg(target_os = "linux")]
 use rolly::UseMetricsState;
-use rolly::{LayerConfig, NullSink, TelemetryConfig, TelemetrySink};
+use rolly::{NullSink, TelemetryConfig, TelemetrySink};
+use rolly_tracing::LayerConfig;
 
 #[cfg(target_os = "linux")]
 use crate::metrics_export::spawn_periodic;
@@ -100,7 +101,7 @@ pub async fn init(config: TelemetryConfig) -> Result<TelemetryGuard, InitError> 
         ));
     }
 
-    rolly::validate_otlp_filter(&config.otlp_filter).map_err(InitError::InvalidConfig)?;
+    rolly_tracing::validate_otlp_filter(&config.otlp_filter).map_err(InitError::InvalidConfig)?;
 
     let exporter = if export_traces || export_logs || export_metrics {
         Some(
@@ -138,7 +139,7 @@ pub async fn init(config: TelemetryConfig) -> Result<TelemetryGuard, InitError> 
     layer_config.sampling_rate = config.sampling_rate.unwrap_or(1.0);
     layer_config.otlp_filter = config.otlp_filter.clone();
 
-    let layer = rolly::build_layer(&layer_config, sink.clone());
+    let layer = rolly_tracing::build_layer(&layer_config, sink.clone());
 
     tracing_subscriber::registry().with(layer).try_init()?;
 
