@@ -1519,6 +1519,7 @@ dependencies = [
  "httpdate",
  "hyper",
  "inferno",
+ "log",
  "opentelemetry",
  "opentelemetry-proto",
  "opentelemetry_sdk",

@@ -21,6 +21,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Gzip request compression: `rolly::Compression`, set with `TelemetryConfig::otlp_compression`, `ExporterConfig::compression` or `MetricsConfig::compression`. Each request is compressed once, at the fastest gzip level, on Tokio's blocking pool and within its export deadline, and retries resend the same bytes. If compression uses up the deadline, nothing is sent, the batch is reported as failed, and the collector is not treated as unavailable. Spooled data is stored uncompressed. Off by default.
 
 ### Changed
+- **Breaking:** OTLP export is filtered by the new `TelemetryConfig::otlp_filter` and `LayerConfig::otlp_filter` (`RUST_LOG` directive syntax, default `"info"`), for spans and events. Previously every level was exported, including `DEBUG` and `TRACE`. Set `"trace"` to keep the old behavior. `init` rejects invalid directives with `InitError::InvalidConfig`; `rolly::validate_otlp_filter` checks them for `build_layer` users.
 - **Breaking:** `init_global_once` and `try_init_global` are removed; use `init(config).await`. It returns an error instead of panicking, including when a global subscriber is already set.
 - **Breaking:** `TokioExporter::start`, `TokioExporter::start_with_limits` and `start_metrics` are `async` and check their endpoints the same way before starting. A collector that is down at startup is now an error.
 - **Breaking:** `ExporterLimits` moved to `rolly` (still available as `rolly_tokio::ExporterLimits`) and gained `startup_timeout`.
@@ -45,6 +46,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Breaking:** `MetricsRegistry::collect` and raw snapshot types are internal. Custom OTLP exporters can use `collect_and_encode_registry`; benchmarks can use `rolly::bench::collect_metrics` with `_bench`. There is no public API for reading individual metric values; tests that need them can decode the encoded request. Tokio's `ExportMessage` is now exposed only through `rolly_tokio::bench` with `_bench`.
 
 ### Fixed
+- The exporter no longer exports its own HTTP client's spans and events. hyper-util, reqwest and the other crates it sends with log during every export; those records were exported, which started the next export, so an idle service sent a log batch every flush interval forever, carrying the collector's host and port. These crates are now never exported, whatever `otlp_filter` says, also through `build_layer`.
 - Trace ID and span ID generation returns `Option`; if randomness is unavailable, the tracing layer skips the affected spans rather than panicking.
 - Tokio exporters reject invalid HTTP(S) endpoints at startup without exposing their URLs. Export timeouts above one hour are rejected rather than risking deadline overflow.
 - OTLP logs are exported independently of trace sampling, retaining correlation IDs even when their trace is not exported.

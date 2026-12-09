@@ -30,7 +30,7 @@ pub use metrics::{
 pub use metrics_export::{
     collect_and_encode_metrics, collect_and_encode_registry, MetricsExportConfig,
 };
-pub use subscriber::build_layer;
+pub use subscriber::{build_layer, validate_otlp_filter};
 pub use use_metrics::{collect_use_metrics, UseMetricsState};
 
 use std::sync::atomic::{AtomicU64, Ordering};

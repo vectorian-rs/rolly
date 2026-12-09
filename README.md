@@ -64,7 +64,7 @@ Configuring rolly is two steps:
 1. Build a `TelemetryConfig`. Start from `TelemetryConfig::default()` and assign the fields you need.
 2. Pass it to `init(config).await`.
 
-`TelemetryConfig` is the only input. rolly never reads environment variables or config files; load settings from wherever your application keeps them and assign them to the config (see [Loading settings from environment variables](#loading-settings-from-environment-variables)).
+`TelemetryConfig` is the only input. rolly never reads environment variables or config files, except that `RUST_LOG` filters the optional JSON output on stderr (`log_to_stderr`); load settings from wherever your application keeps them and assign them to the config (see [Loading settings from environment variables](#loading-settings-from-environment-variables)).
 
 The config says where each signal goes:
 
@@ -73,6 +73,7 @@ The config says where each signal goes:
 | `otlp_traces_endpoint`, `otlp_logs_endpoint`, `otlp_metrics_endpoint` | `Some(OtlpEndpoint::base(url))`: rolly appends `/v1/traces`, `/v1/logs` or `/v1/metrics` to the URL's path, before any query. `Some(OtlpEndpoint::full(url))`: the complete URL, used as-is. `None`: the signal is not exported. |
 | `otlp_headers` | HTTP headers sent with every request, such as an API key. |
 | `otlp_compression` | `Compression::Gzip` or `Compression::None` (default). |
+| `otlp_filter` | What is exported, in `RUST_LOG` directive syntax: `"info"` (default), `"warn,my_app=debug"`. Applies to spans and events. The HTTP crates the exporter sends with (`hyper`, `hyper_util`, `hyper_rustls`, `reqwest`, `h2`, `rustls`, `tokio_rustls`, `want`) are never exported: their events happen during every export, so exporting them would start another export, forever. |
 | `limits` | Startup timeout, memory budgets, export deadline and the opt-in disk spool. |
 
 `init` returns an error, and installs nothing, if the configuration is invalid (including an endpoint that is not an absolute `http://` or `https://` URL), a global tracing subscriber is already set, or a configured endpoint fails its startup checks:
