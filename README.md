@@ -85,7 +85,7 @@ OTEL_EXPORTER_OTLP_COMPRESSION=gzip \
 ./my-service
 ```
 
-Without an endpoint variable, export stays off. Endpoints must be `http://` or `https://` URLs with a host and no query or fragment, and the path of a signal-specific endpoint must end in `/v1/traces`, `/v1/logs` or `/v1/metrics`. Invalid values, protocols other than `http/protobuf`, signal-specific headers and compression, and timeout variables are ignored with a warning on stderr. `TokioExporter` and standalone metrics take the same settings as `ExporterConfig::headers`/`compression` and `MetricsConfig::headers`/`compression`.
+Without an endpoint variable, export stays off. `OTEL_EXPORTER_OTLP_ENDPOINT` is a base URL: rolly appends `/v1/traces`, `/v1/logs`, or `/v1/metrics` to its path. A signal-specific variable is a complete URL used as-is, including a custom path or query; it overrides the generic URL for that signal. A full HTTP URL without a path sends to `/`. URLs must have an `http://` or `https://` scheme and a host; fragments are not accepted. Programmatic config uses the same distinction: `Some(base_url.into())` for a base or `Some(OtlpEndpoint::full(url))` for a complete URL. Invalid values, protocols other than `http/protobuf`, signal-specific headers and compression, and timeout variables are ignored with a warning on stderr. `TokioExporter` and standalone metrics take the same settings as `ExporterConfig::headers`/`compression` and `MetricsConfig::headers`/`compression`.
 
 ## Composable Setup (no global subscriber)
 
@@ -142,7 +142,7 @@ tracing_subscriber::registry().with(layer).init();
 | Logs    | OTLP `ExportLogsServiceRequest` protobuf  | Yes |
 | Metrics | OTLP `ExportMetricsServiceRequest` protobuf | Yes |
 
-All three follow the [OTLP specification](https://opentelemetry.io/docs/specs/otlp/) and work with any OTLP-compatible backend (Vector, Grafana Alloy, Jaeger, OTEL Collector).
+Rolly exports all three signals using [OTLP/HTTP Protobuf](https://opentelemetry.io/docs/specs/otlp/). Use a receiver that supports OTLP/HTTP Protobuf for the signals you enable. OTLP/gRPC and OTLP/HTTP JSON are not supported.
 
 ## Metrics
 
@@ -165,7 +165,7 @@ let latency = histogram(
 latency.observe(0.042, &[("method", "GET"), ("route", "/api/users")]);
 ```
 
-Attribute order does not matter. Instruments in the global registry can capture an **exemplar** with `trace_id` + `span_id` from an active sampled rolly span.
+Attribute order does not matter for unique keys. If a key occurs more than once in a metric observation, its last value is used before series lookup and export. Instruments in the global registry can capture an **exemplar** with `trace_id` + `span_id` from an active sampled rolly span.
 
 To set both an OTLP unit and a limit on distinct attribute sets, use an app-owned registry's `*_with_options` methods:
 
@@ -270,7 +270,7 @@ On platforms without Unix modes, configure equivalent permissions yourself.
 
 ## OTel Semantic Fields
 
-All three signals now emit the resource attribute `deployment.environment.name` instead of `deployment.environment`. Update dashboards, alerts, and Collector rules that query the legacy key. If you need both temporarily, add `deployment.environment` explicitly to `resource_attributes`, or set it in `OTEL_RESOURCE_ATTRIBUTES`, where it also sets `environment`; an explicit `deployment.environment.name` overrides the configured `environment` value.
+All three signals now emit the resource attribute `deployment.environment.name` instead of `deployment.environment`. Update dashboards, alerts, and Collector rules that query the legacy key. If you need both temporarily, add `deployment.environment` explicitly to `resource_attributes`, or set it in `OTEL_RESOURCE_ATTRIBUTES`, where it also sets `environment`; custom resource attributes override generated values, and the last value for a repeated key wins.
 
 For new instrumentation, `constants::fields` provides `HTTP_REQUEST_METHOD`, `HTTP_RESPONSE_STATUS_CODE`, `URL_PATH`, and `URL_FULL`. Legacy constants retain their values and are not rewritten on export. Choose a URL field based on what you actually record; a path is not a full URL.
 

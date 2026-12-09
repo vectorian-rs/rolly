@@ -1,14 +1,14 @@
 //! Reads the standard OpenTelemetry environment variables into a
 //! [`TelemetryConfig`]. See [`TelemetryConfig::from_env`].
 
-use super::{Compression, TelemetryConfig};
+use super::{Compression, OtlpEndpoint, TelemetryConfig};
 use crate::OtlpHeaders;
 
-/// Signal-specific endpoint variables and the path their URL must end with.
-const SIGNAL_ENDPOINTS: [(&str, &str); 3] = [
-    ("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", "/v1/traces"),
-    ("OTEL_EXPORTER_OTLP_LOGS_ENDPOINT", "/v1/logs"),
-    ("OTEL_EXPORTER_OTLP_METRICS_ENDPOINT", "/v1/metrics"),
+/// Full URLs for each signal, in traces/logs/metrics order.
+const SIGNAL_ENDPOINTS: [&str; 3] = [
+    "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT",
+    "OTEL_EXPORTER_OTLP_LOGS_ENDPOINT",
+    "OTEL_EXPORTER_OTLP_METRICS_ENDPOINT",
 ];
 
 /// Variables rolly reads no value from, and what to use instead.
@@ -47,8 +47,9 @@ const PROTOCOLS: [&str; 4] = [
     "OTEL_EXPORTER_OTLP_METRICS_PROTOCOL",
 ];
 
-const URL_RULES: &str = "an http:// or https:// URL with a host, an optional port, \
-                         and no query, fragment or whitespace";
+const URL_RULES: &str = "an http:// or https:// URL with a host name or a valid bracketed \
+                         IPv6 address, an optional nonzero port, and no fragment, \
+                         whitespace or backslash";
 
 /// Build a config from the defaults and the variables `lookup` returns.
 /// Returns the warnings to print; none of them include a header value or a
@@ -91,8 +92,8 @@ pub(super) fn read(lookup: impl Fn(&str) -> Option<String>) -> (TelemetryConfig,
     }
 
     let generic = get("OTEL_EXPORTER_OTLP_ENDPOINT").and_then(|url| {
-        if valid_url(&url) {
-            Some(url.trim_end_matches('/').to_string())
+        if url_path(&url).is_some() {
+            Some(OtlpEndpoint::base(url))
         } else {
             warnings.push(format!(
                 "ignoring OTEL_EXPORTER_OTLP_ENDPOINT: expected {URL_RULES}"
@@ -105,17 +106,22 @@ pub(super) fn read(lookup: impl Fn(&str) -> Option<String>) -> (TelemetryConfig,
         &mut config.otlp_logs_endpoint,
         &mut config.otlp_metrics_endpoint,
     ];
-    for (endpoint, (variable, signal_path)) in endpoints.into_iter().zip(SIGNAL_ENDPOINTS) {
+    for (endpoint, variable) in endpoints.into_iter().zip(SIGNAL_ENDPOINTS) {
         *endpoint = generic.clone();
         if let Some(url) = get(variable) {
-            // rolly appends the signal path to a base URL, so only a URL whose
-            // path ends with it can be expressed. With no query or fragment,
-            // the URL's suffix is its path's suffix.
-            match url.strip_suffix(signal_path).filter(|_| valid_url(&url)) {
-                Some(base) => *endpoint = Some(base.to_string()),
-                None => warnings.push(format!(
-                    "ignoring {variable}: expected {URL_RULES}, and a path ending in {signal_path}"
-                )),
+            if let Some(path) = url_path(&url) {
+                if path.is_empty() || path == "/" {
+                    // Used as-is, so requests go to `/`, which collectors
+                    // usually answer with 404: most likely a base URL.
+                    warnings.push(format!(
+                        "{variable} has no path and is used as-is; OTLP/HTTP collectors \
+                         usually expect /v1/<signal>. Use OTEL_EXPORTER_OTLP_ENDPOINT \
+                         for a base URL"
+                    ));
+                }
+                *endpoint = Some(OtlpEndpoint::full(url));
+            } else {
+                warnings.push(format!("ignoring {variable}: expected {URL_RULES}"));
             }
         }
     }
@@ -180,35 +186,29 @@ fn parse_list(value: &str) -> Option<Vec<(String, String)>> {
         .collect()
 }
 
-/// Whether `url` follows [`URL_RULES`]: an http(s) scheme, optional
-/// userinfo, a host (or bracketed IPv6 literal), an optional nonzero port,
-/// and an optional path. rolly appends the signal path, so a query or
-/// fragment would end up before it.
-fn valid_url(url: &str) -> bool {
-    if url.contains(|c: char| c.is_whitespace() || c.is_control() || c == '?' || c == '#') {
-        return false;
+/// The path of `url` (empty if it has none, never including the query) if
+/// `url` follows [`URL_RULES`]: an http(s) scheme, optional userinfo, a host
+/// (or bracketed IPv6 literal), an optional nonzero port, and an optional
+/// path and query. `None` if it does not.
+fn url_path(url: &str) -> Option<&str> {
+    if url.contains(|c: char| c.is_whitespace() || c.is_control() || c == '#' || c == '\\') {
+        return None;
     }
-    let Some((scheme, rest)) = url.split_once("://") else {
-        return false;
-    };
+    let (scheme, rest) = url.split_once("://")?;
     if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
-        return false;
+        return None;
     }
-    let authority = rest.split('/').next().unwrap_or_default();
+    let authority_end = rest.find(['/', '?']).unwrap_or(rest.len());
+    let (authority, path_and_query) = rest.split_at(authority_end);
+    let path = &path_and_query[..path_and_query.find('?').unwrap_or(path_and_query.len())];
     let host_port = authority
         .rsplit_once('@')
         .map_or(authority, |(_, host)| host);
     let (host_ok, port) = match host_port.strip_prefix('[') {
         // An IPv6 literal.
         Some(bracketed) => match bracketed.split_once(']') {
-            Some((host, port)) => (
-                !host.is_empty()
-                    && host
-                        .bytes()
-                        .all(|b| b.is_ascii_hexdigit() || b == b':' || b == b'.'),
-                port,
-            ),
-            None => return false,
+            Some((host, port)) => (host.parse::<std::net::Ipv6Addr>().is_ok(), port),
+            None => return None,
         },
         None => {
             let (host, port) = host_port.split_at(host_port.find(':').unwrap_or(host_port.len()));
@@ -225,7 +225,7 @@ fn valid_url(url: &str) -> bool {
         }
         None => port.is_empty(),
     };
-    host_ok && port_ok
+    (host_ok && port_ok).then_some(path)
 }
 
 fn percent_decode(text: &str) -> Option<String> {

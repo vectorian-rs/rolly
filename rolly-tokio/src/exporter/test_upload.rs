@@ -16,6 +16,30 @@ fn http_client_start_error_preserves_the_transport_cause() {
         .downcast_ref::<HttpClientError>()
         .unwrap();
     assert!(wrapper.source().unwrap().is::<reqwest::Error>());
+
+    // Each layer adds its own text; no message repeats another.
+    let mut chain = vec![error.to_string()];
+    let mut next = error.source();
+    while let Some(layer) = next {
+        chain.push(layer.to_string());
+        next = layer.source();
+    }
+    assert_eq!(
+        chain[..2],
+        [
+            "failed to build HTTP client",
+            "HTTP transport initialization failed"
+        ]
+    );
+    let distinct: std::collections::BTreeSet<_> = chain.iter().collect();
+    assert_eq!(distinct.len(), chain.len(), "{chain:?}");
+
+    // The init_global_once panic message keeps the transport cause.
+    let init = crate::InitError::Exporter(error);
+    assert_eq!(
+        crate::init::error_chain(&init),
+        format!("failed to start exporter: {}", chain.join(": "))
+    );
 }
 
 #[tokio::test]

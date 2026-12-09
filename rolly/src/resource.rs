@@ -16,22 +16,18 @@ pub(crate) fn resource_attributes(
         }
     }
 
-    // Applications could already set the stable key as a custom attribute.
-    // Preserve that value without emitting two attributes with the same key.
-    let environment = custom
-        .iter()
-        .rev()
-        .find(|(key, _)| key == DEPLOYMENT_ENVIRONMENT_NAME)
-        .map_or(environment, |(_, value)| value.as_str());
     let mut attrs = Vec::with_capacity(3 + custom.len());
     attrs.push(attribute("service.name", service_name));
     attrs.push(attribute("service.version", service_version));
     attrs.push(attribute(DEPLOYMENT_ENVIRONMENT_NAME, environment));
-    attrs.extend(
-        custom
-            .iter()
-            .filter(|(key, _)| key != DEPLOYMENT_ENVIRONMENT_NAME)
-            .map(|(key, value)| attribute(key, value)),
-    );
+    // An explicit custom value overrides a built-in value. For duplicate
+    // custom keys, retain the last value without emitting a duplicate key.
+    for (key, value) in custom {
+        if let Some(existing) = attrs.iter_mut().find(|attr| attr.key == *key) {
+            existing.value = AnyValue::String(value.clone());
+        } else {
+            attrs.push(attribute(key, value));
+        }
+    }
     attrs
 }

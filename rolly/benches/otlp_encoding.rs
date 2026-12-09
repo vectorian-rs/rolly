@@ -60,7 +60,7 @@ fn resource_attrs() -> Vec<KeyValue> {
             value: AnyValue::String("0.1.0".to_string()),
         },
         KeyValue {
-            key: "deployment.environment".to_string(),
+            key: rolly::constants::resource::DEPLOYMENT_ENVIRONMENT_NAME.to_string(),
             value: AnyValue::String("production".to_string()),
         },
     ]

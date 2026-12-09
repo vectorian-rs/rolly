@@ -39,60 +39,57 @@ fn empty_variables_count_as_unset() {
 }
 
 #[test]
-fn generic_endpoint_applies_to_every_signal_without_trailing_slash() {
-    let (config, warnings) =
-        read_vars(&[("OTEL_EXPORTER_OTLP_ENDPOINT", "https://otlp.example:4318/")]);
+fn generic_endpoint_appends_signal_paths_before_the_query() {
+    let (config, warnings) = read_vars(&[(
+        "OTEL_EXPORTER_OTLP_ENDPOINT",
+        "https://otlp.example:4318/base/?tenant=abc",
+    )]);
     assert!(warnings.is_empty());
-    for endpoint in [
-        config.otlp_traces_endpoint,
-        config.otlp_logs_endpoint,
-        config.otlp_metrics_endpoint,
+    for (endpoint, path) in [
+        (config.otlp_traces_endpoint, "/v1/traces"),
+        (config.otlp_logs_endpoint, "/v1/logs"),
+        (config.otlp_metrics_endpoint, "/v1/metrics"),
     ] {
-        assert_eq!(endpoint.as_deref(), Some("https://otlp.example:4318"));
+        assert_eq!(
+            endpoint.unwrap().resolve(path),
+            format!("https://otlp.example:4318/base{path}?tenant=abc")
+        );
     }
 }
 
 #[test]
-fn signal_endpoint_overrides_generic_and_must_end_with_its_path() {
+fn signal_endpoints_override_generic_with_complete_urls() {
     let (config, warnings) = read_vars(&[
         ("OTEL_EXPORTER_OTLP_ENDPOINT", "http://collector:4318"),
         (
             "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT",
-            "https://traces.example/otlp/v1/traces",
+            "https://traces.example/custom/?tenant=one",
         ),
-        (
-            "OTEL_EXPORTER_OTLP_LOGS_ENDPOINT",
-            "https://logs.example/ingest",
-        ),
+        ("OTEL_EXPORTER_OTLP_LOGS_ENDPOINT", "https://logs.example"),
     ]);
+    // Used as-is, with a warning because it has no path.
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(warnings[0].starts_with("OTEL_EXPORTER_OTLP_LOGS_ENDPOINT has no path"));
     assert_eq!(
-        config.otlp_traces_endpoint.as_deref(),
-        Some("https://traces.example/otlp")
-    );
-    // An unusable signal URL leaves the generic endpoint in place.
-    assert_eq!(
-        config.otlp_logs_endpoint.as_deref(),
-        Some("http://collector:4318")
+        config.otlp_traces_endpoint.unwrap().resolve("/v1/traces"),
+        "https://traces.example/custom/?tenant=one"
     );
     assert_eq!(
-        config.otlp_metrics_endpoint.as_deref(),
-        Some("http://collector:4318")
+        config.otlp_logs_endpoint.unwrap().resolve("/v1/logs"),
+        "https://logs.example"
     );
-    assert_eq!(warnings.len(), 1);
-    assert!(warnings[0].contains("OTEL_EXPORTER_OTLP_LOGS_ENDPOINT"));
-    assert!(warnings[0].contains("/v1/logs"));
+    assert_eq!(
+        config.otlp_metrics_endpoint.unwrap().resolve("/v1/metrics"),
+        "http://collector:4318/v1/metrics"
+    );
 }
 
 #[test]
 fn signal_endpoint_alone_enables_only_that_signal() {
-    let (config, _) = read_vars(&[(
-        "OTEL_EXPORTER_OTLP_METRICS_ENDPOINT",
-        "http://m:4318/v1/metrics",
-    )]);
-    assert_eq!(
-        config.otlp_metrics_endpoint.as_deref(),
-        Some("http://m:4318")
-    );
+    let url = "http://[::1]:4318/v1/metrics?tenant=example";
+    let (config, warnings) = read_vars(&[("OTEL_EXPORTER_OTLP_METRICS_ENDPOINT", url)]);
+    assert!(warnings.is_empty());
+    assert_eq!(config.otlp_metrics_endpoint, Some(OtlpEndpoint::full(url)));
     assert_eq!(config.otlp_traces_endpoint, None);
     assert_eq!(config.otlp_logs_endpoint, None);
 }
@@ -223,7 +220,6 @@ fn malformed_generic_endpoints_are_ignored_with_a_warning() {
         "http://collector:0",
         "http://collector:99999",
         "http://collector:43a8",
-        "http://collector/base?token=secret",
         "http://collector/#secret",
         "http://[::1/",
         "http://[]:4318",
@@ -260,33 +256,70 @@ fn valid_generic_endpoints_keep_their_path() {
     ] {
         let (config, warnings) = read_vars(&[("OTEL_EXPORTER_OTLP_ENDPOINT", url)]);
         assert!(warnings.is_empty(), "{url}: {warnings:?}");
-        assert_eq!(config.otlp_traces_endpoint.as_deref(), Some(base), "{url}");
+        assert_eq!(
+            config.otlp_traces_endpoint.unwrap().resolve("/v1/traces"),
+            format!("{base}/v1/traces"),
+            "{url}"
+        );
     }
 }
 
 #[test]
-fn signal_path_is_checked_on_the_path_not_the_whole_url() {
+fn invalid_full_endpoint_falls_back_to_generic_without_echoing_credentials() {
     for url in [
-        "https://example.test/other?next=/v1/traces",
         "https://example.test/other#/v1/traces",
-        "https://example.test/v1/traces?x=1",
         "example.test/v1/traces",
         "https://user:pass@/v1/traces",
         "https:///v1/traces",
+        "http://[123]:4318/",
     ] {
-        let (config, warnings) = read_vars(&[("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", url)]);
-        assert_eq!(config.otlp_traces_endpoint, None, "{url}");
+        let (config, warnings) = read_vars(&[
+            ("OTEL_EXPORTER_OTLP_ENDPOINT", "http://collector/base"),
+            ("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", url),
+        ]);
+        assert_eq!(
+            config.otlp_traces_endpoint,
+            Some(OtlpEndpoint::base("http://collector/base"))
+        );
         assert_eq!(warnings.len(), 1, "{url}");
-        assert!(warnings[0].contains("/v1/traces"), "{}", warnings[0]);
+        assert!(warnings[0].contains("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT"));
         assert!(!warnings[0].contains("pass"), "{}", warnings[0]);
     }
-    let (config, warnings) = read_vars(&[(
-        "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT",
-        "http://[::1]:4318/v1/traces",
-    )]);
-    assert!(warnings.is_empty());
-    assert_eq!(
-        config.otlp_traces_endpoint.as_deref(),
-        Some("http://[::1]:4318")
-    );
+}
+
+#[test]
+fn endpoint_debug_does_not_expose_userinfo_or_query() {
+    let endpoint = OtlpEndpoint::full("https://user:secret@example.test/ingest?token=hidden");
+    let debug = format!("{endpoint:?}");
+    assert!(!debug.contains("secret"));
+    assert!(!debug.contains("hidden"));
+}
+
+#[test]
+fn signal_endpoint_without_a_path_is_used_with_a_warning() {
+    for url in [
+        "http://collector:4318",
+        "http://collector:4318/",
+        "http://collector:4318?tenant=a",
+    ] {
+        let (config, warnings) = read_vars(&[("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", url)]);
+        assert_eq!(
+            config.otlp_traces_endpoint,
+            Some(OtlpEndpoint::full(url)),
+            "{url}"
+        );
+        assert_eq!(warnings.len(), 1, "{url}: {warnings:?}");
+        assert!(warnings[0].contains("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT has no path"));
+        assert!(
+            !warnings[0].contains("collector:4318"),
+            "{url}: echoed the URL"
+        );
+    }
+    for url in [
+        "http://collector:4318/v1/traces",
+        "http://collector:4318/x?a=/",
+    ] {
+        let (_, warnings) = read_vars(&[("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", url)]);
+        assert!(warnings.is_empty(), "{url}: {warnings:?}");
+    }
 }
