@@ -46,6 +46,11 @@ prost = "0.14"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "io-util"] }
 toml = "0.8"
 
+# Public API only: runs without the `_bench` feature.
+[[bench]]
+name = "production_path"
+harness = false
+
 [[bench]]
 name = "exporter_throughput"
 harness = false

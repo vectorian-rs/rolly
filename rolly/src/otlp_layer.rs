@@ -153,6 +153,28 @@ impl Visit for FieldCollector {
     }
 }
 
+/// Reads only an explicit `trace_id` field, so a span whose trace will not
+/// be exported costs no attribute copies.
+#[derive(Default)]
+struct TraceIdField(Option<[u8; 16]>);
+
+impl Visit for TraceIdField {
+    fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+        if field.name() == fields::TRACE_ID {
+            let value = format!("{value:?}");
+            self.record_str(field, value.trim_matches('"'));
+        }
+    }
+
+    fn record_str(&mut self, field: &Field, value: &str) {
+        if field.name() == fields::TRACE_ID {
+            self.0 = hex_to_bytes_16(value)
+                .ok()
+                .filter(|bytes| *bytes != [0; 16]);
+        }
+    }
+}
+
 // --- Helpers ---
 
 pub(crate) fn hex_to_bytes_16(s: &str) -> Result<[u8; 16], ()> {
@@ -309,9 +331,6 @@ where
     fn on_new_span(&self, attrs: &Attributes<'_>, id: &Id, ctx: Context<'_, S>) {
         let span = ctx.span(id).expect("span not found");
 
-        let mut visitor = FieldCollector::new();
-        attrs.record(&mut visitor);
-
         let parent_fields = match span.parent() {
             Some(parent) => {
                 let extensions = parent.extensions();
@@ -329,10 +348,14 @@ where
         // 1. Inherit from parent span (child spans always share the parent's trace)
         // 2. Use explicit trace_id attribute from span fields
         // 3. Generate a new random trace ID for root spans
-        let trace_id = parent_fields
-            .map(|(trace_id, _, _)| trace_id)
-            .or(visitor.trace_id)
-            .or_else(|| random_trace_id(self.fill_id));
+        let trace_id = match parent_fields {
+            Some((trace_id, _, _)) => Some(trace_id),
+            None => {
+                let mut explicit = TraceIdField::default();
+                attrs.record(&mut explicit);
+                explicit.0.or_else(|| random_trace_id(self.fill_id))
+            }
+        };
         let (Some(trace_id), Some(span_id)) = (trace_id, random_span_id(self.fill_id)) else {
             self.untraced(&span);
             static WARNED: std::sync::atomic::AtomicBool =
@@ -353,20 +376,34 @@ where
             None => should_sample(trace_id, self.sampling_rate),
         };
 
-        let mut ext = span.extensions_mut();
-        ext.insert(SpanTiming {
-            start_nanos: now_nanos(),
-        });
-        ext.insert(SpanFields {
-            attrs: visitor.attrs,
+        let mut fields = SpanFields {
+            attrs: Vec::new(),
             trace_id,
             span_id,
             parent_span_id,
             sampled,
-            span_kind: visitor.span_kind.unwrap_or(SpanKind::Internal),
-            status_code: visitor.status_code.unwrap_or(StatusCode::Unset),
-            status_message: visitor.status_message,
+            span_kind: SpanKind::Internal,
+            status_code: StatusCode::Unset,
+            status_message: None,
+        };
+        // A span whose trace is not exported keeps only its trace context,
+        // which its children, logs and metric exemplars read.
+        if !(self.export_traces && sampled) {
+            span.extensions_mut().insert(fields);
+            return;
+        }
+        let mut visitor = FieldCollector::new();
+        attrs.record(&mut visitor);
+        fields.attrs = visitor.attrs;
+        fields.span_kind = visitor.span_kind.unwrap_or(SpanKind::Internal);
+        fields.status_code = visitor.status_code.unwrap_or(StatusCode::Unset);
+        fields.status_message = visitor.status_message;
+
+        let mut ext = span.extensions_mut();
+        ext.insert(SpanTiming {
+            start_nanos: now_nanos(),
         });
+        ext.insert(fields);
         ext.insert(SpanEvents {
             events: Vec::new(),
             dropped: 0,
@@ -374,9 +411,12 @@ where
     }
 
     fn on_record(&self, id: &Id, values: &Record<'_>, ctx: Context<'_, S>) {
+        if !self.export_traces {
+            return;
+        }
         let span = ctx.span(id).expect("span not found");
         let mut ext = span.extensions_mut();
-        if let Some(fields) = ext.get_mut::<SpanFields>() {
+        if let Some(fields) = ext.get_mut::<SpanFields>().filter(|fields| fields.sampled) {
             let mut visitor = FieldCollector::new();
             values.record(&mut visitor);
             // Replace existing attributes by key, append new ones.
@@ -494,7 +534,8 @@ where
         }
 
         let span = ctx.span(&id).expect("span not found");
-        let ext = span.extensions();
+        // The span is closing: move its data out instead of copying it.
+        let mut ext = span.extensions_mut();
 
         let (
             start_nanos,
@@ -507,35 +548,29 @@ where
             events,
             dropped_events_count,
         ) = {
-            let timing = match ext.get::<SpanTiming>() {
-                Some(t) => t,
-                None => return,
-            };
-            let fields = match ext.get::<SpanFields>() {
-                Some(f) => f,
-                None => return,
-            };
-
-            if !fields.sampled {
+            // Only spans whose trace is exported have timing.
+            let Some(start_nanos) = ext.get_mut::<SpanTiming>().map(|t| t.start_nanos) else {
                 return;
-            }
+            };
+            let (events, dropped_events_count) = ext
+                .get_mut::<SpanEvents>()
+                .map(|e| (std::mem::take(&mut e.events), e.dropped))
+                .unwrap_or_default();
+            let Some(fields) = ext.get_mut::<SpanFields>() else {
+                return;
+            };
 
             let status = match fields.status_code {
                 StatusCode::Unset => None,
                 code => Some(SpanStatus {
-                    message: fields.status_message.clone().unwrap_or_default(),
+                    message: fields.status_message.take().unwrap_or_default(),
                     code,
                 }),
             };
 
-            let (events, dropped_events_count) = ext
-                .get::<SpanEvents>()
-                .map(|e| (e.events.clone(), e.dropped))
-                .unwrap_or_default();
-
             (
-                timing.start_nanos,
-                fields.attrs.clone(),
+                start_nanos,
+                std::mem::take(&mut fields.attrs),
                 fields.trace_id,
                 fields.span_id,
                 fields.parent_span_id,
@@ -546,6 +581,7 @@ where
             )
         };
 
+        drop(ext);
         let end_nanos = now_nanos();
 
         let span_data = SpanData {
