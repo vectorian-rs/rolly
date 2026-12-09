@@ -20,7 +20,14 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo check --workspace --all-targets
       # The exporter builds without the frontend; core has no logging or tracing.
-      - run: cargo check -p rolly-tokio --no-default-features
+      - run: cargo check --locked -p rolly-tokio --no-default-features
+      - name: transport-only build has no tracing frontend
+        run: |
+          deps=$(cargo tree --locked -p rolly-tokio --no-default-features -e normal --prefix none)
+          if grep -E '^(rolly-tracing|tracing-subscriber) ' <<<"$deps"; then
+            echo "rolly-tokio without default features must not pull in a tracing frontend"
+            exit 1
+          fi
       - name: rolly has no logging or tracing dependency
         run: |
           deps=$(cargo tree -p rolly -e normal --prefix none)

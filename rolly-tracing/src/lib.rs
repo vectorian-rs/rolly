@@ -6,7 +6,7 @@
 //! current span. `rolly_tokio::init` builds and installs it for you; use this
 //! crate directly to compose rolly's layer with your own subscriber.
 //!
-//! This is the only rolly crate that depends on `tracing`.
+//! The core does not depend on this crate or on `tracing`.
 
 mod config;
 mod exemplars;
