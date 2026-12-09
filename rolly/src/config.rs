@@ -208,8 +208,9 @@ impl Default for LayerConfig {
 #[non_exhaustive]
 pub struct ExporterLimits {
     /// Longest time starting the exporter waits for every configured
-    /// endpoint to pass its checks (DNS, TCP, TLS, and an empty OTLP export
-    /// answered with 2xx), retrying transient failures. Defaults to 10
+    /// endpoint to pass its checks (a connection, TLS for `https`, and an
+    /// empty OTLP export answered with HTTP 200), retrying transient
+    /// failures. Defaults to 10
     /// seconds.
     pub startup_timeout: Duration,
     /// Memory for traces, logs and caller-supplied metrics, covering queued

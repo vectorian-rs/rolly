@@ -60,9 +60,9 @@ impl From<StartError> for InitError {
 /// global tracing subscriber. The single way to set up rolly's telemetry.
 ///
 /// Before anything is installed, each configured signal's endpoint must
-/// resolve, accept a TCP connection, complete TLS for `https`, and answer an
-/// empty OTLP export with 2xx, sent with the configured headers and
-/// compression. Transient failures are retried until
+/// accept a connection, complete TLS for `https`, and answer an empty OTLP
+/// export with HTTP 200, sent with the configured headers and compression.
+/// Transient failures are retried until
 /// [`ExporterLimits::startup_timeout`](rolly::ExporterLimits::startup_timeout).
 /// A signal with no endpoint is not exported and not checked.
 ///
@@ -99,24 +99,23 @@ pub async fn init(config: TelemetryConfig) -> Result<TelemetryGuard, InitError> 
         ));
     }
 
-    let exporter = if export_traces || export_logs || export_metrics {
-        Some(
-            TokioExporter::start_with_limits(
-                ExporterConfig {
-                    traces_url: signal_url(&config.otlp_traces_endpoint, "/v1/traces"),
-                    logs_url: signal_url(&config.otlp_logs_endpoint, "/v1/logs"),
-                    metrics_url: signal_url(&config.otlp_metrics_endpoint, "/v1/metrics"),
-                    backpressure_strategy: config.backpressure_strategy,
-                    headers: config.otlp_headers.clone(),
-                    compression: config.otlp_compression,
-                    ..ExporterConfig::default()
-                },
-                config.limits.clone(),
-            )
-            .await?,
+    let (exporter, root_paths) = if export_traces || export_logs || export_metrics {
+        let (exporter, root_paths) = TokioExporter::start_checked(
+            ExporterConfig {
+                traces_url: signal_url(&config.otlp_traces_endpoint, "/v1/traces"),
+                logs_url: signal_url(&config.otlp_logs_endpoint, "/v1/logs"),
+                metrics_url: signal_url(&config.otlp_metrics_endpoint, "/v1/metrics"),
+                backpressure_strategy: config.backpressure_strategy,
+                headers: config.otlp_headers.clone(),
+                compression: config.otlp_compression,
+                ..ExporterConfig::default()
+            },
+            config.limits.clone(),
         )
+        .await?;
+        (Some(exporter), Some(root_paths))
     } else {
-        None
+        (None, None)
     };
 
     let sink: Arc<dyn TelemetrySink> = match &exporter {
@@ -138,6 +137,10 @@ pub async fn init(config: TelemetryConfig) -> Result<TelemetryGuard, InitError> 
     let layer = rolly::build_layer(&layer_config, sink.clone());
 
     tracing_subscriber::registry().with(layer).try_init()?;
+    // Only now can a subscriber see the exporter's startup warnings.
+    if let Some(root_paths) = root_paths {
+        root_paths.warn();
+    }
 
     let (service_name, service_version, environment) = layer_config.resource_identity();
     tracing::info!(
