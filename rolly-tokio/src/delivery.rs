@@ -7,6 +7,8 @@ use reqwest::header::{HeaderMap, HeaderName, HeaderValue, CONTENT_ENCODING, RETR
 use reqwest::StatusCode;
 use rolly::{Compression, OtlpHeaders};
 use tokio::time::{sleep, timeout_at, Instant};
+use tracing::dispatcher::{self, Dispatch};
+use tracing::instrument::WithSubscriber;
 
 use crate::ack::{self, Ack};
 
@@ -136,12 +138,20 @@ pub(crate) fn headers(headers: &OtlpHeaders) -> Result<HeaderMap, &'static str> 
 
 /// An HTTP client that sends `headers` with every request.
 pub(crate) fn client(headers: HeaderMap) -> Result<reqwest::Client, reqwest::Error> {
-    reqwest::Client::builder()
-        .default_headers(headers)
-        .redirect(reqwest::redirect::Policy::none())
-        .retry(reqwest::retry::never())
-        .build()
-        .map_err(reqwest::Error::without_url)
+    dispatcher::with_default(&Dispatch::none(), || {
+        reqwest::Client::builder()
+            .default_headers(headers)
+            .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never())
+            .build()
+            .map_err(reqwest::Error::without_url)
+    })
+}
+
+/// Silence the HTTP stack while polling Rolly-owned work. Reqwest can spawn
+/// detached connection tasks, so the OTLP layer also excludes transport targets.
+pub(crate) async fn without_transport_telemetry<F: std::future::Future>(future: F) -> F::Output {
+    future.with_subscriber(Dispatch::none()).await
 }
 
 /// Gzip `data` on the blocking pool, since a large batch would stall a
@@ -234,8 +244,8 @@ pub(crate) async fn upload(
             }
             sleep(delay).await;
         }
-    })
-    .await;
+    });
+    let result = without_transport_telemetry(result).await;
     let outcome = result.unwrap_or(if answered {
         Outcome::Unconfirmed
     } else {

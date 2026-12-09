@@ -113,8 +113,11 @@ pub(crate) async fn check_all(
             }
         }
     };
-    let (traces, logs, metrics) = tokio::join!(check(0), check(1), check(2));
-    traces.and(logs).and(metrics)
+    delivery::without_transport_telemetry(async {
+        let (traces, logs, metrics) = tokio::join!(check(0), check(1), check(2));
+        traces.and(logs).and(metrics)
+    })
+    .await
 }
 
 async fn check(

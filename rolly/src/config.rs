@@ -20,8 +20,9 @@ pub enum Compression {
     Gzip,
 }
 
-/// Default for [`TelemetryConfig::otlp_filter`] and [`LayerConfig::otlp_filter`].
-const DEFAULT_OTLP_FILTER: &str = "info";
+/// Severity threshold for OTLP log records (`INFO` by default in Rolly configs).
+/// Use `OFF` to disable log records without disabling spans or stderr output.
+pub use tracing::level_filters::LevelFilter as LogLevel;
 
 /// Configuration for the telemetry stack.
 ///
@@ -90,12 +91,9 @@ pub struct TelemetryConfig {
     pub otlp_headers: OtlpHeaders,
     /// Compression for OTLP request bodies. Defaults to none.
     pub otlp_compression: Compression,
-    /// What is exported over OTLP, in `RUST_LOG` directive syntax: `"info"`
-    /// (the default), `"warn,my_app=debug"`, and so on. Applies to spans and
-    /// events. Spans and events of the HTTP crates the exporter sends with
-    /// (`hyper`, `reqwest`, `rustls` and so on) are never exported, whatever
-    /// this says: exporting them would start a new export after every export.
-    pub otlp_filter: String,
+    /// Minimum severity for OTLP log records. Defaults to [`LogLevel::INFO`].
+    /// Does not affect stderr, traces, or events attached to spans.
+    pub otlp_log_level: LogLevel,
     /// Startup checks, memory budgets, export deadline and the opt-in disk
     /// spool.
     pub limits: ExporterLimits,
@@ -118,7 +116,7 @@ impl Default for TelemetryConfig {
             resource_attributes: Vec::new(),
             otlp_headers: OtlpHeaders::new(),
             otlp_compression: Compression::None,
-            otlp_filter: DEFAULT_OTLP_FILTER.to_string(),
+            otlp_log_level: LogLevel::INFO,
             limits: ExporterLimits::default(),
         }
     }
@@ -155,13 +153,9 @@ pub struct LayerConfig {
     /// Probabilistic trace sampling rate (0.0–1.0). Defaults to 1.0.
     /// Does not affect OTLP log export.
     pub sampling_rate: f64,
-    /// What is exported over OTLP, in `RUST_LOG` directive syntax: `"info"`
-    /// (the default), `"warn,my_app=debug"`, and so on. Applies to spans and
-    /// events. Invalid directives are skipped; check them first with
-    /// [`crate::validate_otlp_filter`]. Spans and events of the HTTP crates the exporter sends with
-    /// (`hyper`, `reqwest`, `rustls` and so on) are never exported, whatever
-    /// this says: exporting them would start a new export after every export.
-    pub otlp_filter: String,
+    /// Minimum severity for OTLP log records. Defaults to [`LogLevel::INFO`].
+    /// Does not affect stderr, traces, or events attached to spans.
+    pub otlp_log_level: LogLevel,
     /// Instrumentation scope name in exported OTLP data.
     pub scope_name: String,
     /// Instrumentation scope version.
@@ -193,7 +187,7 @@ impl Default for LayerConfig {
             environment: constants::defaults::ENVIRONMENT.to_string(),
             resource_attributes: Vec::new(),
             sampling_rate: 1.0,
-            otlp_filter: DEFAULT_OTLP_FILTER.to_string(),
+            otlp_log_level: LogLevel::INFO,
             scope_name: constants::scope::DEFAULT_NAME.to_string(),
             scope_version: constants::scope::DEFAULT_VERSION.to_string(),
         }

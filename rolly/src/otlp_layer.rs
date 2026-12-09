@@ -3,6 +3,7 @@ use std::time::SystemTime;
 use tracing::field::{Field, Visit};
 use tracing::span::{Attributes, Id, Record};
 use tracing::Subscriber;
+use tracing_log::NormalizeEvent;
 use tracing_subscriber::layer::Context;
 use tracing_subscriber::registry::LookupSpan;
 use tracing_subscriber::Layer;
@@ -257,6 +258,7 @@ pub struct OtlpLayer {
     scope_version: String,
     export_traces: bool,
     export_logs: bool,
+    log_level: crate::LogLevel,
     /// Sampling rate: 1.0 = all, 0.0 = none. Deterministic based on trace_id.
     sampling_rate: f64,
     fill_id: fn(&mut [u8]) -> Option<()>,
@@ -277,9 +279,15 @@ impl OtlpLayer {
             scope_version: config.scope_version.to_string(),
             export_traces: config.export_traces,
             export_logs: config.export_logs,
+            log_level: crate::LogLevel::INFO,
             sampling_rate: config.sampling_rate,
             fill_id: random_bytes,
         }
+    }
+
+    pub(crate) fn with_log_level(mut self, log_level: crate::LogLevel) -> Self {
+        self.log_level = log_level;
+        self
     }
 }
 
@@ -388,12 +396,17 @@ where
     }
 
     fn on_event(&self, event: &tracing::Event<'_>, ctx: Context<'_, S>) {
-        if !self.export_logs && !self.export_traces {
+        let metadata = event.metadata();
+        let need_log = self.export_logs && *metadata.level() <= self.log_level;
+        if !need_log && !self.export_traces {
             return;
         }
-
-        let mut visitor = FieldCollector::new();
-        event.record(&mut visitor);
+        // LogTracer uses a generic callsite; the original target is stored
+        // on the event. Apply the same exclusion to native and bridged events.
+        let original = event.normalized_metadata();
+        if crate::subscriber::excluded_otlp_target(original.as_ref().unwrap_or(metadata).target()) {
+            return;
+        }
 
         // Resolve parent span for trace context:
         // - Explicit parent (event!(parent: &span, ...)) → use that span
@@ -417,10 +430,12 @@ where
             .unwrap_or(([0u8; 16], [0u8; 8], true));
 
         let need_span_event = self.export_traces && sampled && parent_span.is_some();
-        if !self.export_logs && !need_span_event {
+        if !need_log && !need_span_event {
             return;
         }
 
+        let mut visitor = FieldCollector::new();
+        event.record(&mut visitor);
         let time = now_nanos();
         let event_name = visitor
             .message
@@ -429,7 +444,7 @@ where
 
         // When both exports are enabled, clone attrs for span event; move into log.
         // When only one is enabled, no cloning needed.
-        let span_event_attrs = if need_span_event && self.export_logs {
+        let span_event_attrs = if need_span_event && need_log {
             Some(visitor.attrs.clone())
         } else if need_span_event {
             Some(std::mem::take(&mut visitor.attrs))
@@ -454,7 +469,7 @@ where
             }
         }
 
-        if self.export_logs {
+        if need_log {
             let severity = level_to_severity(event.metadata().level());
             let log = LogData {
                 time_unix_nano: time,

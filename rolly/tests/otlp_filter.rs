@@ -1,4 +1,4 @@
-//! `LayerConfig::otlp_filter` decides what is exported, and the exporter's
+//! `LayerConfig::otlp_log_level` controls log records, and the exporter's
 //! own HTTP crates are never exported.
 
 use std::sync::{Arc, Mutex};
@@ -7,7 +7,7 @@ use opentelemetry_proto::tonic::collector::logs::v1::ExportLogsServiceRequest;
 use opentelemetry_proto::tonic::collector::trace::v1::ExportTraceServiceRequest;
 use opentelemetry_proto::tonic::common::v1::any_value::Value;
 use prost::Message;
-use rolly::{build_layer, LayerConfig, TelemetrySink};
+use rolly::{build_layer, LayerConfig, LogLevel, TelemetrySink};
 use tracing_subscriber::layer::SubscriberExt;
 
 #[derive(Default)]
@@ -35,6 +35,7 @@ struct Span {
     trace_id: Vec<u8>,
     parent_span_id: Vec<u8>,
     span_id: Vec<u8>,
+    events: Vec<String>,
 }
 
 impl Captured {
@@ -74,6 +75,7 @@ impl Captured {
                     trace_id: span.trace_id.clone(),
                     parent_span_id: span.parent_span_id.clone(),
                     span_id: span.span_id.clone(),
+                    events: span.events.iter().map(|event| event.name.clone()).collect(),
                 });
             }
         }
@@ -81,11 +83,11 @@ impl Captured {
     }
 }
 
-fn capture(filter: Option<&str>, emit: impl FnOnce()) -> Arc<Captured> {
+fn capture(filter: Option<LogLevel>, emit: impl FnOnce()) -> Arc<Captured> {
     let sink = Arc::new(Captured::default());
     let mut config = LayerConfig::default();
     if let Some(filter) = filter {
-        config.otlp_filter = filter.into();
+        config.otlp_log_level = filter;
     }
     let subscriber = tracing_subscriber::registry().with(build_layer(&config, sink.clone()));
     tracing::subscriber::with_default(subscriber, emit);
@@ -104,19 +106,29 @@ fn info_and_above_are_exported_by_default() {
 }
 
 #[test]
-fn directives_select_levels_per_target() {
-    let sink = capture(Some("warn,my_app=debug"), || {
-        tracing::info!("hidden info");
-        tracing::warn!("visible warn");
-        tracing::debug!(target: "my_app::db", "visible app debug");
-        tracing::trace!(target: "my_app::db", "hidden app trace");
-    });
-    assert_eq!(sink.log_bodies(), ["visible warn", "visible app debug"]);
+fn log_threshold_does_not_change_traces_or_span_events() {
+    for level in [LogLevel::OFF, LogLevel::INFO, LogLevel::TRACE] {
+        let sink = capture(Some(level), || {
+            tracing::debug_span!("app span").in_scope(|| {
+                tracing::trace!("app event");
+                tracing::error!(target: "reqwest::connect", "hidden transport event");
+            });
+        });
+        let spans = sink.spans();
+        assert_eq!(spans.len(), 1);
+        assert_eq!(spans[0].name, "app span");
+        assert_eq!(spans[0].events, ["app event"]);
+        if level == LogLevel::TRACE {
+            assert_eq!(sink.log_bodies(), ["app event"]);
+        } else {
+            assert!(sink.log_bodies().is_empty());
+        }
+    }
 }
 
 #[test]
 fn exporter_crates_are_never_exported() {
-    let sink = capture(Some("trace"), || {
+    let sink = capture(Some(LogLevel::TRACE), || {
         tracing::error!(target: "hyper_util::client::legacy", "hidden hyper_util");
         tracing::error!(target: "reqwest::connect", "hidden reqwest");
         tracing::error!(target: "rustls", "hidden rustls");
@@ -136,7 +148,7 @@ fn exporter_crates_are_never_exported() {
 fn spans_under_a_filtered_span_stay_in_its_trace() {
     let sink = capture(None, || {
         tracing::info_span!("outer").in_scope(|| {
-            tracing::debug_span!("hidden middle").in_scope(|| {
+            tracing::debug_span!(target: "hyper", "hidden middle").in_scope(|| {
                 tracing::info_span!("inner").in_scope(|| {});
             });
         });
@@ -150,10 +162,4 @@ fn spans_under_a_filtered_span_stay_in_its_trace() {
         inner.parent_span_id, outer.span_id,
         "inner's parent is outer"
     );
-}
-
-#[test]
-fn invalid_directives_are_reported() {
-    assert!(rolly::validate_otlp_filter("info,my_app=debug").is_ok());
-    assert!(rolly::validate_otlp_filter("my_app=loud").is_err());
 }

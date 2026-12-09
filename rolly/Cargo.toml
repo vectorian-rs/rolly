@@ -24,6 +24,7 @@ crc32c = "0.6.9"
 rand = "0.9"
 url = "2.5"
 tracing = "0.1"
+tracing-log = { version = "0.2", default-features = false, features = ["std", "log-tracer"] }
 tracing-subscriber.workspace = true
 
 [target.'cfg(unix)'.dependencies]
