@@ -31,7 +31,41 @@ pub(super) struct Worker {
     ready: [bool; 3],
     /// The disk spool, if one is configured and open.
     disk: Option<Disk>,
+    health: Health,
     warned_full: bool,
+}
+
+/// Whether each endpoint looks down, kept with or without a disk spool so
+/// that each change is reported once on stderr.
+#[derive(Default)]
+struct Health {
+    /// When an export first found the endpoint unavailable.
+    down_since: [Option<Instant>; SIGNALS.len()],
+}
+
+impl Health {
+    /// Record what a finished job learned about `endpoint`. Returns the line
+    /// to print if the endpoint went down or came back.
+    fn observe(&mut self, endpoint: usize, collector: &Collector, now: Instant) -> Option<String> {
+        let name = SIGNALS[endpoint].directory_name();
+        let since = &mut self.down_since[endpoint];
+        match (collector, *since) {
+            (Collector::Down(_), None) => {
+                *since = Some(now);
+                Some(format!(
+                    "rolly-tokio: {name} endpoint is down; reporting again when it accepts an export"
+                ))
+            }
+            (Collector::Answered, Some(down_at)) => {
+                *since = None;
+                let outage = now.saturating_duration_since(down_at).as_secs_f64();
+                Some(format!(
+                    "rolly-tokio: {name} endpoint is back: accepted an export after {outage:.1}s down"
+                ))
+            }
+            _ => None,
+        }
+    }
 }
 
 struct Disk {
@@ -191,6 +225,7 @@ impl Worker {
             ready: [false; 3],
             warned_full: false,
             disk: None,
+            health: Health::default(),
         }
     }
 
@@ -281,6 +316,14 @@ impl Worker {
                 (error.id(), None)
             }
         };
+        if let Some(report) = &report {
+            let change = self
+                .health
+                .observe(report.signal, &report.collector, Instant::now());
+            if let Some(line) = change {
+                eprintln!("{line}");
+            }
+        }
         if let Some(disk) = &mut self.disk {
             disk.finished(id, report);
         }
@@ -509,3 +552,6 @@ async fn replay(
         replay_limit: split.then_some(len / 2),
     }
 }
+
+#[cfg(test)]
+mod tests;

@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 - `rolly_tokio::init(config).await` is the one way to set up telemetry: it checks every configured endpoint, starts the exporter and installs the global subscriber, and returns `Result<TelemetryGuard, InitError>`. Each endpoint must resolve, accept a TCP connection, complete TLS for `https`, and answer an empty OTLP export with 2xx, sent with the configured headers and compression. Network failures and HTTP 429, 502, 503 and 504 are retried until `ExporterLimits::startup_timeout` (default 10 seconds); other statuses fail at once. `StartError::Unreachable` holds an `EndpointError` that names the signal and the failed `EndpointCheck`, never the URL.
+- The Tokio exporter prints one stderr line when a signal's endpoint goes down (no connection, no answer, or HTTP 429, 502, 503 or 504) and one when it accepts an export again, with the outage length. Works with or without the disk spool.
 - `TelemetryConfig::limits` sets the startup timeout, memory budgets, export and shutdown deadlines, and disk spool for `init`.
 - `rolly-tokio/examples/config_from_env.rs` and a README section show how to build a `TelemetryConfig` from the standard `OTEL_*` variables in application code.
 - `InstrumentOptions` and the registry's `counter_with_options`, `gauge_with_options`, and `histogram_with_options` methods support setting the OTLP unit and cardinality limit together.

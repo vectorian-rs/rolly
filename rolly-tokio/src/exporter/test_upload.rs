@@ -1,4 +1,4 @@
-use super::test_support::test_config;
+use super::test_support::{child_stderr, test_config};
 use super::*;
 
 #[test]
@@ -566,4 +566,45 @@ async fn invalid_headers_fail_start_without_echoing_values() {
         panic!("expected InvalidConfig");
     };
     assert!(!error.to_string().contains("secret"), "{error}");
+}
+
+/// Without a disk spool too, the first export that finds an endpoint down
+/// and the first one it accepts afterwards each print one line.
+#[tokio::test]
+async fn endpoint_outages_are_reported_when_they_start_and_end() {
+    if let Some(stderr) = child_stderr(
+        module_path!(),
+        "endpoint_outages_are_reported_when_they_start_and_end",
+    ) {
+        let down =
+            "rolly-tokio: traces endpoint is down; reporting again when it accepts an export";
+        let back = "rolly-tokio: traces endpoint is back: accepted an export after ";
+        assert_eq!(stderr.matches(down).count(), 1, "{stderr}");
+        assert_eq!(stderr.matches(back).count(), 1, "{stderr}");
+        assert!(stderr.find(down) < stderr.find(back), "{stderr}");
+        return;
+    }
+
+    use crate::test_http::collector;
+    use std::sync::atomic::Ordering;
+
+    let collector = collector("503 Service Unavailable").await;
+    let mut config = test_config(Some(format!("{}/v1/traces", collector.base)), None);
+    config.batch_size = 1;
+    let mut limits = ExporterLimits::default();
+    limits.export_timeout = Duration::from_millis(300);
+    let exporter = Exporter::start_unchecked(config, limits).unwrap();
+
+    // Two failed exports: one outage, reported once.
+    exporter.send_traces(vec![1; 4]);
+    exporter.flush().await;
+    exporter.send_traces(vec![2; 4]);
+    exporter.flush().await;
+    // Two accepted exports: one recovery, reported once.
+    collector.up.store(true, Ordering::SeqCst);
+    exporter.send_traces(vec![3; 4]);
+    exporter.flush().await;
+    exporter.send_traces(vec![4; 4]);
+    exporter.flush().await;
+    exporter.shutdown().await;
 }

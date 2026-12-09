@@ -324,6 +324,15 @@ Each upload has a 10-second deadline covering compression, retries, server-direc
 
 An HTTP 200 is read as an OTLP acknowledgment. Partial rejections and warnings are reported but not retried, and a malformed, truncated or oversized acknowledgment is reported as unconfirmed delivery rather than success. Reports go to stderr without URLs, credentials or collector-provided text. Set custom budgets or deadline via `TelemetryConfig::limits`, `TokioExporter::start_with_limits`, or `MetricsConfig::limits`.
 
+**Collector outages:** each endpoint (traces, logs, metrics) is tracked on its own, with or without the disk buffer. The first export that finds it unavailable (no connection, no answer in time, or HTTP 429, 502, 503 or 504) prints one line, and the first export it accepts afterwards prints another with the outage length:
+
+```text
+rolly-tokio: traces endpoint is down; reporting again when it accepts an export
+rolly-tokio: traces endpoint is back: accepted an export after 42.3s down
+```
+
+Failures in between print only their per-export lines. Other failures, such as HTTP 401 or 500, neither start nor end an outage.
+
 **Shutdown:** `ExporterLimits::shutdown_timeout` defaults to **5 seconds** for the whole shutdown, independent of upload queue depth. Inside Tokio, `Drop` only schedules a best-effort drain. Call and await `shutdown()` before stopping the runtime. Under Kubernetes’ default 30-second termination grace period, a 5-second drain leaves 25 seconds for the rest of the application’s shutdown if started promptly. At expiry the exporter cancels unfinished network work and counts abandoned live payloads as drops. Previously spooled data stays available for replay; blocking disk operations already in progress may still finish. A timed-out upload may already have reached the receiver.
 
 ### Tokio disk buffer (opt-in)
