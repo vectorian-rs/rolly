@@ -132,3 +132,21 @@ fn long_values_are_cut_at_a_character_boundary() {
     assert_eq!(span.events[0].name, "a lon");
     assert_eq!(string(&span.events[0].attributes[0].value), "log a");
 }
+
+#[test]
+fn debug_formatting_stops_at_the_limit() {
+    // Writes until the formatter refuses: unbounded formatting never ends.
+    struct Endless;
+    impl std::fmt::Debug for Endless {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            loop {
+                f.write_str("xé")?;
+            }
+        }
+    }
+    assert_eq!(debug_string(&Endless, 4), "xéx");
+    // Quotes come off complete strings, and the opening one off cut strings.
+    assert_eq!(debug_string(&"server", 16), "server");
+    assert_eq!(debug_string(&"server", 3), "ser");
+    assert_eq!(debug_string(&42, 16), "42");
+}

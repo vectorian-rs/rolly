@@ -4,7 +4,7 @@ mod worker;
 pub use self::stats::{EndpointStats, ExporterStats};
 
 use std::fmt;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -13,7 +13,7 @@ use rolly::spool::Signal;
 use tokio::sync::{mpsc, oneshot, watch, Notify};
 use tokio::time::Instant;
 
-use crate::buffer::{lock, Buffer, PAYLOAD_OVERHEAD};
+use crate::buffer::{lock, Buffer, Rejected, PAYLOAD_OVERHEAD};
 use crate::delivery;
 pub use rolly::BackpressureStrategy;
 use rolly::{Compression, ExporterLimits, OtlpEndpoint, OtlpHeaders};
@@ -116,23 +116,42 @@ struct Shared {
     snapshots: SnapshotSlot,
     /// Wakes the worker when a full batch or a snapshot is ready.
     wake: Notify,
-    /// Set when the buffer drops payloads. The worker prints the warning:
-    /// writing to stderr could block the producer.
-    full: AtomicBool,
-    /// Set when a payload larger than a request may be is dropped. The
-    /// worker prints the warning.
-    oversized: AtomicBool,
+    /// Why producers have dropped telemetry, as [`Drops`] bits. The worker
+    /// prints one warning per reason: writing to stderr could block the
+    /// producer.
+    drops: AtomicU8,
     stats: stats::Stats,
     shutdown_timeout: Duration,
     shutdown: watch::Sender<Option<Instant>>,
     stopped: watch::Receiver<()>,
 }
 
+/// Reasons producers drop telemetry, as bits of [`Shared::drops`].
+pub(super) struct Drops;
+
+impl Drops {
+    const FULL: u8 = 1;
+    const TOO_LARGE: u8 = 2;
+    const SNAPSHOT_TOO_LARGE: u8 = 4;
+    pub(super) const MESSAGES: [(u8, &str); 3] = [
+        (
+            Self::FULL,
+            "Export buffer full; dropping the oldest queued telemetry",
+        ),
+        (
+            Self::TOO_LARGE,
+            "Dropping telemetry too large to send: over ExporterLimits::max_request_bytes or half of max_buffered_bytes",
+        ),
+        (
+            Self::SNAPSHOT_TOO_LARGE,
+            "Dropping oversized metrics snapshot; raise ExporterLimits::max_metrics_snapshot_bytes or max_request_bytes",
+        ),
+    ];
+}
+
 struct SnapshotSlot {
     limit: usize,
     state: Mutex<SnapshotState>,
-    /// Set when a snapshot over `limit` is dropped. The worker warns.
-    oversized: AtomicBool,
 }
 
 #[derive(Default)]
@@ -259,11 +278,9 @@ impl Prepared {
                     .max_metrics_snapshot_bytes
                     .min(limits.max_request_bytes),
                 state: Mutex::default(),
-                oversized: AtomicBool::new(false),
             },
             wake: Notify::new(),
-            full: AtomicBool::new(false),
-            oversized: AtomicBool::new(false),
+            drops: AtomicU8::new(0),
             stats: stats::Stats::default(),
             shutdown_timeout: limits.shutdown_timeout,
             shutdown,
@@ -277,7 +294,6 @@ impl Prepared {
             shared.clone(),
             config.max_concurrent_exports.max(1),
             limits.export_timeout,
-            limits.max_request_bytes,
         );
         let mut deadline_rx = shutdown_rx.clone();
         tokio::spawn(async move {
@@ -299,7 +315,7 @@ impl Prepared {
             tokio::select! {
                 biased;
                 _ = deadline => tracing::warn!(target: crate::DIAGNOSTICS, "Shutdown deadline expired; discarding unfinished telemetry"),
-                _ = worker.run(rx, shutdown_rx, config.flush_interval, limits.disk) => {},
+                _ = worker.run(rx, shutdown_rx, config.flush_interval, limits.disk, limits.max_request_bytes) => {},
             }
         });
         Exporter {
@@ -455,7 +471,7 @@ impl Exporter {
     pub(crate) fn send_metrics_snapshot(&self, data: Vec<u8>) {
         match &self.transport {
             Transport::Http(_, shared) if shared.enabled[METRICS] => {
-                shared.snapshots.replace(data, &shared.wake);
+                shared.replace_snapshot(data);
             }
             _ => {}
         }
@@ -611,15 +627,29 @@ impl Shared {
         if !self.enabled[signal] {
             return 0;
         }
-        if self.buffer.too_large(data.len()) {
-            self.oversized.store(true, Ordering::Relaxed);
-            return 1;
+        match self.buffer.push(signal, data, &self.wake) {
+            Ok(0) => 0,
+            Ok(evicted) => {
+                self.drops.fetch_or(Drops::FULL, Ordering::Relaxed);
+                evicted
+            }
+            Err(Rejected::TooLarge) => {
+                self.drops.fetch_or(Drops::TOO_LARGE, Ordering::Relaxed);
+                1
+            }
+            // Sent after shutdown: counted, with nothing to warn about.
+            Err(Rejected::Closed) => 1,
         }
-        let dropped = self.buffer.push(signal, data, &self.wake);
-        if dropped > 0 {
-            self.full.store(true, Ordering::Relaxed);
+    }
+
+    fn replace_snapshot(&self, data: Vec<u8>) {
+        if data.len() > self.snapshots.limit {
+            self.drops
+                .fetch_or(Drops::SNAPSHOT_TOO_LARGE, Ordering::Relaxed);
+            rolly::increment_dropped_total();
+            return;
         }
-        dropped
+        self.snapshots.replace(data, &self.wake);
     }
 
     fn take_snapshot(self: &Arc<Self>) -> Option<(Bytes, SnapshotHold)> {
@@ -635,11 +665,6 @@ impl Shared {
 
 impl SnapshotSlot {
     fn replace(&self, data: Vec<u8>, wake: &Notify) {
-        if data.len() > self.limit {
-            self.oversized.store(true, Ordering::Relaxed);
-            rolly::increment_dropped_total();
-            return;
-        }
         // Convert outside the lock; the worker takes it on every loop pass.
         let data = Bytes::from(data.into_boxed_slice());
         let mut state = lock(&self.state);

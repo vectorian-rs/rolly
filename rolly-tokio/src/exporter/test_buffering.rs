@@ -111,11 +111,9 @@ async fn a_panicking_snapshot_upload_releases_the_slot() {
         snapshots: SnapshotSlot {
             limit: 16,
             state: Mutex::default(),
-            oversized: AtomicBool::new(false),
         },
         wake: Notify::new(),
-        full: AtomicBool::new(false),
-        oversized: AtomicBool::new(false),
+        drops: std::sync::atomic::AtomicU8::new(0),
         stats: super::stats::Stats::default(),
         shutdown_timeout: Duration::from_secs(1),
         shutdown: tokio::sync::watch::channel(None).0,
@@ -183,7 +181,6 @@ fn a_full_buffer_never_blocks_producers_on_stderr() {
 async fn requests_stay_within_the_request_limit() {
     use crate::test_http::{accept_request, OK};
     use tokio::io::AsyncWriteExt;
-    use tokio::time::timeout;
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}/v1/traces", listener.local_addr().unwrap());
@@ -209,9 +206,7 @@ async fn requests_stay_within_the_request_limit() {
         async move { exporter.flush().await }
     });
     for _ in 0..2 {
-        let (mut stream, (_, body)) = timeout(Duration::from_secs(5), accept_request(&listener))
-            .await
-            .unwrap();
+        let (mut stream, (_, body)) = accept_request(&listener).await;
         stream.write_all(OK).await.unwrap();
         bodies.push(body);
     }

@@ -68,7 +68,20 @@ impl Drop for Reservation {
 }
 
 fn cost(data: &[u8]) -> usize {
-    data.len() + PAYLOAD_OVERHEAD
+    charge(data.len())
+}
+
+fn charge(len: usize) -> usize {
+    len + PAYLOAD_OVERHEAD
+}
+
+/// Why a payload was not queued.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Rejected {
+    /// Larger than a request may be, or than uploads in flight may use.
+    TooLarge,
+    /// The buffer no longer accepts payloads.
+    Closed,
 }
 
 impl Buffer {
@@ -81,24 +94,23 @@ impl Buffer {
         }
     }
 
-    /// Whether a payload of this size can never be sent: it is larger than
-    /// a request may be, or than uploads in flight may use.
-    pub(crate) fn too_large(&self, len: usize) -> bool {
-        len > self.max_request || len + PAYLOAD_OVERHEAD > self.limit / 2
-    }
-
-    /// Queue a payload and return how many payloads were dropped to make room,
-    /// including this one if it can never fit. `wake` is notified when the
-    /// signal has a full batch.
-    pub(crate) fn push(&self, signal: usize, data: Vec<u8>, wake: &Notify) -> u64 {
-        if self.too_large(data.len()) {
-            return 1;
+    /// Queue a payload and return how many older payloads were dropped to
+    /// make room. `wake` is notified when the signal has a full batch.
+    pub(crate) fn push(
+        &self,
+        signal: usize,
+        data: Vec<u8>,
+        wake: &Notify,
+    ) -> Result<u64, Rejected> {
+        // Too large to send in one request, or to have in flight.
+        if data.len() > self.max_request || charge(data.len()) > self.limit / 2 {
+            return Err(Rejected::TooLarge);
         }
         let data = Bytes::from(data.into_boxed_slice());
         let mut dropped = Vec::new();
         let mut state = lock(&self.state);
         if state.closed {
-            return 1;
+            return Err(Rejected::Closed);
         }
         let seq = state.next_seq;
         state.next_seq += 1;
@@ -122,7 +134,7 @@ impl Buffer {
             wake.notify_one();
         }
         // Evicted payloads are freed here, outside the lock.
-        dropped.len() as u64
+        Ok(dropped.len() as u64)
     }
 
     /// Take the next batch for a signal, limited to `batch_size` payloads, to
@@ -204,8 +216,8 @@ impl Buffer {
     /// Charged bytes queued and in flight.
     #[cfg(test)]
     pub(crate) fn usage(&self) -> (usize, usize) {
-        let state = lock(&self.state);
-        (state.queued.iter().sum(), state.in_flight)
+        let (queued, in_flight) = self.usage_by_signal();
+        (queued.iter().sum(), in_flight)
     }
 
     /// Reject new payloads. Returns a barrier past everything still queued.

@@ -2,57 +2,70 @@ use std::time::Duration;
 
 use tokio::time::Instant;
 
-use super::{Collector, Health, HealthChange};
+use super::super::stats::{HealthChange, Stats};
+use super::Collector;
+
+/// Record a job that learned `collector` about `endpoint`, with no upload.
+fn observe(
+    stats: &Stats,
+    endpoint: usize,
+    collector: &Collector,
+    now: Instant,
+) -> Option<HealthChange> {
+    stats.record(endpoint, None, collector.availability(), now)
+}
 
 #[test]
 fn each_change_is_reported_once_in_both_directions() {
-    let mut health = Health::default();
+    let health = Stats::default();
     let start = Instant::now();
     let logs = 1;
 
     // Answers while up and failures that say nothing about it are quiet.
-    assert_eq!(health.observe(logs, &Collector::Answered, start), None);
-    assert_eq!(health.observe(logs, &Collector::Unknown, start), None);
-    assert_eq!(health.observe(logs, &Collector::Failed(None), start), None);
+    assert_eq!(observe(&health, logs, &Collector::Answered, start), None);
+    assert_eq!(observe(&health, logs, &Collector::Unknown, start), None);
+    assert_eq!(
+        observe(&health, logs, &Collector::Failed(None), start),
+        None
+    );
 
     assert_eq!(
-        health.observe(logs, &Collector::Down(None), start),
+        observe(&health, logs, &Collector::Down(None), start),
         Some(HealthChange::Down)
     );
     // Further failures in the same outage, and failed requests that got a
     // non-transient answer, do not end or repeat it.
     let later = start + Duration::from_millis(1500);
-    assert_eq!(health.observe(logs, &Collector::Down(None), later), None);
-    assert_eq!(health.observe(logs, &Collector::Failed(None), later), None);
-    assert_eq!(health.observe(logs, &Collector::Unknown, later), None);
+    assert_eq!(observe(&health, logs, &Collector::Down(None), later), None);
+    assert_eq!(
+        observe(&health, logs, &Collector::Failed(None), later),
+        None
+    );
+    assert_eq!(observe(&health, logs, &Collector::Unknown, later), None);
 
     let back = start + Duration::from_millis(42_300);
     assert_eq!(
-        health.observe(logs, &Collector::Answered, back),
+        observe(&health, logs, &Collector::Answered, back),
         Some(HealthChange::Back(Duration::from_millis(42_300)))
     );
-    assert_eq!(health.observe(logs, &Collector::Answered, back), None);
+    assert_eq!(observe(&health, logs, &Collector::Answered, back), None);
 }
 
 #[test]
 fn endpoints_are_tracked_separately() {
-    let mut health = Health::default();
+    let health = Stats::default();
     let now = Instant::now();
     let (traces, metrics) = (0, 2);
-    assert!(health
-        .observe(traces, &Collector::Down(None), now)
-        .is_some());
-    assert!(health
-        .observe(metrics, &Collector::Down(None), now)
-        .is_some());
+    assert!(observe(&health, traces, &Collector::Down(None), now).is_some());
+    assert!(observe(&health, metrics, &Collector::Down(None), now).is_some());
     assert_eq!(
-        health.observe(traces, &Collector::Answered, now),
+        observe(&health, traces, &Collector::Answered, now),
         Some(HealthChange::Back(Duration::ZERO))
     );
     // Metrics stay down until their own endpoint answers.
-    assert_eq!(health.observe(metrics, &Collector::Down(None), now), None);
+    assert_eq!(observe(&health, metrics, &Collector::Down(None), now), None);
     assert_eq!(
-        health.observe(metrics, &Collector::Answered, now),
+        observe(&health, metrics, &Collector::Answered, now),
         Some(HealthChange::Back(Duration::ZERO))
     );
 }

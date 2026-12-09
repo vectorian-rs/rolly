@@ -3,10 +3,12 @@
 //! Tokio exporter, and HTTP delivery to a local collector.
 //!
 //! Each iteration is one request: a server span with three child spans,
-//! two events, a counter and a histogram. Scenarios:
+//! two events, a counter and a histogram with exemplars on. Metric export
+//! runs off the request path and is not measured. Scenarios:
 //!
 //! - `no_rolly`: a bare `tracing` registry, the floor.
-//! - `metrics_only`: rolly's layer with trace and log export off.
+//! - `metrics_only`: rolly's layer with trace and log export off, so spans
+//!   only carry the trace context metric exemplars read.
 //! - `sampled_1pct`: 1% of traces exported; events below WARN are not logs.
 //! - `full`: every trace and every INFO event exported.
 //!
@@ -20,9 +22,13 @@ use rolly_tokio::{
     build_layer, Counter, ExporterConfig, ExporterLimits, LayerConfig, LogLevel, MetricsRegistry,
     TokioExporter,
 };
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpStream};
 use tracing_subscriber::layer::SubscriberExt;
+
+#[path = "../tests/common/mod.rs"]
+#[allow(dead_code)]
+mod common;
 
 /// Answer every request with 200 on a kept-alive connection, discarding
 /// the body.
@@ -40,33 +46,10 @@ async fn collector() -> String {
     base
 }
 
+/// Answer each request on a kept-alive connection; the client sends the
+/// next request only after this answer.
 async fn serve(mut stream: TcpStream) {
-    let mut buf = Vec::new();
-    let mut chunk = [0u8; 64 * 1024];
-    loop {
-        // Read until the headers end, then the body by Content-Length.
-        let header_end = loop {
-            if let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-                break end + 4;
-            }
-            match stream.read(&mut chunk).await {
-                Ok(0) | Err(_) => return,
-                Ok(n) => buf.extend_from_slice(&chunk[..n]),
-            }
-        };
-        let headers = String::from_utf8_lossy(&buf[..header_end]).to_ascii_lowercase();
-        let length: usize = headers
-            .lines()
-            .find_map(|line| line.strip_prefix("content-length:"))
-            .and_then(|value| value.trim().parse().ok())
-            .unwrap_or(0);
-        while buf.len() < header_end + length {
-            match stream.read(&mut chunk).await {
-                Ok(0) | Err(_) => return,
-                Ok(n) => buf.extend_from_slice(&chunk[..n]),
-            }
-        }
-        buf.drain(..header_end + length);
+    while common::read_http_request(&mut stream).await.is_some() {
         let reply = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
         if stream.write_all(reply).await.is_err() {
             return;
@@ -141,7 +124,7 @@ fn production_path(c: &mut Criterion) {
         .build()
         .unwrap();
     let base = runtime.block_on(collector());
-    let registry = MetricsRegistry::new();
+    let registry = MetricsRegistry::with_exemplars();
     let requests = registry.counter("requests", "requests handled");
     let latency = registry.histogram("latency", "request latency", &[1.0, 5.0, 25.0, 100.0]);
 
@@ -167,6 +150,7 @@ fn production_path(c: &mut Criterion) {
                 )
             }
         };
+        let dropped_before = rolly_tokio::telemetry_dropped_total();
         let _default = tracing::dispatcher::set_default(&dispatch);
         group.bench_function(scenario.name, |b| {
             b.iter(|| {
@@ -176,6 +160,12 @@ fn production_path(c: &mut Criterion) {
         });
         drop(_default);
         if let Some(exporter) = exporter {
+            // Drops would mean the scenario measured eviction, not the
+            // steady state.
+            let dropped = rolly_tokio::telemetry_dropped_total() - dropped_before;
+            if dropped > 0 {
+                eprintln!("{}: {dropped} payloads dropped", scenario.name);
+            }
             runtime.block_on(exporter.shutdown());
         }
     }

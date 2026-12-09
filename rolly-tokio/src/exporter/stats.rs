@@ -54,22 +54,43 @@ pub struct EndpointStats {
 struct Counters {
     accepted: u64,
     failed: u64,
+    /// When a job first found the endpoint unavailable, in this outage.
     down_since: Option<Instant>,
 }
 
-/// What the worker has learned per endpoint.
+/// What a finished job says about whether its endpoint is available.
+pub(super) enum Availability {
+    /// It looked unavailable, or did not answer.
+    Down,
+    /// It took the data or refused it for good.
+    Answered,
+    /// Nothing either way.
+    Unknown,
+}
+
+/// An endpoint went down, or came back after this long.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum HealthChange {
+    Down,
+    Back(Duration),
+}
+
+/// What the worker has learned per endpoint. The worker writes it; the
+/// application reads it through [`ExporterStats`].
 #[derive(Default)]
 pub(super) struct Stats(Mutex<[Counters; SIGNALS.len()]>);
 
 impl Stats {
     /// Record a finished job: the verdict of its upload, if it made one,
-    /// and whether the endpoint now looks down.
+    /// and what it says about the endpoint. Returns the endpoint's health
+    /// change, if any, so each outage is reported once.
     pub(super) fn record(
         &self,
         endpoint: usize,
         verdict: Option<Verdict>,
-        down_since: Option<Instant>,
-    ) {
+        availability: Availability,
+        now: Instant,
+    ) -> Option<HealthChange> {
         let mut counters = lock(&self.0);
         let counters = &mut counters[endpoint];
         match verdict {
@@ -77,7 +98,17 @@ impl Stats {
             Some(_) => counters.failed += 1,
             None => {}
         }
-        counters.down_since = down_since;
+        match (availability, counters.down_since) {
+            (Availability::Down, None) => {
+                counters.down_since = Some(now);
+                Some(HealthChange::Down)
+            }
+            (Availability::Answered, Some(down_at)) => {
+                counters.down_since = None;
+                Some(HealthChange::Back(now.saturating_duration_since(down_at)))
+            }
+            _ => None,
+        }
     }
 
     /// Combine the counters with the buffer's current usage.
