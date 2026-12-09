@@ -131,16 +131,21 @@ pub(super) struct Drops;
 
 impl Drops {
     const FULL: u8 = 1;
-    const TOO_LARGE: u8 = 2;
-    const SNAPSHOT_TOO_LARGE: u8 = 4;
-    pub(super) const MESSAGES: [(u8, &str); 3] = [
+    const OVER_REQUEST_LIMIT: u8 = 2;
+    const OVER_BUDGET: u8 = 4;
+    const SNAPSHOT_TOO_LARGE: u8 = 8;
+    pub(super) const MESSAGES: [(u8, &str); 4] = [
         (
             Self::FULL,
             "Export buffer full; dropping the oldest queued telemetry",
         ),
         (
-            Self::TOO_LARGE,
-            "Dropping telemetry too large to send: over ExporterLimits::max_request_bytes or half of max_buffered_bytes",
+            Self::OVER_REQUEST_LIMIT,
+            "Dropping telemetry larger than ExporterLimits::max_request_bytes",
+        ),
+        (
+            Self::OVER_BUDGET,
+            "Dropping telemetry larger than half of ExporterLimits::max_buffered_bytes",
         ),
         (
             Self::SNAPSHOT_TOO_LARGE,
@@ -629,24 +634,26 @@ impl Shared {
         }
         match self.buffer.push(signal, data, &self.wake) {
             Ok(0) => 0,
-            Ok(evicted) => {
-                self.drops.fetch_or(Drops::FULL, Ordering::Relaxed);
-                evicted
-            }
-            Err(Rejected::TooLarge) => {
-                self.drops.fetch_or(Drops::TOO_LARGE, Ordering::Relaxed);
-                1
-            }
+            Ok(evicted) => self.dropped(Drops::FULL, evicted),
+            Err(Rejected::OverRequestLimit) => self.dropped(Drops::OVER_REQUEST_LIMIT, 1),
+            Err(Rejected::OverBudget) => self.dropped(Drops::OVER_BUDGET, 1),
             // Sent after shutdown: counted, with nothing to warn about.
             Err(Rejected::Closed) => 1,
         }
     }
 
+    /// Note why `count` payloads were dropped. The first time for a reason,
+    /// wake the worker so its warning is not held back until the next tick.
+    fn dropped(&self, reason: u8, count: u64) -> u64 {
+        if self.drops.fetch_or(reason, Ordering::Relaxed) & reason == 0 {
+            self.wake.notify_one();
+        }
+        count
+    }
+
     fn replace_snapshot(&self, data: Vec<u8>) {
         if data.len() > self.snapshots.limit {
-            self.drops
-                .fetch_or(Drops::SNAPSHOT_TOO_LARGE, Ordering::Relaxed);
-            rolly::increment_dropped_total();
+            rolly::add_dropped_total(self.dropped(Drops::SNAPSHOT_TOO_LARGE, 1));
             return;
         }
         self.snapshots.replace(data, &self.wake);

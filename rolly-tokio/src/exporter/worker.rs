@@ -63,8 +63,10 @@ impl FailureLog {
     }
 
     /// The endpoint answered again: report its next failure at once.
-    fn reset(&mut self, endpoint: usize) {
+    /// Returns the failures not reported so far.
+    fn reset(&mut self, endpoint: usize) -> u64 {
         self.last[endpoint] = None;
+        std::mem::take(&mut self.suppressed[endpoint])
     }
 }
 
@@ -334,6 +336,13 @@ impl Worker {
         }
         self.warn_about_drops();
         if shutdown {
+            for (endpoint, signal) in SIGNALS.iter().enumerate() {
+                let not_reported = self.failures.reset(endpoint);
+                if not_reported > 0 {
+                    tracing::warn!(target: crate::DIAGNOSTICS, signal = signal.directory_name(),
+                        not_reported, "Collector exports failed since the last warning");
+                }
+            }
             // Release the spool directory before acknowledging shutdown.
             self.disk = None;
         }
@@ -363,9 +372,10 @@ impl Worker {
                 Some(HealthChange::Down) => tracing::warn!(target: crate::DIAGNOSTICS,
                     signal, "Collector endpoint is down"),
                 Some(HealthChange::Back(duration)) => {
-                    self.failures.reset(endpoint);
+                    let not_reported = self.failures.reset(endpoint);
                     tracing::info!(target: crate::DIAGNOSTICS,
-                        signal, outage_seconds = duration.as_secs_f64(), "Collector endpoint is back");
+                        signal, outage_seconds = duration.as_secs_f64(), failures_not_reported = not_reported,
+                        "Collector endpoint is back");
                 }
                 None => {}
             }

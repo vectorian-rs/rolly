@@ -76,6 +76,7 @@ fn long_values_are_cut_at_a_character_boundary() {
     let (sink, rx) = mock_sink();
     // 5 bytes: "héllo" would need 6, so "é" (2 bytes) must not be split.
     let layer = OtlpLayer::new(test_config(sink)).with_max_value_bytes(5);
+    // Control fields are parsed whole, whatever the limit.
     let subscriber = tracing_subscriber::registry().with(layer);
     tracing::subscriber::with_default(subscriber, || {
         let span = tracing::info_span!(
@@ -83,7 +84,8 @@ fn long_values_are_cut_at_a_character_boundary() {
             text = "héllo world",
             debug = ?"abcdefgh",
             count = 123456789_u64,
-            otel.status_code = "error",
+            otel.status_code = %"error",
+            otel.kind = %"consumer",
             otel.status_message = "status message",
         );
         let _enter = span.enter();
@@ -123,12 +125,16 @@ fn long_values_are_cut_at_a_character_boundary() {
         attrs,
         [
             ("text", "héll".to_string()),
-            ("debug", "abcde".to_string()),
+            // Cut before its closing quote, so its opening one stays.
+            ("debug", "\"abcd".to_string()),
             // Numbers are not strings and are never cut.
             ("count", "123456789".to_string()),
         ]
     );
-    assert_eq!(span.status.as_ref().unwrap().message, "statu");
+    let status = span.status.as_ref().unwrap();
+    assert_eq!((status.code, status.message.as_str()), (2, "statu"));
+    // SPAN_KIND_CONSUMER.
+    assert_eq!(span.kind, 5);
     assert_eq!(span.events[0].name, "a lon");
     assert_eq!(string(&span.events[0].attributes[0].value), "log a");
 }
@@ -145,8 +151,8 @@ fn debug_formatting_stops_at_the_limit() {
         }
     }
     assert_eq!(debug_string(&Endless, 4), "xéx");
-    // Quotes come off complete strings, and the opening one off cut strings.
+    // Quotes come off complete strings only: a cut value loses nothing.
     assert_eq!(debug_string(&"server", 16), "server");
-    assert_eq!(debug_string(&"server", 3), "ser");
+    assert_eq!(debug_string(&"server", 3), "\"se");
     assert_eq!(debug_string(&42, 16), "42");
 }

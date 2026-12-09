@@ -78,7 +78,7 @@ fn payloads_too_large_for_half_the_budget_are_dropped() {
     let wake = Notify::new();
     assert_eq!(
         buffer.push(0, vec![0; PAYLOAD + 1], &wake),
-        Err(Rejected::TooLarge)
+        Err(Rejected::OverBudget)
     );
     assert_eq!(buffer.push(0, vec![0; PAYLOAD], &wake), Ok(0));
     assert_eq!(buffer.queued_len(0), 1);
@@ -145,9 +145,28 @@ fn a_payload_larger_than_a_request_is_dropped() {
     let wake = Notify::new();
     assert_eq!(
         buffer.push(0, vec![1; PAYLOAD], &wake),
-        Err(Rejected::TooLarge)
+        Err(Rejected::OverRequestLimit)
     );
     assert_eq!(buffer.usage_by_signal(), ([0; 3], 0));
     // A payload exactly at the limit is queued.
     assert_eq!(buffer.push(0, vec![1; PAYLOAD - 1], &wake), Ok(0));
+}
+
+#[tokio::test]
+async fn a_request_worth_of_bytes_is_a_full_batch() {
+    // 512 payloads make a batch, but two already fill a request.
+    let buffer = Arc::new(Buffer::new(64 * COST, 512, 2 * PAYLOAD));
+    let wake = Notify::new();
+    buffer.push(0, vec![1; PAYLOAD], &wake).unwrap();
+    assert!(
+        buffer.take(0, None, false).is_none(),
+        "half a request waits"
+    );
+    buffer.push(0, vec![2; PAYLOAD], &wake).unwrap();
+    // The worker is woken and takes it without waiting for the timer.
+    tokio::time::timeout(std::time::Duration::from_secs(1), wake.notified())
+        .await
+        .expect("woken by a request's worth of bytes");
+    let batch = buffer.take(0, None, false).unwrap();
+    assert_eq!(batch.body, [[1; PAYLOAD], [2; PAYLOAD]].concat());
 }

@@ -83,7 +83,8 @@ fn failures_are_reported_at_once_then_at_most_once_a_minute() {
     // The next report says how many were not reported.
     assert_eq!(log.allow(0, at(61)), Some(2));
     assert_eq!(log.allow(0, at(62)), None);
-    // Once the endpoint answers again, its next failure is news.
-    log.reset(0);
-    assert_eq!(log.allow(0, at(63)), Some(1));
+    // Once the endpoint answers again, the held-back count is handed over
+    // for the recovery event, and its next failure is news.
+    assert_eq!(log.reset(0), 1);
+    assert_eq!(log.allow(0, at(63)), Some(0));
 }

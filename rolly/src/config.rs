@@ -237,8 +237,9 @@ pub struct ExporterLimits {
     /// and one is in flight, with a separate budget from ordinary payloads.
     pub max_metrics_snapshot_bytes: usize,
     /// Largest request body sent to a collector, before compression.
-    /// Batches and disk replays are cut to fit; a single payload or snapshot
-    /// larger than this is dropped and counted, with one warning. Defaults
+    /// Batches and disk replays are cut to fit, except that a single batch
+    /// spooled under a larger limit is replayed whole; a single payload or
+    /// snapshot larger than this is dropped and counted, with one warning. Defaults
     /// to 4 MiB, the default gRPC limit of the OpenTelemetry Collector; set
     /// it to your collector's or vendor's limit. Must be nonzero.
     pub max_request_bytes: usize,

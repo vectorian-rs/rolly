@@ -3,7 +3,8 @@
 //! Tokio exporter, and HTTP delivery to a local collector.
 //!
 //! Each iteration is one request: a server span with three child spans,
-//! two events, a counter and a histogram with exemplars on. Metric export
+//! four events (three DEBUG, one INFO), and a counter and a histogram
+//! recorded inside the server span with exemplars on. Metric export
 //! runs off the request path and is not measured. Scenarios:
 //!
 //! - `no_rolly`: a bare `tracing` registry, the floor.
@@ -19,8 +20,8 @@ use std::time::Duration;
 
 use criterion::{criterion_group, criterion_main, Criterion, Throughput};
 use rolly_tokio::{
-    build_layer, Counter, ExporterConfig, ExporterLimits, LayerConfig, LogLevel, MetricsRegistry,
-    TokioExporter,
+    build_layer, Counter, ExporterConfig, ExporterLimits, Histogram, LayerConfig, LogLevel,
+    MetricsRegistry, TokioExporter,
 };
 use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpStream};
@@ -97,7 +98,7 @@ fn scenarios() -> Vec<Scenario> {
 }
 
 /// One instrumented request.
-fn request(requests: &Counter) {
+fn request(requests: &Counter, latency: &Histogram) {
     let server = tracing::info_span!(
         "GET /api/items",
         otel.kind = "server",
@@ -115,6 +116,7 @@ fn request(requests: &Counter) {
     tracing::info!(items = 25_u64, "request handled");
     server.record("http.response.status_code", 200_u64);
     requests.add(1, &[("route", "/api/items"), ("status", "200")]);
+    latency.observe(3.0, &[("route", "/api/items")]);
 }
 
 fn production_path(c: &mut Criterion) {
@@ -154,8 +156,7 @@ fn production_path(c: &mut Criterion) {
         let _default = tracing::dispatcher::set_default(&dispatch);
         group.bench_function(scenario.name, |b| {
             b.iter(|| {
-                request(&requests);
-                latency.observe(3.0, &[("route", "/api/items")]);
+                request(&requests, &latency);
             })
         });
         drop(_default);

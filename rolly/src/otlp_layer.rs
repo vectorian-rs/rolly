@@ -125,7 +125,12 @@ impl FieldCollector {
 
 impl Visit for FieldCollector {
     fn record_debug(&mut self, field: &Field, value: &dyn fmt::Debug) {
-        let value = debug_string(value, self.max_value);
+        // Control values are parsed, not exported: never cut them short.
+        let max = match field.name() {
+            fields::OTEL_KIND | fields::OTEL_STATUS_CODE => CONTROL_VALUE_BYTES,
+            _ => self.max_value,
+        };
+        let value = debug_string(value, max);
         self.record_field(field, Cow::Owned(value));
     }
 
@@ -150,6 +155,10 @@ impl Visit for FieldCollector {
     }
 }
 
+/// Longest `otel.kind` or `otel.status_code` value read; every valid one
+/// is shorter.
+const CONTROL_VALUE_BYTES: usize = 16;
+
 /// Reads only an explicit `trace_id` field, so a span whose trace will not
 /// be exported costs no attribute copies.
 #[derive(Default)]
@@ -172,9 +181,9 @@ impl Visit for TraceIdField {
     }
 }
 
-/// `value`'s Debug output, without the quotes Debug puts around strings (so
-/// `otel.*` fields work with `%value` and Display wrappers), at most `max`
-/// bytes. Formatting stops once the limit is reached.
+/// `value`'s Debug output, without the quotes Debug puts around a complete
+/// string (so `otel.*` fields work with `%value` and Display wrappers), at
+/// most `max` bytes. Formatting stops once the limit is reached.
 fn debug_string(value: &dyn fmt::Debug, max: usize) -> String {
     struct Bounded {
         out: String,
@@ -199,13 +208,11 @@ fn debug_string(value: &dyn fmt::Debug, max: usize) -> String {
     };
     let complete = fmt::write(&mut bounded, format_args!("{value:?}")).is_ok();
     let mut out = bounded.out;
-    if out.starts_with('"') {
-        if complete && out.len() >= 2 && out.ends_with('"') {
-            out.pop();
-            out.remove(0);
-        } else if !complete {
-            out.remove(0);
-        }
+    // Only complete output shows whether the value was a quoted string; a
+    // cut value keeps its first character.
+    if complete && out.len() >= 2 && out.starts_with('"') && out.ends_with('"') {
+        out.pop();
+        out.remove(0);
     }
     out.truncate(out.floor_char_boundary(max));
     out

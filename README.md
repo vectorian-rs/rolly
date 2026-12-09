@@ -319,7 +319,7 @@ Both global-init and standalone metrics export every **60 seconds** by default. 
 
 Traces, logs, and caller-supplied metrics share one 8 MiB memory budget covering queued payloads and uploads in flight; each payload is charged its size plus 64 bytes. When the budget is full, the oldest queued payloads are dropped, starting with whichever signal holds the most, and producers never block. The first drop emits one warning, and every drop is counted by `telemetry_dropped_total()`. Uploads in flight use at most half the budget, so new data always has room (batch assembly may briefly use one extra batch copy).
 
-Every request body is at most `max_request_bytes` before compression (4 MiB by default, the OpenTelemetry Collector's default gRPC limit; set it to your collector's or vendor's limit). Batches stop growing before they pass it, disk replays merge at most that much, and a single payload or snapshot larger than it is dropped and counted, with one warning. Application strings are bounded earlier: `max_attribute_value_bytes` (32 KiB by default) cuts attribute values, log bodies, span event names and status messages.
+Every request body is at most `max_request_bytes` before compression (4 MiB by default, the OpenTelemetry Collector's default gRPC limit; set it to your collector's or vendor's limit). Batches stop growing before they pass it and are sent as soon as a request's worth is queued, disk replays merge at most that much (a single batch spooled under a larger limit is still replayed whole), and a single payload or snapshot larger than it is dropped and counted, with one warning. Application strings are bounded earlier: `max_attribute_value_bytes` (32 KiB by default) cuts attribute values, log bodies, span event names and status messages.
 
 Built-in periodic metrics use a separate budget: at most one snapshot in flight and the newest pending snapshot, up to 4 MiB each. Replaced snapshots can lose intermediate gauge values and exemplars, but later cumulative counts include earlier observations. An oversized snapshot is dropped with a one-time warning, without replacing a valid pending snapshot.
 
@@ -334,9 +334,9 @@ The policy: diagnostics never repeat per batch, carry no URLs, credentials or co
 | Event | Level | How often |
 |---|---|---|
 | Collector endpoint is down | `WARN` | Once per outage, per endpoint |
-| Collector endpoint is back (`outage_seconds`) | `INFO` | Once per outage, per endpoint |
-| Collector export or replay did not complete cleanly (`outcome`, `kept_on_disk`, `not_reported`) | `WARN` | First failure at once, then at most once a minute per endpoint; `not_reported` counts the failures in between. Reset when the endpoint answers again |
-| Export buffer full; payload larger than `max_request_bytes`; oversized metrics snapshot | `WARN` | Once per exporter; every drop is counted by `telemetry_dropped_total()` |
+| Collector endpoint is back (`outage_seconds`, `failures_not_reported`) | `INFO` | Once per outage, per endpoint |
+| Collector export or replay did not complete cleanly (`outcome`, `kept_on_disk`, `not_reported`) | `WARN` | First failure at once, then at most once a minute per endpoint; `not_reported` counts the failures in between. Reset when the endpoint answers again; failures still held back then are counted in the recovery event, or in one warning at shutdown |
+| Export buffer full; payload larger than `max_request_bytes`; payload larger than half of `max_buffered_bytes`; oversized metrics snapshot | `WARN` | Once per cause, per exporter; every drop is counted by `telemetry_dropped_total()` |
 | Disk buffer disabled, or spool segments skipped or dropped | `WARN` | Once per cause |
 | Endpoint path is `/`; shutdown deadline expired | `WARN` | Once |
 | Export task failed (a panic) | `ERROR` | Each time |

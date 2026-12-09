@@ -78,8 +78,10 @@ fn charge(len: usize) -> usize {
 /// Why a payload was not queued.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Rejected {
-    /// Larger than a request may be, or than uploads in flight may use.
-    TooLarge,
+    /// Larger than a request may be.
+    OverRequestLimit,
+    /// Larger than uploads in flight may use: half the budget.
+    OverBudget,
     /// The buffer no longer accepts payloads.
     Closed,
 }
@@ -102,9 +104,11 @@ impl Buffer {
         data: Vec<u8>,
         wake: &Notify,
     ) -> Result<u64, Rejected> {
-        // Too large to send in one request, or to have in flight.
-        if data.len() > self.max_request || charge(data.len()) > self.limit / 2 {
-            return Err(Rejected::TooLarge);
+        if data.len() > self.max_request {
+            return Err(Rejected::OverRequestLimit);
+        }
+        if charge(data.len()) > self.limit / 2 {
+            return Err(Rejected::OverBudget);
         }
         let data = Bytes::from(data.into_boxed_slice());
         let mut dropped = Vec::new();
@@ -112,6 +116,7 @@ impl Buffer {
         if state.closed {
             return Err(Rejected::Closed);
         }
+        let was_full = self.full_batch(&state, signal);
         let seq = state.next_seq;
         state.next_seq += 1;
         state.queued[signal] += cost(&data);
@@ -128,7 +133,7 @@ impl Buffer {
             state.queued[largest] -= cost(&oldest.data);
             dropped.push(oldest.data);
         }
-        let full_batch = state.queues[signal].len() == self.batch_size;
+        let full_batch = !was_full && self.full_batch(&state, signal);
         drop(state);
         if full_batch {
             wake.notify_one();
@@ -152,7 +157,7 @@ impl Buffer {
         let mut batch_cost = 0;
         let mut body_len = 0;
         let mut state = lock(&self.state);
-        if !partial && state.queues[signal].len() < self.batch_size {
+        if !partial && !self.full_batch(&state, signal) {
             return None;
         }
         let room = (self.limit / 2).saturating_sub(state.in_flight);
@@ -196,6 +201,15 @@ impl Buffer {
             remaining,
             reservation,
         })
+    }
+
+    /// Whether `signal` has a batch worth sending now: `batch_size`
+    /// payloads, or a request's worth of bytes.
+    fn full_batch(&self, state: &State, signal: usize) -> bool {
+        let payloads = state.queues[signal].len();
+        // Queued bytes are charged with a fixed overhead per payload.
+        let body = state.queued[signal] - payloads * PAYLOAD_OVERHEAD;
+        payloads >= self.batch_size || body >= self.max_request
     }
 
     pub(crate) fn queued_len(&self, signal: usize) -> usize {
