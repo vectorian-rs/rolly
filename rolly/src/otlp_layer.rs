@@ -4,7 +4,7 @@ use tracing::field::{Field, Visit};
 use tracing::span::{Attributes, Id, Record};
 use tracing::Subscriber;
 use tracing_subscriber::layer::Context;
-use tracing_subscriber::registry::LookupSpan;
+use tracing_subscriber::registry::{LookupSpan, SpanRef};
 use tracing_subscriber::Layer;
 
 use std::sync::Arc;
@@ -16,7 +16,7 @@ use crate::otlp_trace::{
     StatusCode,
 };
 use crate::resource::resource_attributes;
-use crate::trace_id::{generate_span_id, generate_trace_id};
+use crate::trace_id::{random_bytes, random_span_id, random_trace_id};
 
 /// Maximum events stored per span to prevent unbounded memory growth.
 const MAX_SPAN_EVENTS: usize = 128;
@@ -84,7 +84,7 @@ impl FieldCollector {
             // proto directly — no need to duplicate in the attributes array.
             fields::TRACE_ID => {
                 if let Ok(bytes) = hex_to_bytes_16(value) {
-                    self.trace_id = Some(bytes);
+                    self.trace_id = (bytes != [0; 16]).then_some(bytes);
                 }
             }
             // otel.* fields are semantic control signals consumed by OtlpLayer;
@@ -247,6 +247,8 @@ pub struct OtlpLayerConfig<'a> {
     pub scope_version: &'a str,
 }
 
+pub(crate) struct MissingTraceContext;
+
 /// Custom tracing Layer that encodes spans/events as OTLP protobuf and sends via TelemetrySink.
 pub struct OtlpLayer {
     sink: Arc<dyn crate::TelemetrySink>,
@@ -255,8 +257,10 @@ pub struct OtlpLayer {
     scope_version: String,
     export_traces: bool,
     export_logs: bool,
+    log_level: crate::LogLevel,
     /// Sampling rate: 1.0 = all, 0.0 = none. Deterministic based on trace_id.
     sampling_rate: f64,
+    fill_id: fn(&mut [u8]) -> Option<()>,
 }
 
 impl OtlpLayer {
@@ -274,7 +278,26 @@ impl OtlpLayer {
             scope_version: config.scope_version.to_string(),
             export_traces: config.export_traces,
             export_logs: config.export_logs,
+            log_level: crate::LogLevel::INFO,
             sampling_rate: config.sampling_rate,
+            fill_id: random_bytes,
+        }
+    }
+
+    pub(crate) fn with_log_level(mut self, log_level: crate::LogLevel) -> Self {
+        self.log_level = log_level;
+        self
+    }
+
+    /// Mark a span that has no trace context, so it and its children are
+    /// not exported, and count it as dropped.
+    fn untraced<S>(&self, span: &SpanRef<'_, S>)
+    where
+        S: for<'a> LookupSpan<'a>,
+    {
+        span.extensions_mut().insert(MissingTraceContext);
+        if self.export_traces {
+            crate::add_dropped_total(1);
         }
     }
 }
@@ -289,22 +312,37 @@ where
         let mut visitor = FieldCollector::new();
         attrs.record(&mut visitor);
 
-        let span_id = generate_span_id();
-
-        let parent = span.parent();
-        let parent_fields = parent.as_ref().and_then(|p| {
-            p.extensions()
-                .get::<SpanFields>()
-                .map(|f| (f.trace_id, f.span_id, f.sampled))
-        });
+        let parent_fields = match span.parent() {
+            Some(parent) => {
+                let extensions = parent.extensions();
+                if extensions.get::<MissingTraceContext>().is_some() {
+                    return self.untraced(&span);
+                }
+                extensions
+                    .get::<SpanFields>()
+                    .map(|f| (f.trace_id, f.span_id, f.sampled))
+            }
+            None => None,
+        };
 
         // Trace ID resolution order:
         // 1. Inherit from parent span (child spans always share the parent's trace)
         // 2. Use explicit trace_id attribute from span fields
         // 3. Generate a new random trace ID for root spans
-        let trace_id = match parent_fields {
-            Some((parent_trace_id, _, _)) => parent_trace_id,
-            None => visitor.trace_id.unwrap_or_else(|| generate_trace_id(None)),
+        let trace_id = parent_fields
+            .map(|(trace_id, _, _)| trace_id)
+            .or(visitor.trace_id)
+            .or_else(|| random_trace_id(self.fill_id));
+        let (Some(trace_id), Some(span_id)) = (trace_id, random_span_id(self.fill_id)) else {
+            self.untraced(&span);
+            static WARNED: std::sync::atomic::AtomicBool =
+                std::sync::atomic::AtomicBool::new(false);
+            if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                eprintln!(
+                    "rolly: could not generate trace context; affected spans will not be exported"
+                );
+            }
+            return;
         };
 
         let parent_span_id = parent_fields.map(|(_, id, _)| id).unwrap_or([0u8; 8]);
@@ -362,12 +400,10 @@ where
     }
 
     fn on_event(&self, event: &tracing::Event<'_>, ctx: Context<'_, S>) {
-        if !self.export_logs && !self.export_traces {
+        let need_log = self.export_logs && *event.metadata().level() <= self.log_level;
+        if !need_log && !self.export_traces {
             return;
         }
-
-        let mut visitor = FieldCollector::new();
-        event.record(&mut visitor);
 
         // Resolve parent span for trace context:
         // - Explicit parent (event!(parent: &span, ...)) → use that span
@@ -390,21 +426,22 @@ where
             })
             .unwrap_or(([0u8; 16], [0u8; 8], true));
 
-        if !sampled {
+        let need_span_event = self.export_traces && sampled && parent_span.is_some();
+        if !need_log && !need_span_event {
             return;
         }
 
+        let mut visitor = FieldCollector::new();
+        event.record(&mut visitor);
         let time = now_nanos();
         let event_name = visitor
             .message
             .take()
             .unwrap_or_else(|| event.metadata().name().to_string());
 
-        let need_span_event = self.export_traces && parent_span.is_some();
-
         // When both exports are enabled, clone attrs for span event; move into log.
         // When only one is enabled, no cloning needed.
-        let span_event_attrs = if need_span_event && self.export_logs {
+        let span_event_attrs = if need_span_event && need_log {
             Some(visitor.attrs.clone())
         } else if need_span_event {
             Some(std::mem::take(&mut visitor.attrs))
@@ -429,7 +466,7 @@ where
             }
         }
 
-        if self.export_logs {
+        if need_log {
             let severity = level_to_severity(event.metadata().level());
             let log = LogData {
                 time_unix_nano: time,

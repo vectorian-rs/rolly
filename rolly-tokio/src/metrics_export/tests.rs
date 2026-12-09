@@ -22,7 +22,8 @@ async fn restarting_only_the_exporter_keeps_cumulative_counts_and_start_time() {
     for _ in 0..2 {
         // The 60 s interval never fires, so each run uploads only the
         // final collection made on shutdown. Nothing is recorded between.
-        let guard = start_metrics(url.as_str(), registry.clone(), config.clone()).unwrap();
+        let guard =
+            start_metrics_unchecked(url.as_str(), registry.clone(), config.clone()).unwrap();
         let ((), body) = tokio::join!(guard.shutdown(), async {
             let (mut stream, (_, body)) = accept_request(&listener).await;
             stream.write_all(OK).await.unwrap();
@@ -49,14 +50,15 @@ async fn restarting_only_the_exporter_keeps_cumulative_counts_and_start_time() {
 async fn huge_intervals_and_poisoned_locks_do_not_panic() {
     let registry = Arc::new(MetricsRegistry::new());
     registry.counter("requests", "").add(1, &[]);
-    let guard = start_metrics(
+    let guard = start_metrics_unchecked(
         "http://127.0.0.1:1/v1/metrics",
         registry,
         MetricsConfig {
             interval: Duration::MAX,
-            limits: ExporterLimits {
-                export_timeout: Duration::from_millis(100),
-                ..ExporterLimits::default()
+            limits: {
+                let mut limits = ExporterLimits::default();
+                limits.export_timeout = Duration::from_millis(100);
+                limits
             },
             ..MetricsConfig::default()
         },
@@ -81,14 +83,15 @@ async fn standalone_metrics_leaves_the_disk_spool_alone() {
     use crate::test_http::TempDir;
 
     let dir = TempDir::new("metrics-spool");
-    let guard = start_metrics(
+    let guard = start_metrics_unchecked(
         "http://127.0.0.1:1/v1/metrics",
         Arc::new(MetricsRegistry::new()),
         MetricsConfig {
-            limits: ExporterLimits {
-                export_timeout: Duration::from_millis(100),
-                disk: Some(rolly::spool::SpoolConfig::new(dir.0.clone())),
-                ..ExporterLimits::default()
+            limits: {
+                let mut limits = ExporterLimits::default();
+                limits.export_timeout = Duration::from_millis(100);
+                limits.disk = Some(rolly::spool::SpoolConfig::new(dir.0.clone()));
+                limits
             },
             ..MetricsConfig::default()
         },
@@ -115,7 +118,7 @@ async fn standalone_metrics_send_configured_headers_with_gzip_bodies() {
     };
     assert!(!format!("{config:?}").contains("secret-token"));
 
-    let guard = start_metrics(url, registry, config).unwrap();
+    let guard = start_metrics_unchecked(url, registry, config).unwrap();
     let ((), (headers, body)) = tokio::join!(guard.shutdown(), async {
         let (mut stream, _) = listener.accept().await.unwrap();
         let (_, headers, body) = read_request_with_headers(&mut stream).await;

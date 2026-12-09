@@ -102,30 +102,60 @@ impl Default for MetricsConfig {
 /// [`MetricsRegistry::new()`] for no exemplars, or opt in using
 /// [`MetricsRegistry::with_exemplars()`] with a compatible tracing layer.
 ///
-/// Pass the full metrics URL (including `/v1/metrics`), and call
+/// Pass the full metrics URL (normally ending in `/v1/metrics`). No path is
+/// appended. To build it from a base URL, resolve an [`rolly::OtlpEndpoint`]
+/// with `/v1/metrics` before calling this function. Call
 /// [`TelemetryGuard::shutdown`] to collect once more and drain the exporter.
-pub fn start_metrics(
+/// The endpoint is checked first, as in [`TokioExporter::start_with_limits`].
+pub async fn start_metrics(
     metrics_url: impl Into<String>,
     registry: Arc<MetricsRegistry>,
     config: MetricsConfig,
 ) -> Result<TelemetryGuard, StartError> {
+    let (exporter_config, limits) = metrics_exporter_config(metrics_url.into(), &config)?;
+    let exporter = TokioExporter::start_with_limits(exporter_config, limits).await?;
+    Ok(spawn_metrics(exporter, registry, config))
+}
+
+/// [`start_metrics`] without the endpoint check, for tests whose collector
+/// is deliberately down.
+#[cfg(test)]
+pub(crate) fn start_metrics_unchecked(
+    metrics_url: impl Into<String>,
+    registry: Arc<MetricsRegistry>,
+    config: MetricsConfig,
+) -> Result<TelemetryGuard, StartError> {
+    let (exporter_config, limits) = metrics_exporter_config(metrics_url.into(), &config)?;
+    let exporter = TokioExporter::start_unchecked(exporter_config, limits)?;
+    Ok(spawn_metrics(exporter, registry, config))
+}
+
+fn metrics_exporter_config(
+    metrics_url: String,
+    config: &MetricsConfig,
+) -> Result<(ExporterConfig, ExporterLimits), StartError> {
     if config.interval.is_zero() {
         return Err(StartError::InvalidConfig("metrics interval must be > 0"));
     }
-    let exporter = TokioExporter::start_with_limits(
-        ExporterConfig {
-            metrics_url: Some(metrics_url.into()),
-            // Snapshots wake the worker directly; the batch timer has no work here.
-            flush_interval: config.interval,
-            headers: config.headers,
-            compression: config.compression,
-            ..ExporterConfig::default()
-        },
-        ExporterLimits {
-            disk: None,
-            ..config.limits
-        },
-    )?;
+    // Cumulative snapshots are never spooled.
+    let mut limits = config.limits.clone();
+    limits.disk = None;
+    let exporter_config = ExporterConfig {
+        metrics_url: Some(metrics_url),
+        // Snapshots wake the worker directly; the batch timer has no work here.
+        flush_interval: config.interval,
+        headers: config.headers.clone(),
+        compression: config.compression,
+        ..ExporterConfig::default()
+    };
+    Ok((exporter_config, limits))
+}
+
+fn spawn_metrics(
+    exporter: TokioExporter,
+    registry: Arc<MetricsRegistry>,
+    config: MetricsConfig,
+) -> TelemetryGuard {
     let (state, task) = MetricsFlushState::spawn(
         exporter.clone(),
         Some(registry),
@@ -137,7 +167,7 @@ pub fn start_metrics(
         ),
         config.interval,
     );
-    Ok(TelemetryGuard::new(Some(exporter), vec![task], Some(state)))
+    TelemetryGuard::new(Some(exporter), vec![task], Some(state))
 }
 
 pub(super) fn metrics_encoding_config(

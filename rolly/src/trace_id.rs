@@ -1,39 +1,63 @@
-/// Generate a 128-bit trace ID.
-///
-/// If a request ID is provided (e.g. CloudFront `x-amz-cf-id`, or any
-/// `x-request-id` / `x-amzn-trace-id` header), derive deterministically
-/// via BLAKE3. This lets multiple services that see the same request ID
-/// produce the same trace ID without coordination.
-///
-/// If `None`, empty, or `"-"`, falls back to a random UUID v4.
-pub fn generate_trace_id(request_id: Option<&str>) -> [u8; 16] {
-    match request_id {
-        Some(id) if !id.is_empty() && id != "-" => {
-            let hash = blake3::hash(id.as_bytes());
-            let mut trace_id = [0u8; 16];
-            trace_id.copy_from_slice(&hash.as_bytes()[..16]);
-            trace_id
-        }
-        _ => {
-            use rand::{rngs::OsRng, TryRngCore};
+use std::cell::RefCell;
 
-            let mut trace_id = [0; 16];
-            OsRng
-                .try_fill_bytes(&mut trace_id)
-                .expect("failed to obtain randomness for trace ID");
-            // Preserve the UUID v4 version and RFC variant in network byte order.
-            trace_id[6] = (trace_id[6] & 0x0f) | 0x40;
-            trace_id[8] = (trace_id[8] & 0x3f) | 0x80;
-            trace_id
-        }
-    }
+use rand::{
+    rngs::{OsRng, StdRng},
+    RngCore, SeedableRng,
+};
+
+thread_local! {
+    static RNG: RefCell<Option<StdRng>> = const { RefCell::new(None) };
 }
 
-/// Generate a random 64-bit span ID.
-pub fn generate_span_id() -> [u8; 8] {
-    let mut span_id = [0u8; 8];
-    rand::fill(&mut span_id);
-    span_id
+/// Seed each thread fallibly, then generate IDs without making a system call
+/// per span. An unavailable seed is retried on the next span.
+pub(crate) fn random_bytes(bytes: &mut [u8]) -> Option<()> {
+    RNG.try_with(|slot| {
+        let mut slot = slot.try_borrow_mut().ok()?;
+        if slot.is_none() {
+            *slot = Some(StdRng::try_from_rng(&mut OsRng).ok()?);
+        }
+        slot.as_mut()?.fill_bytes(bytes);
+        Some(())
+    })
+    .ok()
+    .flatten()
+}
+
+/// A trace ID derived from a nonempty request ID, or a random UUID-v4-shaped
+/// ID for `None`, empty input or `"-"`. Returns `None` if randomness is
+/// unavailable or if the resulting deterministic ID would be all zero.
+///
+/// Random IDs come from a per-thread generator seeded once from the
+/// operating system. After a `fork` without `exec`, parent and child
+/// continue the forking thread's generator and produce the same IDs.
+pub fn generate_trace_id(request_id: Option<&str>) -> Option<[u8; 16]> {
+    if let Some(id) = request_id.filter(|id| !id.is_empty() && *id != "-") {
+        let hash = blake3::hash(id.as_bytes());
+        let mut trace_id = [0; 16];
+        trace_id.copy_from_slice(&hash.as_bytes()[..16]);
+        return (trace_id != [0; 16]).then_some(trace_id);
+    }
+    random_trace_id(random_bytes)
+}
+
+pub(crate) fn random_trace_id(fill: fn(&mut [u8]) -> Option<()>) -> Option<[u8; 16]> {
+    let mut trace_id = [0; 16];
+    fill(&mut trace_id)?;
+    trace_id[6] = (trace_id[6] & 0x0f) | 0x40;
+    trace_id[8] = (trace_id[8] & 0x3f) | 0x80;
+    Some(trace_id)
+}
+
+/// A random, nonzero 64-bit span ID, or `None` when one cannot be generated.
+pub fn generate_span_id() -> Option<[u8; 8]> {
+    random_span_id(random_bytes)
+}
+
+pub(crate) fn random_span_id(fill: fn(&mut [u8]) -> Option<()>) -> Option<[u8; 8]> {
+    let mut span_id = [0; 8];
+    fill(&mut span_id)?;
+    (span_id != [0; 8]).then_some(span_id)
 }
 
 /// Encode bytes as lowercase hex. Used for trace_id/span_id display.

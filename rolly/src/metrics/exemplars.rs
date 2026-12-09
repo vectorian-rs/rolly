@@ -20,7 +20,14 @@ fn current_trace_context() -> Option<([u8; 16], [u8; 8])> {
             return;
         };
         for span in span_ref.scope() {
-            if let Some(fields) = span.extensions().get::<crate::otlp_layer::SpanFields>() {
+            let extensions = span.extensions();
+            if extensions
+                .get::<crate::otlp_layer::MissingTraceContext>()
+                .is_some()
+            {
+                return;
+            }
+            if let Some(fields) = extensions.get::<crate::otlp_layer::SpanFields>() {
                 result = fields.sampled.then_some((fields.trace_id, fields.span_id));
                 return;
             }

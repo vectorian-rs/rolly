@@ -7,9 +7,9 @@ use rolly::{LayerConfig, NullSink, TelemetryConfig, TelemetrySink};
 #[cfg(target_os = "linux")]
 use crate::metrics_export::spawn_periodic;
 use crate::metrics_export::{metrics_encoding_config, MetricsFlushState, DEFAULT_METRICS_INTERVAL};
-use crate::{ExporterConfig, ExporterLimits, StartError, TelemetryGuard, TokioExporter};
+use crate::{ExporterConfig, StartError, TelemetryGuard, TokioExporter};
 
-/// Errors returned by [`try_init_global`].
+/// Errors returned by [`init`].
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum InitError {
@@ -34,18 +34,6 @@ impl std::fmt::Display for InitError {
     }
 }
 
-/// `error` and each of its causes, joined with `: `.
-pub(crate) fn error_chain(error: &dyn std::error::Error) -> String {
-    let mut text = error.to_string();
-    let mut cause = error.source();
-    while let Some(error) = cause {
-        text.push_str(": ");
-        text.push_str(&error.to_string());
-        cause = error.source();
-    }
-    text
-}
-
 impl std::error::Error for InitError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
@@ -68,52 +56,27 @@ impl From<StartError> for InitError {
     }
 }
 
-/// Initialize the full telemetry stack and set the global subscriber.
+/// Check every configured endpoint, start the exporter, and install the
+/// global tracing subscriber. The single way to set up rolly's telemetry.
 ///
-/// Creates a [`TokioExporter`], calls [`rolly::build_layer()`], installs the
-/// global subscriber, and spawns background tasks for metrics aggregation
-/// and USE polling.
+/// Before anything is installed, each configured signal's endpoint must
+/// accept a connection, complete TLS for `https`, and answer an empty OTLP
+/// export with HTTP 200, sent with the configured headers and compression.
+/// Transient failures are retried until
+/// [`ExporterLimits::startup_timeout`](rolly::ExporterLimits::startup_timeout).
+/// A signal with no endpoint is not exported and not checked.
 ///
-/// # Panics
-///
-/// Panics if initialization fails for any reason. For fallible
-/// initialization, use [`try_init_global`].
-///
-/// # Requirements
-///
-/// Must be called from within a tokio runtime context.
-pub fn init_global_once(config: TelemetryConfig) -> TelemetryGuard {
-    match try_init_global(config) {
-        Ok(guard) => guard,
-        Err(InitError::SubscriberAlreadySet(_)) => {
-            tracing::warn!(
-                "rolly: global tracing subscriber already set, \
-                 skipping telemetry initialization"
-            );
-            TelemetryGuard::new(None, Vec::new(), None)
-        }
-        Err(e) => panic!("failed to initialize telemetry: {}", error_chain(&e)),
-    }
-}
-
-/// Same as [`init_global_once`], but returns an error instead of panicking.
+/// Must be awaited inside a Tokio runtime. Call
+/// [`TelemetryGuard::shutdown`] before the runtime stops.
 ///
 /// # Errors
 ///
-/// Returns [`InitError::InvalidConfig`] for zero global collection intervals,
-/// [`InitError::Exporter`] if the exporter cannot start, or
-/// [`InitError::SubscriberAlreadySet`] if a global tracing subscriber is
-/// already installed.
-pub fn try_init_global(config: TelemetryConfig) -> Result<TelemetryGuard, InitError> {
-    try_init_global_with_limits(config, ExporterLimits::default())
-}
-
-/// Same as [`try_init_global`], with custom exporter memory budgets and
-/// export deadline, e.g. a larger `max_metrics_snapshot_bytes`.
-pub fn try_init_global_with_limits(
-    config: TelemetryConfig,
-    limits: ExporterLimits,
-) -> Result<TelemetryGuard, InitError> {
+/// - [`InitError::InvalidConfig`] for a zero collection interval.
+/// - [`InitError::Exporter`] if the exporter cannot start, including
+///   [`StartError::Unreachable`] when an endpoint fails its checks.
+/// - [`InitError::SubscriberAlreadySet`] if a global tracing subscriber is
+///   already installed.
+pub async fn init(config: TelemetryConfig) -> Result<TelemetryGuard, InitError> {
     use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
     let export_traces = config.otlp_traces_endpoint.is_some();
@@ -136,8 +99,8 @@ pub fn try_init_global_with_limits(
         ));
     }
 
-    let exporter = if export_traces || export_logs || export_metrics {
-        Some(TokioExporter::start_with_limits(
+    let (exporter, root_paths) = if export_traces || export_logs || export_metrics {
+        let (exporter, root_paths) = TokioExporter::start_checked(
             ExporterConfig {
                 traces_url: signal_url(&config.otlp_traces_endpoint, "/v1/traces"),
                 logs_url: signal_url(&config.otlp_logs_endpoint, "/v1/logs"),
@@ -147,10 +110,12 @@ pub fn try_init_global_with_limits(
                 compression: config.otlp_compression,
                 ..ExporterConfig::default()
             },
-            limits,
-        )?)
+            config.limits.clone(),
+        )
+        .await?;
+        (Some(exporter), Some(root_paths))
     } else {
-        None
+        (None, None)
     };
 
     let sink: Arc<dyn TelemetrySink> = match &exporter {
@@ -167,29 +132,21 @@ pub fn try_init_global_with_limits(
     layer_config.environment = config.environment.clone();
     layer_config.resource_attributes = config.resource_attributes.clone();
     layer_config.sampling_rate = config.sampling_rate.unwrap_or(1.0);
+    layer_config.otlp_log_level = config.otlp_log_level;
 
     let layer = rolly::build_layer(&layer_config, sink.clone());
 
     tracing_subscriber::registry().with(layer).try_init()?;
+    // Only now can a subscriber see the exporter's startup warnings.
+    if let Some(root_paths) = root_paths {
+        root_paths.warn();
+    }
 
-    // A custom resource attribute overrides the generated one on the wire
-    // (the last value wins), so log what is actually sent.
-    let sent = |key: &str, generated: &'_ str| -> String {
-        config
-            .resource_attributes
-            .iter()
-            .rev()
-            .find(|(custom, _)| custom == key)
-            .map_or(generated, |(_, value)| value.as_str())
-            .to_owned()
-    };
+    let (service_name, service_version, environment) = layer_config.resource_identity();
     tracing::info!(
-        service.name = sent("service.name", &layer_config.service_name),
-        service.version = sent("service.version", &layer_config.service_version),
-        environment = sent(
-            rolly::constants::resource::DEPLOYMENT_ENVIRONMENT_NAME,
-            &layer_config.environment
-        ),
+        service.name = service_name,
+        service.version = service_version,
+        environment,
         "telemetry initialized"
     );
 

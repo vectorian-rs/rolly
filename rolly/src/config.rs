@@ -1,12 +1,12 @@
 //! Public configuration for the telemetry stack and tracing layers.
 
 mod endpoint;
-mod env;
 
-pub use endpoint::OtlpEndpoint;
+pub use endpoint::{InvalidOtlpEndpoint, OtlpEndpoint};
 
 use std::time::Duration;
 
+use crate::spool::SpoolConfig;
 use crate::{constants, BackpressureStrategy, OtlpHeaders};
 
 /// Compression applied to OTLP/HTTP request bodies.
@@ -20,18 +20,25 @@ pub enum Compression {
     Gzip,
 }
 
+/// Severity threshold for OTLP log records (`INFO` by default in Rolly configs).
+/// Use `OFF` to disable log records without disabling spans or stderr output.
+pub use tracing::level_filters::LevelFilter as LogLevel;
+
 /// Configuration for the telemetry stack.
 ///
-/// Start from [`Self::default`] or [`Self::from_env`], then assign any
-/// fields you want to override:
+/// Start from [`Self::default`], then assign any fields you want to
+/// override. rolly never reads environment variables or config files, except
+/// that `RUST_LOG` filters the JSON output on stderr (`log_to_stderr`): load
+/// settings from wherever your application keeps them and assign them here.
+/// The README shows how to read the standard `OTEL_*` variables.
 ///
 /// ```
-/// use rolly::TelemetryConfig;
+/// use rolly::{OtlpEndpoint, TelemetryConfig};
 ///
 /// let mut config = TelemetryConfig::default();
 /// config.service_name = "my-service".into();
 /// config.service_version = "0.1.0".into();
-/// config.otlp_traces_endpoint = Some("http://collector:4318".into());
+/// config.otlp_traces_endpoint = Some(OtlpEndpoint::base("http://collector:4318"));
 /// ```
 ///
 /// Even struct update syntax requires the full struct definition, so it
@@ -70,7 +77,7 @@ pub struct TelemetryConfig {
     pub metrics_flush_interval: Option<Duration>,
     /// Probabilistic trace sampling rate: 1.0 = export all traces, 0.01 = export 1%.
     /// Sampling is deterministic based on trace_id, so the same trace always gets the
-    /// same decision across services. Metrics are never sampled.
+    /// same decision across services. Log and metric export are independent of this setting.
     /// Defaults to 1.0 (no sampling) if None.
     pub sampling_rate: Option<f64>,
     /// What to do when the export channel is full.
@@ -84,51 +91,12 @@ pub struct TelemetryConfig {
     pub otlp_headers: OtlpHeaders,
     /// Compression for OTLP request bodies. Defaults to none.
     pub otlp_compression: Compression,
-}
-
-impl TelemetryConfig {
-    /// The defaults, overridden by the standard OpenTelemetry environment
-    /// variables that are set and not empty:
-    ///
-    /// | Variable | Sets |
-    /// |----------|------|
-    /// | `OTEL_SERVICE_NAME` | `service_name` |
-    /// | `OTEL_RESOURCE_ATTRIBUTES` | `service.name`, `service.version` and `deployment.environment.name` (or `deployment.environment`) set the matching fields; other keys go to `resource_attributes` |
-    /// | `OTEL_EXPORTER_OTLP_ENDPOINT` | the base URL for all three signals; appends their `/v1/...` paths |
-    /// | `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`, `_LOGS_`, `_METRICS_` | the full URL of one signal, used as-is |
-    /// | `OTEL_EXPORTER_OTLP_HEADERS` | `otlp_headers` |
-    /// | `OTEL_EXPORTER_OTLP_COMPRESSION` | `otlp_compression`: `gzip` or `none` |
-    ///
-    /// Endpoints must be `http://` or `https://` URLs with a host and no
-    /// fragment. A query is preserved, including when a signal path is
-    /// appended to a base URL.
-    ///
-    /// Lists use the OpenTelemetry format: `key1=value1,key2=value2`, with
-    /// percent-encoded values. A signal-specific endpoint overrides the
-    /// generic one, and `OTEL_SERVICE_NAME` overrides `service.name`.
-    /// Without an endpoint variable, export stays off.
-    ///
-    /// Invalid values are ignored with a warning on stderr that never
-    /// includes a header value or an endpoint URL. So are variables rolly does not support:
-    /// a protocol other than `http/protobuf`, signal-specific headers or
-    /// compression, and timeouts (use the Tokio exporter's
-    /// `ExporterLimits::export_timeout` instead).
-    ///
-    /// To override environment settings, assign fields after calling this method:
-    ///
-    /// ```
-    /// use rolly::TelemetryConfig;
-    ///
-    /// let mut config = TelemetryConfig::from_env();
-    /// config.service_version = "1.2.3".into();
-    /// ```
-    pub fn from_env() -> Self {
-        let (config, warnings) = env::read(|name| std::env::var(name).ok());
-        for warning in warnings {
-            eprintln!("rolly: {warning}");
-        }
-        config
-    }
+    /// Minimum severity for OTLP log records. Defaults to [`LogLevel::INFO`].
+    /// Does not affect stderr, traces, or events attached to spans.
+    pub otlp_log_level: LogLevel,
+    /// Startup checks, memory budgets, export deadline and the opt-in disk
+    /// spool.
+    pub limits: ExporterLimits,
 }
 
 impl Default for TelemetryConfig {
@@ -148,6 +116,8 @@ impl Default for TelemetryConfig {
             resource_attributes: Vec::new(),
             otlp_headers: OtlpHeaders::new(),
             otlp_compression: Compression::None,
+            otlp_log_level: LogLevel::INFO,
+            limits: ExporterLimits::default(),
         }
     }
 }
@@ -181,11 +151,29 @@ pub struct LayerConfig {
     /// custom values can override generated resource attributes.
     pub resource_attributes: Vec<(String, String)>,
     /// Probabilistic trace sampling rate (0.0–1.0). Defaults to 1.0.
+    /// Does not affect OTLP log export.
     pub sampling_rate: f64,
+    /// Minimum severity for OTLP log records. Defaults to [`LogLevel::INFO`].
+    /// Does not affect stderr, traces, or events attached to spans.
+    pub otlp_log_level: LogLevel,
     /// Instrumentation scope name in exported OTLP data.
     pub scope_name: String,
     /// Instrumentation scope version.
     pub scope_version: String,
+}
+
+impl LayerConfig {
+    /// Effective `(service.name, service.version, deployment.environment.name)`
+    /// used by the OTLP layer. The last custom value for a canonical key overrides
+    /// its corresponding field. The legacy `deployment.environment` key is an
+    /// independent custom attribute, not an alias in programmatic configuration.
+    pub fn resource_identity(&self) -> (&str, &str, &str) {
+        let [name, version, environment] = crate::resource::identity(
+            [&self.service_name, &self.service_version, &self.environment],
+            &self.resource_attributes,
+        );
+        (name, version, environment)
+    }
 }
 
 impl Default for LayerConfig {
@@ -199,8 +187,65 @@ impl Default for LayerConfig {
             environment: constants::defaults::ENVIRONMENT.to_string(),
             resource_attributes: Vec::new(),
             sampling_rate: 1.0,
+            otlp_log_level: LogLevel::INFO,
             scope_name: constants::scope::DEFAULT_NAME.to_string(),
             scope_version: constants::scope::DEFAULT_VERSION.to_string(),
+        }
+    }
+}
+
+/// Startup checks, memory budgets and delivery deadline for the exporter.
+///
+/// Start from [`Self::default`] and assign the limits you want to override.
+///
+/// Struct literals, even with struct update syntax, do not compile
+/// outside this crate:
+///
+/// ```compile_fail,E0639
+/// let limits = rolly::ExporterLimits { disk: None, ..rolly::ExporterLimits::default() };
+/// ```
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct ExporterLimits {
+    /// Longest time starting the exporter waits for every configured
+    /// endpoint to pass its checks (a connection, TLS for `https`, and an
+    /// empty OTLP export answered with HTTP 200), retrying transient
+    /// failures. Defaults to 10
+    /// seconds.
+    pub startup_timeout: Duration,
+    /// Memory for traces, logs and caller-supplied metrics, covering queued
+    /// payloads and uploads in flight. Each payload is charged its size plus
+    /// 64 bytes. When full, the oldest queued payloads are dropped; uploads in
+    /// flight use at most half. Batch assembly may briefly use one extra copy
+    /// of a batch. Replays from the disk spool are not covered: each signal
+    /// replays one request at a time, of up to 1 MiB or one spooled batch.
+    pub max_buffered_bytes: usize,
+    /// Maximum size of each full cumulative snapshot. At most one is pending
+    /// and one is in flight, with a separate budget from ordinary payloads.
+    pub max_metrics_snapshot_bytes: usize,
+    /// Maximum time spent on one export, including compression, all attempts
+    /// and delays. Must be nonzero and at most one hour.
+    pub export_timeout: Duration,
+    /// Total time for shutdown, including queued and in-flight work. Defaults
+    /// to 5 seconds. Must be nonzero and at most one hour.
+    pub shutdown_timeout: Duration,
+    /// Opt-in disk spool. Batches that fail because the collector looks
+    /// unavailable or does not answer are kept on disk, within a size and age
+    /// limit that drops the oldest data first, and are replayed once the
+    /// collector answers. Cumulative metric snapshots are never spooled, and
+    /// the standalone metrics exporter ignores this.
+    pub disk: Option<SpoolConfig>,
+}
+
+impl Default for ExporterLimits {
+    fn default() -> Self {
+        Self {
+            startup_timeout: Duration::from_secs(10),
+            max_buffered_bytes: 8 * 1024 * 1024,
+            max_metrics_snapshot_bytes: 4 * 1024 * 1024,
+            export_timeout: Duration::from_secs(10),
+            shutdown_timeout: Duration::from_secs(5),
+            disk: None,
         }
     }
 }

@@ -1,4 +1,4 @@
-use super::test_support::test_config;
+use super::test_support::{child_stderr, test_config};
 use super::*;
 
 #[test]
@@ -33,13 +33,6 @@ fn http_client_start_error_preserves_the_transport_cause() {
     );
     let distinct: std::collections::BTreeSet<_> = chain.iter().collect();
     assert_eq!(distinct.len(), chain.len(), "{chain:?}");
-
-    // The init_global_once panic message keeps the transport cause.
-    let init = crate::InitError::Exporter(error);
-    assert_eq!(
-        crate::init::error_chain(&init),
-        format!("failed to start exporter: {}", chain.join(": "))
-    );
 }
 
 #[tokio::test]
@@ -81,7 +74,7 @@ async fn exporter_sends_to_correct_url_paths() {
         Some(format!("http://{}/v1/traces", addr)),
         Some(format!("http://{}/v1/logs", addr)),
     );
-    let exporter = Exporter::start(config).unwrap();
+    let exporter = Exporter::start_unchecked(config, ExporterLimits::default()).unwrap();
 
     exporter.send_traces(vec![0x0A, 0x00]);
     exporter.send_logs(vec![0x0A, 0x00]);
@@ -146,7 +139,7 @@ async fn exporter_skips_logs_when_no_logs_url() {
 
     // Only traces_url set, logs_url is None
     let config = test_config(Some(format!("http://{}/v1/traces", addr)), None);
-    let exporter = Exporter::start(config).unwrap();
+    let exporter = Exporter::start_unchecked(config, ExporterLimits::default()).unwrap();
 
     exporter.send_traces(vec![0x0A, 0x00]);
     exporter.send_logs(vec![0x0A, 0x00]); // should be silently dropped
@@ -232,7 +225,7 @@ async fn exporter_batches_traces_up_to_batch_size() {
         backpressure_strategy: BackpressureStrategy::Drop,
         ..ExporterConfig::default()
     };
-    let exporter = Exporter::start(config).unwrap();
+    let exporter = Exporter::start_unchecked(config, ExporterLimits::default()).unwrap();
 
     // Send exactly batch_size items
     let payload = vec![0x0A, 0x00]; // minimal protobuf
@@ -289,7 +282,7 @@ async fn exporter_flushes_on_interval() {
         backpressure_strategy: BackpressureStrategy::Drop,
         ..ExporterConfig::default()
     };
-    let exporter = Exporter::start(config).unwrap();
+    let exporter = Exporter::start_unchecked(config, ExporterLimits::default()).unwrap();
 
     // Send 1 item — won't reach batch_size, must flush on interval
     exporter.send_traces(vec![0x0A, 0x00]);
@@ -346,7 +339,7 @@ async fn exporter_batches_traces_and_logs_independently() {
         backpressure_strategy: BackpressureStrategy::Drop,
         ..ExporterConfig::default()
     };
-    let exporter = Exporter::start(config).unwrap();
+    let exporter = Exporter::start_unchecked(config, ExporterLimits::default()).unwrap();
 
     // Fill trace batch (batch_size = 2)
     exporter.send_traces(vec![0x0A, 0x00]);
@@ -425,7 +418,7 @@ async fn exporter_sends_concurrently_not_sequentially() {
         backpressure_strategy: BackpressureStrategy::Drop,
         ..ExporterConfig::default()
     };
-    let exporter = Exporter::start(config).unwrap();
+    let exporter = Exporter::start_unchecked(config, ExporterLimits::default()).unwrap();
 
     // Send many items rapidly to trigger concurrent exports
     for _ in 0..8 {
@@ -489,7 +482,7 @@ async fn exporter_limits_concurrent_exports() {
         backpressure_strategy: BackpressureStrategy::Drop,
         ..ExporterConfig::default()
     };
-    let exporter = Exporter::start(config).unwrap();
+    let exporter = Exporter::start_unchecked(config, ExporterLimits::default()).unwrap();
 
     for _ in 0..8 {
         exporter.send_traces(vec![0x0A, 0x00]);
@@ -514,15 +507,18 @@ async fn exporter_sends_configured_headers_with_gzip_bodies_for_every_signal() {
     let mut collector = collector("503 Service Unavailable").await;
     collector.up.store(true, Ordering::SeqCst);
     let base = &collector.base;
-    let exporter = Exporter::start(ExporterConfig {
-        metrics_url: Some(format!("{base}/v1/metrics")),
-        headers: [("x-honeycomb-team", "secret-token")].into(),
-        compression: Compression::Gzip,
-        ..test_config(
-            Some(format!("{base}/v1/traces")),
-            Some(format!("{base}/v1/logs")),
-        )
-    })
+    let exporter = Exporter::start_unchecked(
+        ExporterConfig {
+            metrics_url: Some(format!("{base}/v1/metrics")),
+            headers: [("x-honeycomb-team", "secret-token")].into(),
+            compression: Compression::Gzip,
+            ..test_config(
+                Some(format!("{base}/v1/traces")),
+                Some(format!("{base}/v1/logs")),
+            )
+        },
+        ExporterLimits::default(),
+    )
     .unwrap();
 
     exporter.send_traces(vec![1; 8]);
@@ -559,12 +555,59 @@ async fn exporter_sends_configured_headers_with_gzip_bodies_for_every_signal() {
 
 #[tokio::test]
 async fn invalid_headers_fail_start_without_echoing_values() {
-    let result = Exporter::start(ExporterConfig {
-        headers: [("x-api-key", "secret\ntoken")].into(),
-        ..test_config(Some("http://127.0.0.1:1/v1/traces".into()), None)
-    });
+    let result = Exporter::start_unchecked(
+        ExporterConfig {
+            headers: [("x-api-key", "secret\ntoken")].into(),
+            ..test_config(Some("http://127.0.0.1:1/v1/traces".into()), None)
+        },
+        ExporterLimits::default(),
+    );
     let Err(error @ StartError::InvalidConfig(_)) = result else {
         panic!("expected InvalidConfig");
     };
     assert!(!error.to_string().contains("secret"), "{error}");
+}
+
+/// Without a disk spool too, the first export that finds an endpoint down
+/// and the first one it accepts afterwards each print one line.
+#[tokio::test]
+async fn endpoint_outages_are_reported_when_they_start_and_end() {
+    if let Some(stderr) = child_stderr(
+        module_path!(),
+        "endpoint_outages_are_reported_when_they_start_and_end",
+    ) {
+        let down = "Collector endpoint is down";
+        let back = "Collector endpoint is back";
+        assert_eq!(stderr.matches(down).count(), 1, "{stderr}");
+        assert_eq!(stderr.matches(back).count(), 1, "{stderr}");
+        assert!(stderr.find(down) < stderr.find(back), "{stderr}");
+        return;
+    }
+
+    use crate::test_http::collector;
+    use std::sync::atomic::Ordering;
+
+    tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
+        .with_ansi(false)
+        .init();
+    let collector = collector("503 Service Unavailable").await;
+    let mut config = test_config(Some(format!("{}/v1/traces", collector.base)), None);
+    config.batch_size = 1;
+    let mut limits = ExporterLimits::default();
+    limits.export_timeout = Duration::from_millis(300);
+    let exporter = Exporter::start_unchecked(config, limits).unwrap();
+
+    // Two failed exports: one outage, reported once.
+    exporter.send_traces(vec![1; 4]);
+    exporter.flush().await;
+    exporter.send_traces(vec![2; 4]);
+    exporter.flush().await;
+    // Two accepted exports: one recovery, reported once.
+    collector.up.store(true, Ordering::SeqCst);
+    exporter.send_traces(vec![3; 4]);
+    exporter.flush().await;
+    exporter.send_traces(vec![4; 4]);
+    exporter.flush().await;
+    exporter.shutdown().await;
 }

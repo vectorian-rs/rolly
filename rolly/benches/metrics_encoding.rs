@@ -360,8 +360,37 @@ fn bench_collect(c: &mut Criterion) {
     group.finish();
 }
 
+fn bench_attribute_order(c: &mut Criterion) {
+    let mut group = c.benchmark_group("attribute_order");
+    for size in [4, 8, 16] {
+        let registry = MetricsRegistry::new();
+        let counter = registry.counter("requests", "requests");
+        let keys: Vec<_> = (0..size).map(|key| format!("k{key:02}")).collect();
+        let sorted: Vec<_> = keys.iter().map(|key| (key.as_str(), "current")).collect();
+        let unsorted: Vec<_> = sorted.iter().rev().copied().collect();
+        let mut duplicate = unsorted.clone();
+        duplicate[0] = (duplicate[size - 1].0, "old");
+        for (case, attrs) in [
+            ("sorted", sorted),
+            ("unsorted", unsorted),
+            ("duplicate", duplicate),
+        ] {
+            counter.add(1, &attrs);
+            group.bench_with_input(
+                criterion::BenchmarkId::new(case, size),
+                &attrs,
+                |b, attrs| {
+                    b.iter(|| counter.add(1, black_box(attrs)));
+                },
+            );
+        }
+    }
+    group.finish();
+}
+
 criterion_group!(
     benches,
+    bench_attribute_order,
     bench_encode_metrics_request,
     bench_encode_gauge_request,
     bench_encode_histogram_request,

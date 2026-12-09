@@ -1,0 +1,205 @@
+//! Startup checks: each configured endpoint must accept a connection,
+//! complete TLS for `https`, and answer an empty OTLP export with HTTP 200,
+//! as every export must, before the exporter starts. The export request
+//! itself opens the connection, through a proxy if the client uses one, so
+//! a check adds one request per signal and no extra connections or DNS
+//! lookups.
+
+use std::error::Error;
+use std::fmt;
+use std::io;
+use std::time::Duration;
+
+use bytes::Bytes;
+use reqwest::{StatusCode, Url};
+use rolly::Compression;
+use tokio::time::{sleep, timeout_at, Instant};
+
+use crate::delivery::{self, Outcome};
+use crate::exporter::SIGNALS;
+
+/// The check an endpoint failed when the exporter started.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum EndpointCheck {
+    /// No connection could be opened: the host name did not resolve, or the
+    /// connection was refused, reset or unreachable. Through a proxy, the
+    /// proxy may also report these.
+    Connect,
+    /// The TLS handshake failed (`https` only).
+    Tls,
+    /// No HTTP response arrived before the startup deadline, or the
+    /// request failed for another reason.
+    Http,
+    /// The endpoint answered an empty OTLP export with this status instead
+    /// of 200.
+    Status(u16),
+}
+
+impl fmt::Display for EndpointCheck {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Connect => f.write_str("connection failed"),
+            Self::Tls => f.write_str("TLS handshake failed"),
+            Self::Http => f.write_str("HTTP request failed"),
+            Self::Status(status) => write!(f, "answered an empty OTLP export with HTTP {status}"),
+        }
+    }
+}
+
+/// A configured endpoint failed its startup checks. The message names the
+/// signal and the failed check, never the URL, which may hold credentials.
+#[derive(Debug)]
+pub struct EndpointError {
+    signal: &'static str,
+    check: EndpointCheck,
+    source: Option<Box<dyn Error + Send + Sync>>,
+}
+
+impl EndpointError {
+    /// `"traces"`, `"logs"` or `"metrics"`.
+    pub fn signal(&self) -> &'static str {
+        self.signal
+    }
+
+    /// The check that failed.
+    pub fn check(&self) -> EndpointCheck {
+        self.check
+    }
+}
+
+impl fmt::Display for EndpointError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} endpoint: {}", self.signal, self.check)
+    }
+}
+
+impl Error for EndpointError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        self.source
+            .as_deref()
+            .map(|error| error as &(dyn Error + 'static))
+    }
+}
+
+const FIRST_BACKOFF: Duration = Duration::from_millis(100);
+const MAX_BACKOFF: Duration = Duration::from_secs(1);
+
+/// Check every configured URL (traces, logs, metrics order) concurrently,
+/// after `OtlpEndpoint::validate_url` has accepted each one, retrying
+/// transient failures until `timeout` has passed. Returns the first failure
+/// in signal order.
+pub(crate) async fn check_all(
+    client: &reqwest::Client,
+    urls: &[Option<String>; SIGNALS.len()],
+    compression: Compression,
+    timeout: Duration,
+) -> Result<(), EndpointError> {
+    // An empty body is a valid, empty OTLP export request for every signal.
+    let body = match compression {
+        Compression::Gzip => delivery::gzip_now(&[]),
+        _ => Bytes::new(),
+    };
+    let gzipped = matches!(compression, Compression::Gzip);
+    let deadline = Instant::now()
+        .checked_add(timeout)
+        .unwrap_or_else(far_future);
+    let check = |signal: usize| {
+        let body = body.clone();
+        async move {
+            match &urls[signal] {
+                Some(url) => {
+                    let signal = SIGNALS[signal].directory_name();
+                    check(client, signal, url, body, gzipped, deadline).await
+                }
+                None => Ok(()),
+            }
+        }
+    };
+    delivery::without_transport_telemetry(async {
+        let (traces, logs, metrics) = tokio::join!(check(0), check(1), check(2));
+        traces.and(logs).and(metrics)
+    })
+    .await
+}
+
+async fn check(
+    client: &reqwest::Client,
+    signal: &'static str,
+    url: &str,
+    body: Bytes,
+    gzipped: bool,
+    deadline: Instant,
+) -> Result<(), EndpointError> {
+    let error = |check, source: Option<Box<dyn Error + Send + Sync>>| EndpointError {
+        signal,
+        check,
+        source,
+    };
+    // `Prepared::new` validated the URL with `OtlpEndpoint::validate_url`.
+    let Ok(url) = Url::parse(url) else {
+        return Err(error(EndpointCheck::Http, None));
+    };
+    let mut backoff = FIRST_BACKOFF;
+    loop {
+        let (check, source) = match attempt(client, &url, body.clone(), gzipped, deadline).await {
+            Ok(()) => return Ok(()),
+            Err(failure) => failure,
+        };
+        // A TLS failure is a certificate or protocol mismatch; retrying
+        // would only delay the error.
+        let retry = match check {
+            EndpointCheck::Status(status) => delivery::transient_status(status),
+            EndpointCheck::Connect | EndpointCheck::Http => true,
+            EndpointCheck::Tls => false,
+        };
+        let now = Instant::now();
+        if !retry || deadline.saturating_duration_since(now) <= backoff {
+            return Err(error(check, source));
+        }
+        sleep(backoff).await;
+        backoff = (backoff * 2).min(MAX_BACKOFF);
+    }
+}
+
+type Failure = (EndpointCheck, Option<Box<dyn Error + Send + Sync>>);
+
+/// One pass: send an empty export, which opens the TCP connection and, for
+/// `https`, the TLS session. Bounded by `deadline`.
+async fn attempt(
+    client: &reqwest::Client,
+    url: &Url,
+    body: Bytes,
+    gzipped: bool,
+    deadline: Instant,
+) -> Result<(), Failure> {
+    let request = delivery::export_request(client, url.clone(), body, gzipped);
+    let error = match timeout_at(deadline, request.send()).await {
+        // Exports count only 200 as delivered; so does the check.
+        Ok(Ok(response)) if response.status() == StatusCode::OK => return Ok(()),
+        Ok(Ok(response)) => return Err((EndpointCheck::Status(response.status().as_u16()), None)),
+        Ok(Err(error)) => error,
+        Err(_) => return Err((EndpointCheck::Http, Some(Box::new(timed_out())))),
+    };
+    let check = match delivery::transport_failure(&error) {
+        Outcome::Tls => EndpointCheck::Tls,
+        // reqwest does not say which connect errors are DNS failures, and a
+        // local lookup could fail a host that only a proxy can resolve.
+        Outcome::Unreachable | Outcome::ConnectFailed => EndpointCheck::Connect,
+        _ => EndpointCheck::Http,
+    };
+    Err((check, Some(Box::new(error.without_url()))))
+}
+
+fn timed_out() -> io::Error {
+    io::Error::new(io::ErrorKind::TimedOut, "startup timeout elapsed")
+}
+
+/// A deadline that never arrives in practice, for timeouts too large to add
+/// to the current instant.
+fn far_future() -> Instant {
+    Instant::now() + Duration::from_secs(60 * 60 * 24 * 365)
+}
+
+#[cfg(test)]
+mod tests;

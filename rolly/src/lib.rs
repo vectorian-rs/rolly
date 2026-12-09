@@ -20,7 +20,10 @@ mod subscriber;
 pub mod trace_id;
 pub(crate) mod use_metrics;
 
-pub use config::{Compression, LayerConfig, OtlpEndpoint, TelemetryConfig};
+pub use config::{
+    Compression, ExporterLimits, InvalidOtlpEndpoint, LayerConfig, LogLevel, OtlpEndpoint,
+    TelemetryConfig,
+};
 pub use headers::OtlpHeaders;
 pub use metrics::{
     counter, gauge, histogram, Counter, Gauge, Histogram, InstrumentOptions, MetricsRegistry,

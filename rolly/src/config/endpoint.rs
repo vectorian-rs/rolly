@@ -11,7 +11,54 @@ pub struct OtlpEndpoint {
     full: bool,
 }
 
+/// An endpoint was not an absolute HTTP(S) URL. The URL is never included.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InvalidOtlpEndpoint;
+
+impl fmt::Display for InvalidOtlpEndpoint {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("expected an absolute HTTP(S) URL without a fragment")
+    }
+}
+
+impl std::error::Error for InvalidOtlpEndpoint {}
+
 impl OtlpEndpoint {
+    /// Validate and construct a base URL from application settings.
+    pub fn try_base(url: impl Into<String>) -> Result<Self, InvalidOtlpEndpoint> {
+        let endpoint = Self::base(url);
+        Self::validate_url(endpoint.url())?;
+        Ok(endpoint)
+    }
+
+    /// Validate and construct a complete signal URL from application settings.
+    pub fn try_full(url: impl Into<String>) -> Result<Self, InvalidOtlpEndpoint> {
+        let endpoint = Self::full(url);
+        Self::validate_url(endpoint.url())?;
+        Ok(endpoint)
+    }
+
+    /// Check a raw endpoint without changing it or exposing it on error.
+    pub fn validate_url(url: &str) -> Result<(), InvalidOtlpEndpoint> {
+        if url.contains(|c: char| c.is_whitespace() || c.is_control() || c == '\\') {
+            return Err(InvalidOtlpEndpoint);
+        }
+        let (_, rest) = url.split_once("://").ok_or(InvalidOtlpEndpoint)?;
+        if rest.split(['/', '?', '#']).next().is_none_or(str::is_empty) {
+            return Err(InvalidOtlpEndpoint);
+        }
+        url::Url::parse(url)
+            .ok()
+            .filter(|parsed| {
+                matches!(parsed.scheme(), "http" | "https")
+                    && parsed.has_host()
+                    && parsed.port() != Some(0)
+                    && parsed.fragment().is_none()
+            })
+            .map(|_| ())
+            .ok_or(InvalidOtlpEndpoint)
+    }
+
     /// A shared base URL. The exporter appends the signal's standard path.
     pub fn base(url: impl Into<String>) -> Self {
         Self {
@@ -28,7 +75,7 @@ impl OtlpEndpoint {
         }
     }
 
-    /// The configured URL, as given.
+    /// The configured URL, as given. It may contain credentials; do not log it.
     ///
     /// ```
     /// use rolly::OtlpEndpoint;
@@ -71,12 +118,14 @@ impl OtlpEndpoint {
 }
 
 impl From<String> for OtlpEndpoint {
+    /// Treat the string as a base URL, without validating it.
     fn from(url: String) -> Self {
         Self::base(url)
     }
 }
 
 impl From<&str> for OtlpEndpoint {
+    /// Treat the string as a base URL, without validating it.
     fn from(url: &str) -> Self {
         Self::base(url)
     }
@@ -88,5 +137,32 @@ impl fmt::Debug for OtlpEndpoint {
         f.debug_struct("OtlpEndpoint")
             .field("full", &self.full)
             .finish_non_exhaustive()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn checked_constructors_and_debug_do_not_expose_secrets() {
+        let invalid = "https://user:SECRET@localhost:99999/?token=SECRET";
+        for error in [
+            OtlpEndpoint::try_base(invalid).unwrap_err(),
+            OtlpEndpoint::try_full(invalid).unwrap_err(),
+        ] {
+            assert!(!format!("{error} {error:?}").contains("SECRET"));
+        }
+        let url = "https://user:SECRET@localhost/custom?token=SECRET";
+        let full = OtlpEndpoint::try_full(url).unwrap();
+        assert_eq!(full.url(), url);
+        assert!(full.is_full());
+        assert!(!format!("{full:?}").contains("SECRET"));
+        let base = OtlpEndpoint::try_base(url).unwrap();
+        assert!(!base.is_full());
+        assert_eq!(
+            base.resolve("/v1/traces"),
+            "https://user:SECRET@localhost/custom/v1/traces?token=SECRET"
+        );
     }
 }

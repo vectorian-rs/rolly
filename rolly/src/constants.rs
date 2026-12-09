@@ -1,3 +1,8 @@
+/// Target of the exporter's own diagnostics. The OTLP layer never exports
+/// it, so a diagnostic about an export cannot start another export.
+#[doc(hidden)]
+pub const EXPORTER_DIAGNOSTICS_TARGET: &str = "rolly_tokio::diagnostics";
+
 /// Span field name constants.
 ///
 /// Use these when creating spans that OtlpLayer should capture.

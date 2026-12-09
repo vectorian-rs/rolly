@@ -233,7 +233,7 @@ fn encode_metric(buf: &mut Vec<u8>, snapshot: &MetricSnapshot, start_time: u64, 
 /// Encode a full ExportMetricsServiceRequest.
 ///
 /// Structure:
-///   ExportMetricsServiceRequest { resource_metrics: [ResourceMetrics] }
+///   ExportMetricsServiceRequest { resource_metrics: \[ResourceMetrics\] }
 ///     ResourceMetrics { resource(1), scope_metrics(2) }
 ///       ScopeMetrics { scope(1), metrics(2) }
 pub fn encode_export_metrics_request(
