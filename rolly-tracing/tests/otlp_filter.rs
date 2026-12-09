@@ -1,4 +1,4 @@
-//! `LayerConfig::otlp_filter` decides what is exported, and the exporter's
+//! `LayerConfig::otlp_log_level` controls log records, and the exporter's
 //! own HTTP crates are never exported.
 
 use std::sync::{Arc, Mutex};
@@ -8,8 +8,11 @@ use opentelemetry_proto::tonic::collector::trace::v1::ExportTraceServiceRequest;
 use opentelemetry_proto::tonic::common::v1::any_value::Value;
 use prost::Message;
 use rolly::TelemetrySink;
-use rolly_tracing::{build_layer, LayerConfig};
-use tracing_subscriber::layer::SubscriberExt;
+use rolly_tracing::{build_layer, LayerConfig, LogLevel};
+use tracing_log::NormalizeEvent;
+use tracing_subscriber::filter::LevelFilter;
+use tracing_subscriber::layer::{Context, SubscriberExt};
+use tracing_subscriber::Layer;
 
 #[derive(Default)]
 struct Captured {
@@ -36,6 +39,7 @@ struct Span {
     trace_id: Vec<u8>,
     parent_span_id: Vec<u8>,
     span_id: Vec<u8>,
+    events: Vec<String>,
 }
 
 impl Captured {
@@ -75,6 +79,7 @@ impl Captured {
                     trace_id: span.trace_id.clone(),
                     parent_span_id: span.parent_span_id.clone(),
                     span_id: span.span_id.clone(),
+                    events: span.events.iter().map(|event| event.name.clone()).collect(),
                 });
             }
         }
@@ -82,11 +87,11 @@ impl Captured {
     }
 }
 
-fn capture(filter: Option<&str>, emit: impl FnOnce()) -> Arc<Captured> {
+fn capture(filter: Option<LogLevel>, emit: impl FnOnce()) -> Arc<Captured> {
     let sink = Arc::new(Captured::default());
     let mut config = LayerConfig::default();
     if let Some(filter) = filter {
-        config.otlp_filter = filter.into();
+        config.otlp_log_level = filter;
     }
     let subscriber = tracing_subscriber::registry().with(build_layer(&config, sink.clone()));
     tracing::subscriber::with_default(subscriber, emit);
@@ -105,19 +110,30 @@ fn info_and_above_are_exported_by_default() {
 }
 
 #[test]
-fn directives_select_levels_per_target() {
-    let sink = capture(Some("warn,my_app=debug"), || {
-        tracing::info!("hidden info");
-        tracing::warn!("visible warn");
-        tracing::debug!(target: "my_app::db", "visible app debug");
-        tracing::trace!(target: "my_app::db", "hidden app trace");
-    });
-    assert_eq!(sink.log_bodies(), ["visible warn", "visible app debug"]);
+fn log_threshold_does_not_change_traces_or_span_events() {
+    for level in [LogLevel::Off, LogLevel::Info, LogLevel::Trace] {
+        let sink = capture(Some(level), || {
+            tracing::debug_span!("app span").in_scope(|| {
+                tracing::trace!("app event");
+                tracing::error!(target: "reqwest::connect", "hidden transport event");
+                tracing::error!(target: "rolly_tokio::diagnostics", "hidden exporter diagnostic");
+            });
+        });
+        let spans = sink.spans();
+        assert_eq!(spans.len(), 1);
+        assert_eq!(spans[0].name, "app span");
+        assert_eq!(spans[0].events, ["app event"]);
+        if level == LogLevel::Trace {
+            assert_eq!(sink.log_bodies(), ["app event"]);
+        } else {
+            assert!(sink.log_bodies().is_empty());
+        }
+    }
 }
 
 #[test]
 fn exporter_crates_are_never_exported() {
-    let sink = capture(Some("trace"), || {
+    let sink = capture(Some(LogLevel::Trace), || {
         tracing::error!(target: "hyper_util::client::legacy", "hidden hyper_util");
         tracing::error!(target: "reqwest::connect", "hidden reqwest");
         tracing::error!(target: "rustls", "hidden rustls");
@@ -137,7 +153,7 @@ fn exporter_crates_are_never_exported() {
 fn spans_under_a_filtered_span_stay_in_its_trace() {
     let sink = capture(None, || {
         tracing::info_span!("outer").in_scope(|| {
-            tracing::debug_span!("hidden middle").in_scope(|| {
+            tracing::debug_span!(target: "hyper", "hidden middle").in_scope(|| {
                 tracing::info_span!("inner").in_scope(|| {});
             });
         });
@@ -153,8 +169,54 @@ fn spans_under_a_filtered_span_stay_in_its_trace() {
     );
 }
 
+/// A local layer with no filter, like an application's own log output. It
+/// records the original target of every event it sees.
+#[derive(Clone, Default)]
+struct LocalTargets(Arc<Mutex<Vec<String>>>);
+
+impl<S: tracing::Subscriber> Layer<S> for LocalTargets {
+    fn on_event(&self, event: &tracing::Event<'_>, _: Context<'_, S>) {
+        let normalized = event.normalized_metadata();
+        let metadata = normalized.as_ref().unwrap_or(event.metadata());
+        self.0.lock().unwrap().push(metadata.target().to_string());
+    }
+}
+
 #[test]
-fn invalid_directives_are_reported() {
-    assert!(rolly_tracing::validate_otlp_filter("info,my_app=debug").is_ok());
-    assert!(rolly_tracing::validate_otlp_filter("my_app=loud").is_err());
+fn bridged_exporter_records_reach_local_layers_but_not_otlp() {
+    // Forward `log` records into tracing, as `rolly_tokio::init` does.
+    let _ = tracing_log::LogTracer::init();
+    // A local layer without a filter, and one with its own per-layer filter
+    // like rolly's stderr output.
+    for filtered in [false, true] {
+        let sink = Arc::new(Captured::default());
+        let mut config = LayerConfig::default();
+        config.log_to_stderr = false;
+        config.otlp_log_level = LogLevel::Trace;
+        let local = LocalTargets::default();
+        let local_layer: Box<dyn Layer<_> + Send + Sync> = if filtered {
+            Box::new(local.clone().with_filter(LevelFilter::TRACE))
+        } else {
+            Box::new(local.clone())
+        };
+        let subscriber = tracing_subscriber::registry()
+            .with(build_layer(&config, sink.clone()))
+            .with(local_layer);
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::info_span!("app span").in_scope(|| {
+                log::warn!(target: "reqwest::connect", "bridged reqwest warning");
+                log::warn!(target: "my_app", "bridged app warning");
+            });
+        });
+
+        // The local layer gets both records, with their original targets.
+        let seen = local.0.lock().unwrap().clone();
+        assert!(seen.iter().any(|t| t == "reqwest::connect"), "{seen:?}");
+        assert!(seen.iter().any(|t| t == "my_app"), "{seen:?}");
+        // OTLP gets only the application's record, as a log and a span event.
+        assert_eq!(sink.log_bodies(), ["bridged app warning"]);
+        let spans = sink.spans();
+        assert_eq!(spans.len(), 1, "{spans:?}");
+        assert_eq!(spans[0].events, ["bridged app warning"]);
+    }
 }

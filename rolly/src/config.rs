@@ -20,8 +20,24 @@ pub enum Compression {
     Gzip,
 }
 
-/// Default for [`TelemetryConfig::otlp_filter`] and `rolly_tracing::LayerConfig::otlp_filter`.
-pub const DEFAULT_OTLP_FILTER: &str = "info";
+/// Minimum severity for OTLP log records, independent of the logging frontend.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub enum LogLevel {
+    /// Disable OTLP log records.
+    Off,
+    /// Export only errors.
+    Error,
+    /// Export warnings and errors.
+    Warn,
+    /// Export informational records, warnings and errors.
+    #[default]
+    Info,
+    /// Export debug records and above.
+    Debug,
+    /// Export all severities.
+    Trace,
+}
 
 /// Configuration for the telemetry stack.
 ///
@@ -90,12 +106,9 @@ pub struct TelemetryConfig {
     pub otlp_headers: OtlpHeaders,
     /// Compression for OTLP request bodies. Defaults to none.
     pub otlp_compression: Compression,
-    /// What is exported over OTLP, in `RUST_LOG` directive syntax: `"info"`
-    /// (the default), `"warn,my_app=debug"`, and so on. Applies to spans and
-    /// events. Spans and events of the HTTP crates the exporter sends with
-    /// (`hyper`, `reqwest`, `rustls` and so on) are never exported, whatever
-    /// this says: exporting them would start a new export after every export.
-    pub otlp_filter: String,
+    /// Minimum severity for OTLP log records. Defaults to [`LogLevel::Info`].
+    /// Does not affect stderr, traces, or events attached to spans.
+    pub otlp_log_level: LogLevel,
     /// Startup checks, memory budgets, export deadline and the opt-in disk
     /// spool.
     pub limits: ExporterLimits,
@@ -118,7 +131,7 @@ impl Default for TelemetryConfig {
             resource_attributes: Vec::new(),
             otlp_headers: OtlpHeaders::new(),
             otlp_compression: Compression::None,
-            otlp_filter: DEFAULT_OTLP_FILTER.to_string(),
+            otlp_log_level: LogLevel::Info,
             limits: ExporterLimits::default(),
         }
     }

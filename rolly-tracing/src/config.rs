@@ -31,13 +31,9 @@ pub struct LayerConfig {
     /// Probabilistic trace sampling rate (0.0–1.0). Defaults to 1.0.
     /// Does not affect OTLP log export.
     pub sampling_rate: f64,
-    /// What is exported over OTLP, in `RUST_LOG` directive syntax: `"info"`
-    /// (the default), `"warn,my_app=debug"`, and so on. Applies to spans and
-    /// events. Invalid directives are skipped; check them first with
-    /// [`crate::validate_otlp_filter`]. Spans and events of the HTTP crates the exporter sends with
-    /// (`hyper`, `reqwest`, `rustls` and so on) are never exported, whatever
-    /// this says: exporting them would start a new export after every export.
-    pub otlp_filter: String,
+    /// Minimum severity for OTLP log records. Defaults to [`rolly::LogLevel::Info`].
+    /// Does not affect stderr, traces, or events attached to spans.
+    pub otlp_log_level: rolly::LogLevel,
     /// Instrumentation scope name in exported OTLP data.
     pub scope_name: String,
     /// Instrumentation scope version.
@@ -69,7 +65,7 @@ impl Default for LayerConfig {
             environment: rolly::constants::defaults::ENVIRONMENT.to_string(),
             resource_attributes: Vec::new(),
             sampling_rate: 1.0,
-            otlp_filter: rolly::__private::DEFAULT_OTLP_FILTER.to_string(),
+            otlp_log_level: rolly::LogLevel::Info,
             scope_name: rolly::constants::scope::DEFAULT_NAME.to_string(),
             scope_version: rolly::constants::scope::DEFAULT_VERSION.to_string(),
         }

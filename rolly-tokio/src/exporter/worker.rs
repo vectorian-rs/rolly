@@ -15,7 +15,7 @@ use crate::buffer::{lock, Reservation};
 use crate::delivery::{self, Outcome, Verdict};
 use crate::spooler::{Spill, Spooler};
 
-use super::{Command, Shared, SnapshotHold, METRICS, SIGNALS};
+use super::{Ack, Shared, SnapshotHold, METRICS, SIGNALS};
 
 /// Dispatch slot for cumulative snapshots, after the signals in [`SIGNALS`].
 /// Snapshots go to the metrics endpoint.
@@ -36,32 +36,36 @@ pub(super) struct Worker {
 }
 
 /// Whether each endpoint looks down, kept with or without a disk spool so
-/// that each change is reported once on stderr.
+/// that each change is reported once.
 #[derive(Default)]
 struct Health {
     /// When an export first found the endpoint unavailable.
     down_since: [Option<Instant>; SIGNALS.len()],
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum HealthChange {
+    Down,
+    Back(Duration),
+}
+
 impl Health {
-    /// Record what a finished job learned about `endpoint`. Returns the line
-    /// to print if the endpoint went down or came back.
-    fn observe(&mut self, endpoint: usize, collector: &Collector, now: Instant) -> Option<String> {
-        let name = SIGNALS[endpoint].directory_name();
+    /// Record what a finished job learned and report only health transitions.
+    fn observe(
+        &mut self,
+        endpoint: usize,
+        collector: &Collector,
+        now: Instant,
+    ) -> Option<HealthChange> {
         let since = &mut self.down_since[endpoint];
         match (collector, *since) {
             (Collector::Down(_), None) => {
                 *since = Some(now);
-                Some(format!(
-                    "rolly-tokio: {name} endpoint is down; reporting again when it accepts an export"
-                ))
+                Some(HealthChange::Down)
             }
             (Collector::Answered, Some(down_at)) => {
                 *since = None;
-                let outage = now.saturating_duration_since(down_at).as_secs_f64();
-                Some(format!(
-                    "rolly-tokio: {name} endpoint is back: accepted an export after {outage:.1}s down"
-                ))
+                Some(HealthChange::Back(now.saturating_duration_since(down_at)))
             }
             _ => None,
         }
@@ -231,7 +235,7 @@ impl Worker {
 
     pub(super) async fn run(
         mut self,
-        mut rx: mpsc::Receiver<Command>,
+        mut rx: mpsc::Receiver<Ack>,
         mut shutdown: watch::Receiver<Option<Instant>>,
         flush_interval: Duration,
         disk: Option<SpoolConfig>,
@@ -260,9 +264,8 @@ impl Worker {
                 biased;
                 _ = shutdown.changed() => {},
                 command = rx.recv() => {
-                    let Some(Command(done)) = command else {
-                        let now = Instant::now();
-                        shared.request_shutdown(now.checked_add(shared.shutdown_timeout).unwrap_or(now));
+                    let Some(done) = command else {
+                        shared.request_shutdown(shared.shutdown_deadline());
                         continue;
                     };
                     if !done.is_closed() {
@@ -312,16 +315,22 @@ impl Worker {
         let (id, report) = match result {
             Ok((id, report)) => (id, Some(report)),
             Err(error) => {
-                eprintln!("rolly-tokio: export task failed: {error}");
+                tracing::error!(target: crate::DIAGNOSTICS, cancelled = error.is_cancelled(),
+                    "Export task failed");
                 (error.id(), None)
             }
         };
         if let Some(report) = &report {
-            let change = self
+            let signal = SIGNALS[report.signal].directory_name();
+            match self
                 .health
-                .observe(report.signal, &report.collector, Instant::now());
-            if let Some(line) = change {
-                eprintln!("{line}");
+                .observe(report.signal, &report.collector, Instant::now())
+            {
+                Some(HealthChange::Down) => tracing::warn!(target: crate::DIAGNOSTICS,
+                    signal, "Collector endpoint is down"),
+                Some(HealthChange::Back(duration)) => tracing::info!(target: crate::DIAGNOSTICS,
+                    signal, outage_seconds = duration.as_secs_f64(), "Collector endpoint is back"),
+                None => {}
             }
         }
         if let Some(disk) = &mut self.disk {
@@ -332,9 +341,8 @@ impl Worker {
     fn warn_if_full(&mut self) {
         if !self.warned_full && self.shared.full.load(Ordering::Relaxed) {
             self.warned_full = true;
-            eprintln!(
-                "rolly-tokio: export buffer full; dropping the oldest queued telemetry \
-                 (counted by telemetry_dropped_total)"
+            tracing::warn!(target: crate::DIAGNOSTICS,
+                "Export buffer full; dropping the oldest queued telemetry (counted by telemetry_dropped_total)"
             );
         }
     }
@@ -421,12 +429,10 @@ impl Worker {
                 _ => false,
             };
             if outcome != Outcome::Delivered {
-                let kept = if kept { "; kept on disk" } else { "" };
-                // Do not feed exporter diagnostics back through the tracing layer,
-                // or print request URLs or untrusted collector messages.
-                eprintln!(
-                    "rolly-tokio: {} export: {outcome}{kept}",
-                    SIGNALS[endpoint].directory_name()
+                // Outcome's Display omits request URLs and untrusted collector text.
+                tracing::warn!(target: crate::DIAGNOSTICS,
+                    signal = SIGNALS[endpoint].directory_name(), outcome = %outcome,
+                    kept_on_disk = kept, "Collector export did not complete cleanly"
                 );
             }
             let collector = match verdict {
@@ -526,16 +532,9 @@ async fn replay(
     let split = chunk.records > 1 && matches!(verdict, Verdict::Refused | Verdict::Unanswered);
     let settled = !split && matches!(verdict, Verdict::Taken | Verdict::Refused);
     if outcome != Outcome::Delivered {
-        let kept = if split {
-            "; retrying in smaller requests"
-        } else if settled {
-            ""
-        } else {
-            "; kept on disk"
-        };
-        eprintln!(
-            "rolly-tokio: {} export from disk: {outcome}{kept}",
-            SIGNALS[signal].directory_name()
+        tracing::warn!(target: crate::DIAGNOSTICS,
+            signal = SIGNALS[signal].directory_name(), outcome = %outcome,
+            retrying_smaller = split, kept_on_disk = !settled, "Collector replay did not complete cleanly"
         );
     }
     if settled {

@@ -23,6 +23,8 @@ tracing = "0.1"
 tracing-subscriber.workspace = true
 
 [dev-dependencies]
+log = "0.4"
+tracing-log = "0.2"
 rolly = { workspace = true, features = ["_bench"] }
 opentelemetry-proto = { workspace = true, features = ["logs", "metrics", "trace"] }
 prost = "0.14"

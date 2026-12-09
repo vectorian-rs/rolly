@@ -14,7 +14,8 @@ pub(crate) mod otlp_layer;
 mod subscriber;
 
 pub use config::LayerConfig;
-pub use subscriber::{build_layer, validate_otlp_filter};
+pub use rolly::LogLevel;
+pub use subscriber::build_layer;
 
 // ── Bench internals ─────────────────────────────────────────────────────
 

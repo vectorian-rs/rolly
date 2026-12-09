@@ -7,6 +7,8 @@ use reqwest::header::{HeaderMap, HeaderName, HeaderValue, CONTENT_ENCODING, RETR
 use reqwest::StatusCode;
 use rolly::{Compression, OtlpHeaders};
 use tokio::time::{sleep, timeout_at, Instant};
+use tracing::dispatcher::{self, Dispatch};
+use tracing::instrument::WithSubscriber;
 
 use crate::ack::{self, Ack};
 
@@ -53,12 +55,35 @@ pub(crate) enum Outcome {
     CompressionDeadline,
 }
 
+/// HTTP statuses that say the collector is temporarily unavailable.
+pub(crate) fn transient_status(status: u16) -> bool {
+    matches!(status, 429 | 502 | 503 | 504)
+}
+
+/// An OTLP export request with `body`, already gzipped when `gzipped`.
+pub(crate) fn export_request(
+    client: &reqwest::Client,
+    url: impl reqwest::IntoUrl,
+    body: Bytes,
+    gzipped: bool,
+) -> reqwest::RequestBuilder {
+    let request = client
+        .post(url)
+        .header("Content-Type", "application/x-protobuf")
+        .body(body);
+    if gzipped {
+        request.header(CONTENT_ENCODING, "gzip")
+    } else {
+        request
+    }
+}
+
 impl Outcome {
     /// Only explicitly transient failures are retried. A retry after
     /// `Disconnected` can duplicate data the collector already received.
     fn retryable(&self) -> bool {
         match self {
-            Self::Http(status) => matches!(status.as_u16(), 429 | 502 | 503 | 504),
+            Self::Http(status) => transient_status(status.as_u16()),
             Self::Unreachable | Self::Disconnected => true,
             _ => false,
         }
@@ -136,12 +161,20 @@ pub(crate) fn headers(headers: &OtlpHeaders) -> Result<HeaderMap, &'static str> 
 
 /// An HTTP client that sends `headers` with every request.
 pub(crate) fn client(headers: HeaderMap) -> Result<reqwest::Client, reqwest::Error> {
-    reqwest::Client::builder()
-        .default_headers(headers)
-        .redirect(reqwest::redirect::Policy::none())
-        .retry(reqwest::retry::never())
-        .build()
-        .map_err(reqwest::Error::without_url)
+    dispatcher::with_default(&Dispatch::none(), || {
+        reqwest::Client::builder()
+            .default_headers(headers)
+            .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never())
+            .build()
+            .map_err(reqwest::Error::without_url)
+    })
+}
+
+/// Silence the HTTP stack while polling Rolly-owned work. Reqwest can spawn
+/// detached connection tasks, so the OTLP layer also excludes transport targets.
+pub(crate) async fn without_transport_telemetry<F: std::future::Future>(future: F) -> F::Output {
+    future.with_subscriber(Dispatch::none()).await
 }
 
 /// Gzip `data` on the blocking pool, since a large batch would stall a
@@ -202,13 +235,8 @@ pub(crate) async fn upload(
     let result = timeout_at(deadline_at, async {
         let mut backoffs = BACKOFF.into_iter();
         loop {
-            let mut request = client
-                .post(url)
-                .header("Content-Type", "application/x-protobuf");
-            if gzipped {
-                request = request.header(CONTENT_ENCODING, "gzip");
-            }
-            let (failure, retry_after) = match request.body(data.clone()).send().await {
+            let request = export_request(client, url, data.clone(), gzipped);
+            let (failure, retry_after) = match request.send().await {
                 Ok(response) if response.status() == StatusCode::OK => {
                     // Never resend after a 200, whatever the acknowledgment says.
                     answered = true;
@@ -234,8 +262,8 @@ pub(crate) async fn upload(
             }
             sleep(delay).await;
         }
-    })
-    .await;
+    });
+    let result = without_transport_telemetry(result).await;
     let outcome = result.unwrap_or(if answered {
         Outcome::Unconfirmed
     } else {

@@ -8,7 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
-- `rolly-tracing`, a new crate with the `tracing` layer: `build_layer`, `LayerConfig` and `validate_otlp_filter`. It is the only rolly crate that depends on `tracing`.
+- `rolly-tracing`, a new crate with `build_layer` and `LayerConfig`. The core is logging-independent; the Tokio transport still uses `tracing` for diagnostics and HTTP suppression.
 - `rolly::metrics::set_trace_context_source` tells metric exemplars how to find the current trace context. `rolly-tracing` sets it when it builds its layer.
 - `rolly-tokio` has a default `tracing` feature for `init` and the re-exported layer. Without it, the exporter and metrics export build without `tracing`.
 - `rolly_tokio::init(config).await` is the one way to set up telemetry: it checks every configured endpoint, starts the exporter and installs the global subscriber, and returns `Result<TelemetryGuard, InitError>`. Each endpoint must resolve, accept a TCP connection, complete TLS for `https`, and answer an empty OTLP export with 2xx, sent with the configured headers and compression. Network failures and HTTP 429, 502, 503 and 504 are retried until `ExporterLimits::startup_timeout` (default 10 seconds); other statuses fail at once. `StartError::Unreachable` holds an `EndpointError` that names the signal and the failed `EndpointCheck`, never the URL.
@@ -24,9 +24,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Gzip request compression: `rolly::Compression`, set with `TelemetryConfig::otlp_compression`, `ExporterConfig::compression` or `MetricsConfig::compression`. Each request is compressed once, at the fastest gzip level, on Tokio's blocking pool and within its export deadline, and retries resend the same bytes. If compression uses up the deadline, nothing is sent, the batch is reported as failed, and the collector is not treated as unavailable. Spooled data is stored uncompressed. Off by default.
 
 ### Changed
-- **Breaking:** The `tracing` layer moved from `rolly` to `rolly-tracing`. `rolly` no longer depends on `tracing` or `tracing-subscriber`. Use `rolly_tracing::{build_layer, LayerConfig, validate_otlp_filter}`; `rolly-tokio` still re-exports them, so `rolly_tokio::build_layer` is unchanged.
+- **Breaking:** The `tracing` layer moved from `rolly` to `rolly-tracing`. `rolly` no longer depends on `tracing` or `tracing-subscriber`. Use `rolly_tracing::{build_layer, LayerConfig}`; `rolly-tokio` still re-exports them, so `rolly_tokio::build_layer` is unchanged.
 - **Breaking:** Metric registry warnings (an instrument registered as another type, options that differ from the first registration, a cardinality limit reached) go to stderr instead of being emitted as `tracing::warn!` events. A differing-options warning is printed once per process.
-- **Breaking:** OTLP export is filtered by the new `TelemetryConfig::otlp_filter` and `LayerConfig::otlp_filter` (`RUST_LOG` directive syntax, default `"info"`), for spans and events. Previously every level was exported, including `DEBUG` and `TRACE`. Set `"trace"` to keep the old behavior. `init` rejects invalid directives with `InitError::InvalidConfig`; `rolly::validate_otlp_filter` checks them for `build_layer` users.
+- **Breaking:** OTLP log records now default to `INFO`; set `otlp_log_level = LogLevel::Trace` to include application `DEBUG` and `TRACE` records again, or `LogLevel::Off` to disable log records. This does not change trace sampling, span events or stderr filtering.
 - **Breaking:** `init_global_once` and `try_init_global` are removed; use `init(config).await`. It returns an error instead of panicking, including when a global subscriber is already set.
 - **Breaking:** `TokioExporter::start`, `TokioExporter::start_with_limits` and `start_metrics` are `async` and check their endpoints the same way before starting. A collector that is down at startup is now an error.
 - **Breaking:** `ExporterLimits` moved to `rolly` (still available as `rolly_tokio::ExporterLimits`) and gained `startup_timeout`.
@@ -51,7 +51,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Breaking:** `MetricsRegistry::collect` and raw snapshot types are internal. Custom OTLP exporters can use `collect_and_encode_registry`; benchmarks can use `rolly::bench::collect_metrics` with `_bench`. There is no public API for reading individual metric values; tests that need them can decode the encoded request. Tokio's `ExportMessage` is now exposed only through `rolly_tokio::bench` with `_bench`.
 
 ### Fixed
-- The exporter no longer exports its own HTTP client's spans and events. hyper-util, reqwest and the other crates it sends with log during every export; those records were exported, which started the next export, so an idle service sent a log batch every flush interval forever, carrying the collector's host and port. These crates are now never exported, whatever `otlp_filter` says, also through `build_layer`.
+- Tokio exporter diagnostics now use structured, redacted `tracing` events under `rolly_tokio::diagnostics` instead of writing directly to stderr. The application subscriber controls the output; Rolly never sends these events through its own OTLP exporter.
+- Prevent HTTP transport diagnostics from feeding back into export. Suppress tracing while polling exporter HTTP work and exclude known transport targets from OTLP at every level, including bridged `log` records from detached HTTP tasks.
 - Trace ID and span ID generation returns `Option`; if randomness is unavailable, the tracing layer skips the affected spans rather than panicking.
 - Tokio exporters reject invalid HTTP(S) endpoints at startup without exposing their URLs. Export timeouts above one hour are rejected rather than risking deadline overflow.
 - OTLP logs are exported independently of trace sampling, retaining correlation IDs even when their trace is not exported.

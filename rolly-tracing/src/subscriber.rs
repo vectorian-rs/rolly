@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use tracing_subscriber::filter::{filter_fn, FilterExt};
+use tracing_subscriber::filter::filter_fn;
 use tracing_subscriber::{fmt, EnvFilter, Layer};
 
 use crate::otlp_layer::{OtlpLayer, OtlpLayerConfig};
@@ -23,8 +23,7 @@ pub fn build_layer(
     config: &LayerConfig,
     sink: Arc<dyn TelemetrySink>,
 ) -> impl tracing_subscriber::Layer<tracing_subscriber::Registry> {
-    // RUST_LOG filters stderr output only. OTLP export is filtered by
-    // `otlp_filter`, and traces are also sampled by `sampling_rate`.
+    // RUST_LOG filters stderr only; OTLP log severity is configured independently.
     let filtered_fmt = if config.log_to_stderr {
         let env_filter =
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
@@ -58,7 +57,13 @@ pub fn build_layer(
         scope_name: &config.scope_name,
         scope_version: &config.scope_version,
     })
-    .with_filter(otlp_filter(&config.otlp_filter));
+    .with_log_level(config.otlp_log_level)
+    // `log` records bridged by `LogTracer` share one callsite per level, but
+    // `LogTracer` asks `enabled` with the record's own target before each
+    // dispatch, so this also keeps bridged records out.
+    .with_filter(filter_fn(|metadata| {
+        !excluded_otlp_target(metadata.target())
+    }));
 
     Layer::and_then(filtered_fmt, otlp_layer)
 }
@@ -77,34 +82,13 @@ const EXPORTER_CRATES: [&str; 8] = [
     "want",
 ];
 
-/// Whether `target` belongs to one of [`EXPORTER_CRATES`]: the crate itself
-/// or one of its modules, so `hyper` does not match `hyperion`.
-pub(crate) fn from_exporter_crate(target: &str) -> bool {
-    EXPORTER_CRATES.iter().any(|name| {
-        target
-            .strip_prefix(name)
-            .is_some_and(|rest| rest.is_empty() || rest.starts_with("::"))
-    })
-}
-
-/// What the OTLP layer exports: `directives`, never the exporter's own
-/// crates. Invalid directives are skipped here; `rolly_tokio::init` rejects
-/// them with an error first.
-fn otlp_filter<S>(directives: &str) -> impl tracing_subscriber::layer::Filter<S>
-where
-    S: tracing::Subscriber + for<'a> tracing_subscriber::registry::LookupSpan<'a>,
-{
-    let directives = EnvFilter::builder().parse_lossy(directives);
-    directives.and(filter_fn(|metadata| {
-        !from_exporter_crate(metadata.target())
-    }))
-}
-
-/// Check `directives` the way [`build_layer`] reads
-/// [`LayerConfig::otlp_filter`].
-pub fn validate_otlp_filter(directives: &str) -> Result<(), &'static str> {
-    EnvFilter::builder()
-        .parse(directives)
-        .map(drop)
-        .map_err(|_| "otlp_filter: invalid filter directive")
+/// Exclude exporter diagnostics and transport crates, including their module
+/// targets, but not unrelated targets such as `hyperion`.
+fn excluded_otlp_target(target: &str) -> bool {
+    target == rolly::constants::EXPORTER_DIAGNOSTICS_TARGET
+        || EXPORTER_CRATES.iter().any(|name| {
+            target
+                .strip_prefix(name)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with("::"))
+        })
 }

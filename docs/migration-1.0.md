@@ -26,7 +26,7 @@ The global endpoint fields now hold `Option<OtlpEndpoint>`, not `Option<String>`
 
 The `tracing` layer moved out of `rolly` into the new `rolly-tracing` crate.
 
-- `rolly::build_layer`, `rolly::LayerConfig` and `rolly::validate_otlp_filter` are now `rolly_tracing::build_layer`, `rolly_tracing::LayerConfig` and `rolly_tracing::validate_otlp_filter`. `rolly-tokio` re-exports them with its default `tracing` feature, so `rolly_tokio::build_layer` keeps working.
+- `rolly::build_layer` and `rolly::LayerConfig` move to `rolly_tracing::build_layer` and `rolly_tracing::LayerConfig`. `rolly-tokio` re-exports them with its default `tracing` feature, so `rolly_tokio::build_layer` keeps working.
 - Applications that depended on `rolly` only for the layer (for example CLI tools with `NullSink`) add `rolly-tracing`.
 - Metric warnings (an instrument type conflict, options that differ from the first registration, a cardinality limit reached) are printed to stderr instead of being emitted as `tracing` events.
 - Exemplars find the current span through `rolly::metrics::set_trace_context_source`, which `rolly-tracing` calls when it builds its layer. Nothing changes for applications using the layer.
@@ -40,7 +40,9 @@ Replace `init_global_once` / `try_init_global` with `rolly_tokio::init(config).a
 - Replace numeric spool signal IDs with `rolly::spool::Signal`.
 - Remove `MetricsExportConfig::start_time`; the registry supplies the start time. Global metrics default to 60 seconds; set `metrics_flush_interval` if you need the former 10-second cadence. App-owned registries opt into exemplars with `MetricsRegistry::with_exemplars()`.
 - Use `collect_and_encode_registry` for custom OTLP metrics exporters; raw snapshots and test messages are not stable APIs. Set units and cardinality together with `InstrumentOptions`.
-- Trace sampling no longer suppresses OTLP log records. Trace and span ID generation returns `Option` when an ID cannot be generated.
+- Trace sampling no longer suppresses OTLP log records. The default OTLP log level is now `INFO`; set `config.otlp_log_level = rolly_tokio::LogLevel::Trace` to include application `DEBUG` and `TRACE` again. This setting does not affect traces, span events or stderr.
+- Tokio exporter diagnostics now use your tracing subscriber under `rolly_tokio::diagnostics`, instead of always writing to stderr. Enable that target in your subscriber (or use Rolly’s built-in stderr output). Rolly does not send its own diagnostics through OTLP.
+- Trace and span ID generation returns `Option` when an ID cannot be generated.
 - Rename queries for `deployment.environment` to `deployment.environment.name`. Add the old key as a separate resource attribute if dashboards still need it. The canonical custom key overrides the typed field.
 - To inspect the HTTP client error, use the standard error source chain. The public error no longer exposes a reqwest type.
 

@@ -20,7 +20,9 @@ pub mod spool;
 pub mod trace_id;
 pub(crate) mod use_metrics;
 
-pub use config::{Compression, ExporterLimits, InvalidOtlpEndpoint, OtlpEndpoint, TelemetryConfig};
+pub use config::{
+    Compression, ExporterLimits, InvalidOtlpEndpoint, LogLevel, OtlpEndpoint, TelemetryConfig,
+};
 pub use headers::OtlpHeaders;
 pub use metrics::{
     counter, gauge, histogram, Counter, Gauge, Histogram, InstrumentOptions, MetricsRegistry,
@@ -28,6 +30,7 @@ pub use metrics::{
 pub use metrics_export::{
     collect_and_encode_metrics, collect_and_encode_registry, MetricsExportConfig,
 };
+
 pub use use_metrics::{collect_use_metrics, UseMetricsState};
 
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -112,7 +115,6 @@ impl TelemetrySink for NullSink {
 /// other's exact versions and use these to build OTLP data.
 #[doc(hidden)]
 pub mod __private {
-    pub use crate::config::DEFAULT_OTLP_FILTER;
     pub use crate::otlp_log::{encode_export_logs_request, LogData, SeverityNumber};
     pub use crate::otlp_trace::{
         encode_export_trace_request, AnyValue, KeyValue, SpanData, SpanEvent, SpanKind, SpanStatus,

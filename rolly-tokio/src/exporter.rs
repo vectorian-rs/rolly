@@ -101,7 +101,7 @@ pub struct Exporter {
 
 #[derive(Clone)]
 enum Transport {
-    Http(mpsc::Sender<Command>, Arc<Shared>),
+    Http(mpsc::Sender<Ack>, Arc<Shared>),
     #[cfg(any(test, feature = "_bench"))]
     Test(mpsc::Sender<ExportMessage>),
 }
@@ -139,7 +139,7 @@ struct Prepared {
     config: ExporterConfig,
     limits: ExporterLimits,
     client: reqwest::Client,
-    urls: [Option<String>; 3],
+    urls: [Option<String>; SIGNALS.len()],
 }
 
 impl Prepared {
@@ -166,28 +166,26 @@ impl Prepared {
                 "export_timeout must be at most one hour",
             ));
         }
-        for (url, signal, message) in [
+        let endpoints = [
             (
                 &config.traces_url,
-                "traces",
                 "invalid traces endpoint: expected an absolute HTTP(S) URL",
             ),
             (
                 &config.logs_url,
-                "logs",
                 "invalid logs endpoint: expected an absolute HTTP(S) URL",
             ),
             (
                 &config.metrics_url,
-                "metrics",
                 "invalid metrics endpoint: expected an absolute HTTP(S) URL",
             ),
-        ] {
-            if let Some(url) = url {
-                OtlpEndpoint::validate_url(url).map_err(|_| StartError::InvalidConfig(message))?;
-                if reqwest::Url::parse(url).is_ok_and(|url| url.path() == "/") {
-                    eprintln!("rolly-tokio: {signal} endpoint has no non-root path; sending to /");
-                }
+        ];
+        for (signal, (url, message)) in SIGNALS.into_iter().zip(endpoints) {
+            let Some(url) = url else { continue };
+            OtlpEndpoint::validate_url(url).map_err(|_| StartError::InvalidConfig(message))?;
+            if reqwest::Url::parse(url).is_ok_and(|url| url.path() == "/") {
+                tracing::warn!(target: crate::DIAGNOSTICS, signal = signal.directory_name(),
+                    "Collector endpoint has no non-root path; sending to /");
             }
         }
 
@@ -265,7 +263,7 @@ impl Prepared {
             };
             tokio::select! {
                 biased;
-                _ = deadline => eprintln!("rolly-tokio: shutdown deadline expired; discarding unfinished telemetry"),
+                _ = deadline => tracing::warn!(target: crate::DIAGNOSTICS, "Shutdown deadline expired; discarding unfinished telemetry"),
                 _ = worker.run(rx, shutdown_rx, config.flush_interval, limits.disk) => {},
             }
         });
@@ -284,12 +282,11 @@ impl Drop for SnapshotHold {
     }
 }
 
+/// A flush request, answered once everything queued before it is settled.
 type Ack = oneshot::Sender<()>;
 
 // Control callers may wait for a slot, but no telemetry producer uses this queue.
 const CONTROL_CAPACITY: usize = 8;
-
-struct Command(Ack);
 
 impl Exporter {
     /// Start the exporter with the default limits. See
@@ -329,9 +326,8 @@ impl Exporter {
 
     /// Start without the endpoint checks, for tests whose collector is
     /// deliberately down.
-    #[cfg(any(test, feature = "_bench"))]
-    #[doc(hidden)]
-    pub fn start_unchecked(
+    #[cfg(test)]
+    pub(crate) fn start_unchecked(
         config: ExporterConfig,
         limits: ExporterLimits,
     ) -> Result<Self, StartError> {
@@ -414,7 +410,7 @@ impl Exporter {
     pub async fn flush(&self) {
         let (done, rx) = oneshot::channel();
         let sent = match &self.transport {
-            Transport::Http(tx, _) => tx.send(Command(done)).await.is_ok(),
+            Transport::Http(tx, _) => tx.send(done).await.is_ok(),
             #[cfg(any(test, feature = "_bench"))]
             Transport::Test(tx) => tx.send(ExportMessage::Flush(done)).await.is_ok(),
         };
@@ -424,13 +420,11 @@ impl Exporter {
     }
 
     pub(crate) fn shutdown_deadline(&self) -> Instant {
-        let duration = match &self.transport {
-            Transport::Http(_, shared) => shared.shutdown_timeout,
+        match &self.transport {
+            Transport::Http(_, shared) => shared.shutdown_deadline(),
             #[cfg(any(test, feature = "_bench"))]
-            Transport::Test(_) => Duration::from_secs(1),
-        };
-        let now = Instant::now();
-        now.checked_add(duration).unwrap_or(now)
+            Transport::Test(_) => Instant::now() + Duration::from_secs(1),
+        }
     }
 
     /// Stop the exporter after attempting delivery, within
@@ -532,6 +526,11 @@ impl std::error::Error for HttpClientError {
 }
 
 impl Shared {
+    /// `shutdown_timeout` from now; `Prepared::new` caps it at an hour.
+    fn shutdown_deadline(&self) -> Instant {
+        Instant::now() + self.shutdown_timeout
+    }
+
     fn request_shutdown(&self, deadline: Instant) -> Instant {
         self.shutdown.send_if_modified(|current| {
             if current.is_some_and(|at| at <= deadline) {
@@ -570,11 +569,9 @@ impl SnapshotSlot {
     fn replace(&self, data: Vec<u8>, wake: &Notify) {
         if data.len() > self.limit {
             if !self.warned_oversized.swap(true, Ordering::Relaxed) {
-                eprintln!(
-                    "rolly-tokio: dropping a {}-byte metrics snapshot over the {}-byte limit; \
-                     raise ExporterLimits::max_metrics_snapshot_bytes",
-                    data.len(),
-                    self.limit
+                tracing::warn!(target: crate::DIAGNOSTICS,
+                    snapshot_bytes = data.len(), limit_bytes = self.limit,
+                    "Dropping oversized metrics snapshot; raise ExporterLimits::max_metrics_snapshot_bytes"
                 );
             }
             rolly::increment_dropped_total();

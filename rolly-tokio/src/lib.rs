@@ -23,6 +23,9 @@ mod spooler;
 #[cfg(test)]
 mod test_http;
 
+// Kept out of Rolly's OTLP layer, which skips this target.
+pub(crate) const DIAGNOSTICS: &str = rolly::constants::EXPORTER_DIAGNOSTICS_TARGET;
+
 // Re-export the public API from the exporter module
 pub use exporter::Exporter as TokioExporter;
 pub use exporter::ExporterConfig;
@@ -36,7 +39,7 @@ pub use probe::{EndpointCheck, EndpointError};
 // Re-export everything from rolly core, and the tracing layer.
 pub use rolly::*;
 #[cfg(feature = "tracing")]
-pub use rolly_tracing::{build_layer, validate_otlp_filter, LayerConfig};
+pub use rolly_tracing::{build_layer, LayerConfig};
 
 #[cfg(feature = "_bench")]
 #[doc(hidden)]

@@ -72,8 +72,7 @@ impl From<StartError> for InitError {
 ///
 /// # Errors
 ///
-/// - [`InitError::InvalidConfig`] for a zero collection interval or an
-///   invalid [`otlp_filter`](TelemetryConfig::otlp_filter).
+/// - [`InitError::InvalidConfig`] for a zero collection interval.
 /// - [`InitError::Exporter`] if the exporter cannot start, including
 ///   [`StartError::Unreachable`] when an endpoint fails its checks.
 /// - [`InitError::SubscriberAlreadySet`] if a global tracing subscriber is
@@ -100,8 +99,6 @@ pub async fn init(config: TelemetryConfig) -> Result<TelemetryGuard, InitError> 
             "metrics_flush_interval must be > 0",
         ));
     }
-
-    rolly_tracing::validate_otlp_filter(&config.otlp_filter).map_err(InitError::InvalidConfig)?;
 
     let exporter = if export_traces || export_logs || export_metrics {
         Some(
@@ -137,7 +134,7 @@ pub async fn init(config: TelemetryConfig) -> Result<TelemetryGuard, InitError> 
     layer_config.environment = config.environment.clone();
     layer_config.resource_attributes = config.resource_attributes.clone();
     layer_config.sampling_rate = config.sampling_rate.unwrap_or(1.0);
-    layer_config.otlp_filter = config.otlp_filter.clone();
+    layer_config.otlp_log_level = config.otlp_log_level;
 
     let layer = rolly_tracing::build_layer(&layer_config, sink.clone());
 
