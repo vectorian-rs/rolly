@@ -15,8 +15,14 @@ use tokio::net::TcpListener;
 use tokio::time::timeout;
 use tracing_subscriber::{filter::filter_fn, layer::SubscriberExt, util::SubscriberInitExt, Layer};
 
-const DIAGNOSTICS: &str = "rolly_tokio::diagnostics";
+use common::contains;
+
+const DIAGNOSTICS: &str = rolly::constants::EXPORTER_DIAGNOSTICS_TARGET;
 const DOWN: &str = "HTTP/1.1 503 Service Unavailable\r\nRetry-After: 1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+
+fn assert_contains(body: &[u8], text: &str) {
+    assert!(contains(body, text), "missing {text:?}");
+}
 
 struct Output(Arc<Mutex<Vec<u8>>>);
 
@@ -28,14 +34,6 @@ impl Write for Output {
     fn flush(&mut self) -> io::Result<()> {
         Ok(())
     }
-}
-
-fn assert_contains(body: &[u8], text: &str) {
-    assert!(
-        body.windows(text.len())
-            .any(|bytes| bytes == text.as_bytes()),
-        "missing {text:?}"
-    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -135,9 +133,7 @@ async fn diagnostics_are_local_and_trace_export_goes_idle_after_replay() {
         assert_contains(&output, visible);
     }
     for private in ["private-marker", &addr.to_string()] {
-        assert!(!output
-            .windows(private.len())
-            .any(|bytes| bytes == private.as_bytes()));
+        assert!(!contains(&output, private), "printed {private:?}");
     }
     for hidden in [
         "Collector endpoint is down",
@@ -148,12 +144,7 @@ async fn diagnostics_are_local_and_trace_export_goes_idle_after_replay() {
         &addr.to_string(),
     ] {
         for payload in [&failed, &replayed, &logs, &traces] {
-            assert!(
-                !payload
-                    .windows(hidden.len())
-                    .any(|bytes| bytes == hidden.as_bytes()),
-                "exported {hidden:?}"
-            );
+            assert!(!contains(payload, hidden), "exported {hidden:?}");
         }
     }
 }

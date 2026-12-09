@@ -1494,6 +1494,7 @@ dependencies = [
  "crc32c",
  "criterion",
  "libc",
+ "log",
  "opentelemetry",
  "opentelemetry-proto",
  "opentelemetry_sdk",

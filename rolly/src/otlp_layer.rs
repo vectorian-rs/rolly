@@ -3,9 +3,8 @@ use std::time::SystemTime;
 use tracing::field::{Field, Visit};
 use tracing::span::{Attributes, Id, Record};
 use tracing::Subscriber;
-use tracing_log::NormalizeEvent;
 use tracing_subscriber::layer::Context;
-use tracing_subscriber::registry::LookupSpan;
+use tracing_subscriber::registry::{LookupSpan, SpanRef};
 use tracing_subscriber::Layer;
 
 use std::sync::Arc;
@@ -289,6 +288,18 @@ impl OtlpLayer {
         self.log_level = log_level;
         self
     }
+
+    /// Mark a span that has no trace context, so it and its children are
+    /// not exported, and count it as dropped.
+    fn untraced<S>(&self, span: &SpanRef<'_, S>)
+    where
+        S: for<'a> LookupSpan<'a>,
+    {
+        span.extensions_mut().insert(MissingTraceContext);
+        if self.export_traces {
+            crate::add_dropped_total(1);
+        }
+    }
 }
 
 impl<S> Layer<S> for OtlpLayer
@@ -301,22 +312,18 @@ where
         let mut visitor = FieldCollector::new();
         attrs.record(&mut visitor);
 
-        let parent = span.parent();
-        let parent_failed = parent
-            .as_ref()
-            .is_some_and(|parent| parent.extensions().get::<MissingTraceContext>().is_some());
-        if parent_failed {
-            span.extensions_mut().insert(MissingTraceContext);
-            if self.export_traces {
-                crate::add_dropped_total(1);
+        let parent_fields = match span.parent() {
+            Some(parent) => {
+                let extensions = parent.extensions();
+                if extensions.get::<MissingTraceContext>().is_some() {
+                    return self.untraced(&span);
+                }
+                extensions
+                    .get::<SpanFields>()
+                    .map(|f| (f.trace_id, f.span_id, f.sampled))
             }
-            return;
-        }
-        let parent_fields = parent.as_ref().and_then(|p| {
-            p.extensions()
-                .get::<SpanFields>()
-                .map(|f| (f.trace_id, f.span_id, f.sampled))
-        });
+            None => None,
+        };
 
         // Trace ID resolution order:
         // 1. Inherit from parent span (child spans always share the parent's trace)
@@ -327,10 +334,7 @@ where
             .or(visitor.trace_id)
             .or_else(|| random_trace_id(self.fill_id));
         let (Some(trace_id), Some(span_id)) = (trace_id, random_span_id(self.fill_id)) else {
-            span.extensions_mut().insert(MissingTraceContext);
-            if self.export_traces {
-                crate::add_dropped_total(1);
-            }
+            self.untraced(&span);
             static WARNED: std::sync::atomic::AtomicBool =
                 std::sync::atomic::AtomicBool::new(false);
             if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
@@ -396,15 +400,8 @@ where
     }
 
     fn on_event(&self, event: &tracing::Event<'_>, ctx: Context<'_, S>) {
-        let metadata = event.metadata();
-        let need_log = self.export_logs && *metadata.level() <= self.log_level;
+        let need_log = self.export_logs && *event.metadata().level() <= self.log_level;
         if !need_log && !self.export_traces {
-            return;
-        }
-        // LogTracer uses a generic callsite; the original target is stored
-        // on the event. Apply the same exclusion to native and bridged events.
-        let original = event.normalized_metadata();
-        if crate::subscriber::excluded_otlp_target(original.as_ref().unwrap_or(metadata).target()) {
             return;
         }
 

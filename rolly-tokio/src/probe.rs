@@ -10,13 +10,13 @@ use std::io;
 use std::time::Duration;
 
 use bytes::Bytes;
-use reqwest::header::CONTENT_ENCODING;
 use reqwest::Url;
 use rolly::Compression;
 use tokio::net::lookup_host;
 use tokio::time::{sleep, timeout_at, Instant};
 
 use crate::delivery::{self, Outcome};
+use crate::exporter::SIGNALS;
 
 /// The check an endpoint failed when the exporter started.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -82,16 +82,16 @@ impl Error for EndpointError {
     }
 }
 
-const SIGNALS: [&str; 3] = ["traces", "logs", "metrics"];
 const FIRST_BACKOFF: Duration = Duration::from_millis(100);
 const MAX_BACKOFF: Duration = Duration::from_secs(1);
 
 /// Check every configured URL (traces, logs, metrics order) concurrently,
-/// after `delivery::valid_endpoint` has accepted each one, retrying transient failures until `timeout` has passed. Returns the
-/// first failure in signal order.
+/// after `OtlpEndpoint::validate_url` has accepted each one, retrying
+/// transient failures until `timeout` has passed. Returns the first failure
+/// in signal order.
 pub(crate) async fn check_all(
     client: &reqwest::Client,
-    urls: &[Option<String>; 3],
+    urls: &[Option<String>; SIGNALS.len()],
     compression: Compression,
     timeout: Duration,
 ) -> Result<(), EndpointError> {
@@ -108,7 +108,10 @@ pub(crate) async fn check_all(
         let body = body.clone();
         async move {
             match &urls[signal] {
-                Some(url) => check(client, SIGNALS[signal], url, body, gzipped, deadline).await,
+                Some(url) => {
+                    let signal = SIGNALS[signal].directory_name();
+                    check(client, signal, url, body, gzipped, deadline).await
+                }
                 None => Ok(()),
             }
         }
@@ -133,7 +136,7 @@ async fn check(
         check,
         source,
     };
-    // The exporter validated the URL (`delivery::valid_endpoint`) already.
+    // `Prepared::new` validated the URL with `OtlpEndpoint::validate_url`.
     let Ok(url) = Url::parse(url) else {
         return Err(error(EndpointCheck::Http, None));
     };
@@ -144,7 +147,7 @@ async fn check(
             Err(failure) => failure,
         };
         let retry = match check {
-            EndpointCheck::Status(status) => matches!(status, 429 | 502 | 503 | 504),
+            EndpointCheck::Status(status) => delivery::transient_status(status),
             _ => true,
         };
         let now = Instant::now();
@@ -176,13 +179,7 @@ async fn attempt(
         return Err((EndpointCheck::Dns, None));
     }
 
-    let mut request = client
-        .post(url.clone())
-        .header("Content-Type", "application/x-protobuf")
-        .body(body);
-    if gzipped {
-        request = request.header(CONTENT_ENCODING, "gzip");
-    }
+    let request = delivery::export_request(client, url.clone(), body, gzipped);
     let response = match timeout_at(deadline, request.send()).await {
         Ok(Ok(response)) => response,
         Ok(Err(error)) => {

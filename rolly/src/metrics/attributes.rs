@@ -97,14 +97,16 @@ pub(super) fn attrs_hash_unordered(attrs: &[(&str, &str)]) -> u64 {
     combined
 }
 
-/// Sort and own attribute pairs, wrapped in Arc for zero-copy snapshots.
+/// Own attribute pairs already normalized by [`unique_attrs`], wrapped in Arc
+/// for zero-copy snapshots.
 pub(super) fn owned_attrs(attrs: &[(&str, &str)]) -> Arc<Vec<(String, String)>> {
-    let mut owned: Vec<(String, String)> = attrs
-        .iter()
-        .map(|(k, v)| (k.to_string(), v.to_string()))
-        .collect();
-    owned.sort();
-    Arc::new(owned)
+    debug_assert!(attrs.windows(2).all(|pair| pair[0].0 < pair[1].0));
+    Arc::new(
+        attrs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect(),
+    )
 }
 
 /// Compare canonical attribute sets, distinguishing real hash collisions.

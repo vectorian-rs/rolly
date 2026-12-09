@@ -32,6 +32,8 @@ libc = "0.2"
 
 [dev-dependencies]
 criterion = { version = "0.5", features = ["html_reports"] }
+# Emits `log` records like the exporter's HTTP crates do.
+log = "0.4"
 opentelemetry.workspace = true
 opentelemetry_sdk.workspace = true
 opentelemetry-proto = { workspace = true, features = ["logs", "metrics", "trace"] }

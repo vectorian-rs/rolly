@@ -8,7 +8,10 @@ use opentelemetry_proto::tonic::collector::trace::v1::ExportTraceServiceRequest;
 use opentelemetry_proto::tonic::common::v1::any_value::Value;
 use prost::Message;
 use rolly::{build_layer, LayerConfig, LogLevel, TelemetrySink};
-use tracing_subscriber::layer::SubscriberExt;
+use tracing_log::NormalizeEvent;
+use tracing_subscriber::filter::LevelFilter;
+use tracing_subscriber::layer::{Context, SubscriberExt};
+use tracing_subscriber::Layer;
 
 #[derive(Default)]
 struct Captured {
@@ -163,4 +166,56 @@ fn spans_under_a_filtered_span_stay_in_its_trace() {
         inner.parent_span_id, outer.span_id,
         "inner's parent is outer"
     );
+}
+
+/// A local layer with no filter, like an application's own log output. It
+/// records the original target of every event it sees.
+#[derive(Clone, Default)]
+struct LocalTargets(Arc<Mutex<Vec<String>>>);
+
+impl<S: tracing::Subscriber> Layer<S> for LocalTargets {
+    fn on_event(&self, event: &tracing::Event<'_>, _: Context<'_, S>) {
+        let normalized = event.normalized_metadata();
+        let metadata = normalized.as_ref().unwrap_or(event.metadata());
+        self.0.lock().unwrap().push(metadata.target().to_string());
+    }
+}
+
+#[test]
+fn bridged_exporter_records_reach_local_layers_but_not_otlp() {
+    // Forward `log` records into tracing, as `rolly_tokio::init` does.
+    let _ = tracing_log::LogTracer::init();
+    // A local layer without a filter, and one with its own per-layer filter
+    // like rolly's stderr output.
+    for filtered in [false, true] {
+        let sink = Arc::new(Captured::default());
+        let mut config = LayerConfig::default();
+        config.log_to_stderr = false;
+        config.otlp_log_level = LogLevel::TRACE;
+        let local = LocalTargets::default();
+        let local_layer: Box<dyn Layer<_> + Send + Sync> = if filtered {
+            Box::new(local.clone().with_filter(LevelFilter::TRACE))
+        } else {
+            Box::new(local.clone())
+        };
+        let subscriber = tracing_subscriber::registry()
+            .with(build_layer(&config, sink.clone()))
+            .with(local_layer);
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::info_span!("app span").in_scope(|| {
+                log::warn!(target: "reqwest::connect", "bridged reqwest warning");
+                log::warn!(target: "my_app", "bridged app warning");
+            });
+        });
+
+        // The local layer gets both records, with their original targets.
+        let seen = local.0.lock().unwrap().clone();
+        assert!(seen.iter().any(|t| t == "reqwest::connect"), "{seen:?}");
+        assert!(seen.iter().any(|t| t == "my_app"), "{seen:?}");
+        // OTLP gets only the application's record, as a log and a span event.
+        assert_eq!(sink.log_bodies(), ["bridged app warning"]);
+        let spans = sink.spans();
+        assert_eq!(spans.len(), 1, "{spans:?}");
+        assert_eq!(spans[0].events, ["bridged app warning"]);
+    }
 }

@@ -15,7 +15,7 @@ use crate::buffer::{lock, Reservation};
 use crate::delivery::{self, Outcome, Verdict};
 use crate::spooler::{Spill, Spooler};
 
-use super::{Command, Shared, SnapshotHold, METRICS, SIGNALS};
+use super::{Ack, Shared, SnapshotHold, METRICS, SIGNALS};
 
 /// Dispatch slot for cumulative snapshots, after the signals in [`SIGNALS`].
 /// Snapshots go to the metrics endpoint.
@@ -235,7 +235,7 @@ impl Worker {
 
     pub(super) async fn run(
         mut self,
-        mut rx: mpsc::Receiver<Command>,
+        mut rx: mpsc::Receiver<Ack>,
         mut shutdown: watch::Receiver<Option<Instant>>,
         flush_interval: Duration,
         disk: Option<SpoolConfig>,
@@ -264,9 +264,8 @@ impl Worker {
                 biased;
                 _ = shutdown.changed() => {},
                 command = rx.recv() => {
-                    let Some(Command(done)) = command else {
-                        let now = Instant::now();
-                        shared.request_shutdown(now.checked_add(shared.shutdown_timeout).unwrap_or(now));
+                    let Some(done) = command else {
+                        shared.request_shutdown(shared.shutdown_deadline());
                         continue;
                     };
                     if !done.is_closed() {

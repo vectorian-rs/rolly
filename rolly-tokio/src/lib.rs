@@ -18,8 +18,8 @@ mod spooler;
 #[cfg(test)]
 mod test_http;
 
-// Kept out of Rolly's OTLP layer by rolly::subscriber.
-pub(crate) const DIAGNOSTICS: &str = "rolly_tokio::diagnostics";
+// Kept out of Rolly's OTLP layer, which skips this target.
+pub(crate) const DIAGNOSTICS: &str = rolly::constants::EXPORTER_DIAGNOSTICS_TARGET;
 
 // Re-export the public API from the exporter module
 pub use exporter::Exporter as TokioExporter;

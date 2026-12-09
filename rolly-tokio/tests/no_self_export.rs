@@ -6,13 +6,9 @@ mod common;
 use std::sync::Arc;
 use std::time::Duration;
 
+use common::contains;
 use rolly_tokio::TelemetryConfig;
 use tokio::net::TcpListener;
-
-fn contains(body: &[u8], text: &str) -> bool {
-    body.windows(text.len())
-        .any(|window| window == text.as_bytes())
-}
 
 #[tokio::test(flavor = "multi_thread")]
 async fn an_idle_app_stops_exporting_and_never_exports_the_http_client() {

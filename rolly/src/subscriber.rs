@@ -56,6 +56,9 @@ pub fn build_layer(
         scope_version: &config.scope_version,
     })
     .with_log_level(config.otlp_log_level)
+    // `log` records bridged by `LogTracer` share one callsite per level, but
+    // `LogTracer` asks `enabled` with the record's own target before each
+    // dispatch, so this also keeps bridged records out.
     .with_filter(filter_fn(|metadata| {
         !excluded_otlp_target(metadata.target())
     }));
@@ -79,8 +82,8 @@ const EXPORTER_CRATES: [&str; 8] = [
 
 /// Exclude exporter diagnostics and transport crates, including their module
 /// targets, but not unrelated targets such as `hyperion`.
-pub(crate) fn excluded_otlp_target(target: &str) -> bool {
-    target == "rolly_tokio::diagnostics"
+fn excluded_otlp_target(target: &str) -> bool {
+    target == crate::constants::EXPORTER_DIAGNOSTICS_TARGET
         || EXPORTER_CRATES.iter().any(|name| {
             target
                 .strip_prefix(name)

@@ -7,6 +7,13 @@ use tokio::net::TcpListener;
 pub type Request = (String, Vec<(String, String)>, Vec<u8>);
 pub const OK: &str = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
 
+/// Whether `text` occurs in `body`.
+#[allow(dead_code)]
+pub fn contains(body: &[u8], text: &str) -> bool {
+    body.windows(text.len())
+        .any(|window| window == text.as_bytes())
+}
+
 /// Capture requests and send each scripted raw response, then return HTTP 200.
 #[allow(dead_code)]
 pub fn spawn_request_server(
@@ -87,21 +94,14 @@ pub fn is_startup_check(headers: &[(String, String)], body: &[u8]) -> bool {
 /// Accept connections, answering the exporter's startup checks with 200,
 /// and return the first other request: its stream, path, headers and body.
 #[allow(dead_code)]
-pub async fn accept_export(
-    listener: &TcpListener,
-) -> (
-    tokio::net::TcpStream,
-    (String, Vec<(String, String)>, Vec<u8>),
-) {
+pub async fn accept_export(listener: &TcpListener) -> (tokio::net::TcpStream, Request) {
     loop {
         let (mut stream, _) = listener.accept().await.unwrap();
         let Some(request) = read_http_request(&mut stream).await else {
             continue;
         };
         if is_startup_check(&request.1, &request.2) {
-            let _ = stream
-                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-                .await;
+            let _ = stream.write_all(OK.as_bytes()).await;
             continue;
         }
         return (stream, request);
