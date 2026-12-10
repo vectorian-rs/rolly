@@ -104,7 +104,7 @@ impl Envelope {
 
 /// Largest scratch buffer a thread keeps between requests. A larger request
 /// is still encoded in it, and the buffer becomes the request.
-const MAX_SCRATCH_BYTES: usize = 64 * 1024;
+const MAX_SCRATCH_BYTES: usize = 16 * 1024;
 
 thread_local! {
     static SCRATCH: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
