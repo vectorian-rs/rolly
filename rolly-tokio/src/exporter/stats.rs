@@ -8,7 +8,7 @@ use tokio::time::Instant;
 
 use super::SIGNALS;
 use crate::buffer::lock;
-use crate::delivery::Verdict;
+use crate::delivery::Outcome;
 
 /// A point-in-time view of an exporter, for health checks and dashboards.
 ///
@@ -38,11 +38,11 @@ pub struct EndpointStats {
     /// Bytes waiting in memory for upload, charged as in
     /// [`ExporterLimits::max_buffered_bytes`](rolly::ExporterLimits::max_buffered_bytes).
     pub queued_bytes: usize,
-    /// Requests the collector took, including disk replays and metric
-    /// snapshots. Partial rejections count here.
+    /// Requests with a valid success acknowledgment, including disk replays
+    /// and metric snapshots. Collector warnings and partial rejections count here.
     pub exports_accepted: u64,
-    /// Requests that ended any other way: refused, unanswered, unavailable,
-    /// or failed in transport.
+    /// Requests that ended any other way, including an HTTP 200 response
+    /// whose acknowledgment could not confirm delivery.
     pub exports_failed: u64,
     /// How long the endpoint has looked unavailable, or `None` while it
     /// answers. Set by the first failure that says it is down; cleared by
@@ -81,20 +81,24 @@ pub(super) enum HealthChange {
 pub(super) struct Stats(Mutex<[Counters; SIGNALS.len()]>);
 
 impl Stats {
-    /// Record a finished job: the verdict of its upload, if it made one,
+    /// Record a finished job: the outcome of its upload, if it made one,
     /// and what it says about the endpoint. Returns the endpoint's health
     /// change, if any, so each outage is reported once.
     pub(super) fn record(
         &self,
         endpoint: usize,
-        verdict: Option<Verdict>,
+        outcome: Option<&Outcome>,
         availability: Availability,
         now: Instant,
     ) -> Option<HealthChange> {
         let mut counters = lock(&self.0);
         let counters = &mut counters[endpoint];
-        match verdict {
-            Some(Verdict::Taken) => counters.accepted += 1,
+        // A 200 with an invalid acknowledgment is not retried, but is not
+        // confirmed delivery either. Count it independently of the replay verdict.
+        match outcome {
+            Some(Outcome::Delivered | Outcome::Warning | Outcome::PartialRejection(_)) => {
+                counters.accepted += 1;
+            }
             Some(_) => counters.failed += 1,
             None => {}
         }

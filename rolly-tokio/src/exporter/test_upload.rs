@@ -613,6 +613,49 @@ async fn endpoint_outages_are_reported_when_they_start_and_end() {
 }
 
 #[tokio::test]
+async fn unconfirmed_ack_is_counted_as_failed_without_retrying_or_spooling() {
+    use crate::test_http::{read_request_with_headers, reply, TempDir};
+    use rolly::spool::{Spool, SpoolConfig};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::AsyncWriteExt;
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = listener.local_addr().unwrap();
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let seen = attempts.clone();
+    let server = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let _ = read_request_with_headers(&mut stream).await;
+            seen.fetch_add(1, Ordering::SeqCst);
+            // An HTTP success with a truncated OTLP acknowledgment.
+            let _ = stream.write_all(&reply("200 OK", "", &[0x0a])).await;
+        }
+    });
+    let dir = TempDir::new("unconfirmed-ack-stats");
+    let spool_config = SpoolConfig::new(dir.0.clone());
+    let mut limits = ExporterLimits::default();
+    limits.disk = Some(spool_config.clone());
+    let exporter = Exporter::start_unchecked(
+        test_config(Some(format!("http://{base}/v1/traces")), None),
+        limits,
+    )
+    .unwrap();
+    exporter.send_traces(vec![1; 4]);
+    exporter.flush().await;
+
+    let traces = exporter.stats().traces;
+    assert_eq!((traces.exports_accepted, traces.exports_failed), (0, 1));
+    assert_eq!(traces.down_for, None, "the endpoint did answer");
+    exporter.shutdown().await;
+    assert_eq!(attempts.load(Ordering::SeqCst), 1);
+    assert!(!Spool::open(spool_config)
+        .unwrap()
+        .has_data(rolly::spool::Signal::Traces));
+    server.abort();
+}
+
+#[tokio::test]
 async fn stats_follow_an_outage_and_its_recovery() {
     use crate::test_http::collector;
     use std::sync::atomic::Ordering;

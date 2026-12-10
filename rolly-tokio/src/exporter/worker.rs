@@ -364,7 +364,7 @@ impl Worker {
             let attempt = report.attempt.as_ref();
             let change = self.shared.stats.record(
                 endpoint,
-                attempt.map(|a| a.outcome.verdict()),
+                attempt.map(|a| &a.outcome),
                 report.collector.availability(),
                 now,
             );

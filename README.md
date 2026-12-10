@@ -357,7 +357,7 @@ The policy: diagnostics never repeat per batch, carry no URLs, credentials or co
 
 Each Collector endpoint (traces, logs, metrics) is tracked separately. It counts as down after no connection, no answer in time, or HTTP 429, 502, 503 or 504, and back once it takes or refuses a request. Other failures, such as HTTP 401 or 500, neither start nor end an outage.
 
-**Exporter health:** `TokioExporter::stats()`, or `TelemetryGuard::exporter_stats()` after `init`, returns an `ExporterStats`: per endpoint whether it is configured, its queued bytes, requests accepted and failed (including replays and metric snapshots) and how long it has looked down; plus bytes in flight and `telemetry_dropped_total()`. It takes two short locks, so a health check can read it on every probe:
+**Exporter health:** `TokioExporter::stats()`, or `TelemetryGuard::exporter_stats()` after `init`, returns an `ExporterStats`: per endpoint whether it is configured, its queued bytes, requests accepted and failed (including replays and metric snapshots) and how long it has looked down; plus bytes in flight and `telemetry_dropped_total()`. An unconfirmed HTTP 200 counts as failed for these stats even though it is not retried or spooled. Reading stats takes two short locks:
 
 ```rust
 # #[tokio::main]
