@@ -26,6 +26,7 @@ taken right after the change's commit.
 | 4. No attribute clone for log + span event | 1212 | 1433 | 4098 | 4045 |
 | 5. Experiment: no per-poll `Dispatch::none` (not kept) | – | – | 4123 | 4064 |
 | 5. Same run, `Dispatch::none` kept | – | – | 4045 | 4032 |
+| 6. Exemplar context read without `Span::current()` | 1154 | 1390 | 4014 | 3984 |
 
 ## Allocations and request bytes per request
 
@@ -36,6 +37,7 @@ taken right after the change's commit.
 | 2. Static strings borrowed | 4.0 | 4.6 | 62.0 | 766 |
 | 3. Scratch encode buffer, sized attribute lists | 4.0 | 4.5 | 43.0 | 766 |
 | 4. No attribute clone for log + span event | 4.0 | 4.4 | 38.0 | 766 |
+| 6. Exemplar context read without `Span::current()` | 4.0 | 4.3 | 38.0 | 766 |
 
 ## Notes
 
