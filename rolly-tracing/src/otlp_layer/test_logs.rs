@@ -25,6 +25,19 @@ fn layer_captures_event_and_sends_log() {
 }
 
 #[test]
+fn stderr_layer_does_not_limit_otlp_logs() {
+    let (sink, rx) = mock_sink();
+    let config = crate::LayerConfig {
+        log_to_stderr: true,
+        otlp_log_level: crate::LogLevel::Debug,
+        ..crate::LayerConfig::default()
+    };
+    let subscriber = tracing_subscriber::registry().with(crate::build_layer(&config, sink));
+    tracing::subscriber::with_default(subscriber, || tracing::debug!("export debug event"));
+    assert!(matches!(rx.try_recv(), Ok(MockMessage::Logs(_))));
+}
+
+#[test]
 fn layer_event_inside_span_carries_trace_context() {
     let (sink, rx) = mock_sink();
     let layer = OtlpLayer::new(test_config(sink));

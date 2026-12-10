@@ -67,6 +67,8 @@ Configuring rolly is two steps:
 
 `TelemetryConfig` is the only input. rolly never reads environment variables or config files, except that `RUST_LOG` filters the optional JSON output on stderr (`log_to_stderr`); load settings from wherever your application keeps them and assign them to the config (see [Loading settings from environment variables](#loading-settings-from-environment-variables)).
 
+For example, `RUST_LOG=warn,my_app=debug` shows warnings and errors by default and debug output for targets starting with `my_app`. Span and field selectors are not supported; an unset, empty, or invalid filter falls back to `info`. This only affects stderr, not OTLP export.
+
 The config says where each signal goes:
 
 | Field | Value |

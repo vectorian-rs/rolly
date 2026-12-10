@@ -19,7 +19,7 @@ mod_module_files = "warn"
 rolly = { path = "rolly", version = "=0.16.0" }
 rolly-tracing = { path = "rolly-tracing", version = "=0.16.0" }
 # JSON-only formatting; retain the log bridge and smallvec optimization.
-tracing-subscriber = { version = "0.3", default-features = false, features = ["env-filter", "fmt", "json", "registry", "smallvec", "tracing-log"] }
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "json", "registry", "smallvec", "tracing-log"] }
 
 # Shared test/benchmark dependencies: generated messages, not gRPC clients.
 opentelemetry = { version = "0.31", default-features = false, features = ["metrics"] }

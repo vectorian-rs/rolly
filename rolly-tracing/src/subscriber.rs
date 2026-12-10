@@ -2,13 +2,22 @@
 
 use std::sync::Arc;
 
-use tracing_subscriber::filter::filter_fn;
-use tracing_subscriber::{fmt, EnvFilter, Layer};
+use tracing_subscriber::filter::{filter_fn, LevelFilter, Targets};
+use tracing_subscriber::{fmt, Layer};
 
 use crate::otlp_layer::{OtlpLayer, OtlpLayerConfig};
 use rolly::TelemetrySink;
 
 use crate::LayerConfig;
+
+fn stderr_filter(spec: Option<&str>) -> Targets {
+    spec.map(str::trim)
+        // Targets can interpret bracketed span selectors as literal target names.
+        // Reject them rather than silently accepting a rule that will never match.
+        .filter(|s| !s.is_empty() && !s.contains(['[', ']']))
+        .and_then(|s| s.parse().ok())
+        .unwrap_or_else(|| Targets::new().with_default(LevelFilter::INFO))
+}
 
 /// Build telemetry layers without installing a global subscriber.
 ///
@@ -25,15 +34,14 @@ pub fn build_layer(
 ) -> impl tracing_subscriber::Layer<tracing_subscriber::Registry> {
     // RUST_LOG filters stderr only; OTLP log severity is configured independently.
     let filtered_fmt = if config.log_to_stderr {
-        let env_filter =
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+        let targets = stderr_filter(std::env::var("RUST_LOG").ok().as_deref());
         let fmt_layer = fmt::layer()
             .json()
             .with_target(true)
             .with_current_span(true)
             .with_span_list(false)
             .with_writer(std::io::stderr)
-            .with_filter(env_filter);
+            .with_filter(targets);
         Some(fmt_layer)
     } else {
         None
@@ -91,4 +99,35 @@ fn excluded_otlp_target(target: &str) -> bool {
                 .strip_prefix(name)
                 .is_some_and(|rest| rest.is_empty() || rest.starts_with("::"))
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tracing::Level;
+
+    #[test]
+    fn missing_or_invalid_stderr_filter_defaults_to_info() {
+        for spec in [
+            None,
+            Some(""),
+            Some("app=invalid"),
+            Some("[request]=debug"),
+            Some("warn,[request{tenant_id=42}]=debug"),
+        ] {
+            let filter = stderr_filter(spec);
+            assert!(filter.would_enable("app", &Level::INFO));
+            assert!(!filter.would_enable("app", &Level::DEBUG));
+        }
+    }
+
+    #[test]
+    fn stderr_filter_accepts_levels_and_target_prefixes() {
+        assert!(!stderr_filter(Some("off")).would_enable("app", &Level::ERROR));
+        let filter = stderr_filter(Some("warn,app=debug"));
+        assert!(filter.would_enable("app::db", &Level::DEBUG));
+        assert!(filter.would_enable("other", &Level::WARN));
+        assert!(!filter.would_enable("other", &Level::INFO));
+        assert!(!stderr_filter(Some("app=debug")).would_enable("other", &Level::ERROR));
+    }
 }
