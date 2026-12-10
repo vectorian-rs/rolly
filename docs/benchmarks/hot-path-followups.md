@@ -22,6 +22,7 @@ taken right after the change's commit.
 | 0. Baseline (#79) | 1228 | 1497 | 6313 | 6212 |
 | 1. Resource and scope encoded once | 1254 | 1505 | 5268 | 5171 |
 | 2. Static strings borrowed | 1249 | 1468 | 4637 | 4619 |
+| 3. Scratch encode buffer, sized attribute lists | 1219 | 1453 | 4130 | 4119 |
 
 ## Allocations and request bytes per request
 
@@ -30,3 +31,4 @@ taken right after the change's commit.
 | 0. Baseline (#79) | 4.0 | 5.2 | 100.0 | 1384 |
 | 1. Resource and scope encoded once | 4.0 | 4.9 | 85.0 | 766 |
 | 2. Static strings borrowed | 4.0 | 4.6 | 62.0 | 766 |
+| 3. Scratch encode buffer, sized attribute lists | 4.0 | 4.5 | 43.0 | 766 |
