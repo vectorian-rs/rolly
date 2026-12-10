@@ -23,6 +23,7 @@ taken right after the change's commit.
 | 1. Resource and scope encoded once | 1254 | 1505 | 5268 | 5171 |
 | 2. Static strings borrowed | 1249 | 1468 | 4637 | 4619 |
 | 3. Scratch encode buffer, sized attribute lists | 1219 | 1453 | 4130 | 4119 |
+| 4. No attribute clone for log + span event | 1212 | 1433 | 4098 | 4045 |
 
 ## Allocations and request bytes per request
 
@@ -32,3 +33,4 @@ taken right after the change's commit.
 | 1. Resource and scope encoded once | 4.0 | 4.9 | 85.0 | 766 |
 | 2. Static strings borrowed | 4.0 | 4.6 | 62.0 | 766 |
 | 3. Scratch encode buffer, sized attribute lists | 4.0 | 4.5 | 43.0 | 766 |
+| 4. No attribute clone for log + span event | 4.0 | 4.4 | 38.0 | 766 |
