@@ -52,8 +52,7 @@ fuzz_target!(|data: &[u8]| {
         3 => "WARN",
         4 => "ERROR",
         _ => "FATAL",
-    }
-    .to_string();
+    };
 
     // Use remaining bytes as body
     let body_str = String::from_utf8_lossy(&data[pos..]).to_string();
@@ -64,7 +63,7 @@ fuzz_target!(|data: &[u8]| {
         severity_text,
         body: AnyValue::String(body_str),
         attributes: vec![KeyValue {
-            key: "fuzz".to_string(),
+            key: "fuzz".into(),
             value: AnyValue::Bool(true),
         }],
         trace_id,
@@ -72,7 +71,7 @@ fuzz_target!(|data: &[u8]| {
     };
 
     let resource_attrs = vec![KeyValue {
-        key: "service.name".to_string(),
+        key: "service.name".into(),
         value: AnyValue::String("fuzz-svc".to_string()),
     }];
 
