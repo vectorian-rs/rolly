@@ -123,6 +123,18 @@ fn an_empty_resource_and_scope_merge_too() {
 }
 
 #[test]
+fn requests_without_items_merge_into_the_empty_request() {
+    // An empty resource and scope, and no items: each request is a resource
+    // entry with an empty body, which carries nothing.
+    let empty = vec![0x0a, 0x00];
+    let merged = merge_requests(&[empty.clone(), empty.clone(), empty]);
+
+    assert!(merged.is_empty());
+    let request = ExportTraceServiceRequest::decode(merged.as_slice()).unwrap();
+    assert!(request.resource_spans.is_empty());
+}
+
+#[test]
 fn payloads_of_another_shape_are_copied_as_is() {
     let envelope = Envelope::new(&attrs("a"), "rolly", "1");
     // A resource entry with a schema URL (field 3), which merging would lose.

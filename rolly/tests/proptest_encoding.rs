@@ -305,3 +305,110 @@ proptest! {
         }
     }
 }
+
+// ── Merging requests ────────────────────────────────────────────────────
+
+mod merging {
+    use std::collections::BTreeMap;
+
+    use opentelemetry_proto::tonic::collector::trace::v1::ExportTraceServiceRequest;
+    use opentelemetry_proto::tonic::trace::v1::Span;
+    use proptest::prelude::*;
+    use prost::Message;
+    use rolly::__private::{merge_requests, Envelope};
+
+    use super::{arb_key_value, arb_span_data};
+
+    /// Envelopes that differ in resource, in scope, or in both, including
+    /// an empty one.
+    fn envelopes() -> Vec<Envelope> {
+        let service = |name: &str| {
+            vec![rolly::__private::KeyValue {
+                key: "service.name".into(),
+                value: rolly::__private::AnyValue::String(name.into()),
+            }]
+        };
+        vec![
+            Envelope::new(&service("a"), "rolly", "1"),
+            Envelope::new(&service("a"), "other", "1"),
+            Envelope::new(&service("b"), "rolly", "1"),
+            Envelope::new(&[], "", ""),
+        ]
+    }
+
+    /// A trace request from one of `envelopes()`.
+    fn arb_request() -> impl Strategy<Value = Vec<u8>> {
+        (
+            0..envelopes().len(),
+            proptest::collection::vec(arb_span_data(), 0..3),
+        )
+            .prop_map(|(envelope, spans)| envelopes()[envelope].traces(&spans))
+    }
+
+    /// A request, a request cut short, or arbitrary bytes.
+    fn arb_payload() -> impl Strategy<Value = Vec<u8>> {
+        prop_oneof![
+            arb_request(),
+            (arb_request(), any::<prop::sample::Index>()).prop_map(|(request, cut)| {
+                let len = cut.index(request.len().max(1));
+                request[..len].to_vec()
+            }),
+            proptest::collection::vec(any::<u8>(), 0..32),
+        ]
+    }
+
+    /// The spans of a trace request body under each encoded resource and
+    /// scope, in order.
+    fn spans_by_envelope(body: &[u8]) -> BTreeMap<(Vec<u8>, Vec<u8>), Vec<Span>> {
+        let request = ExportTraceServiceRequest::decode(body).unwrap();
+        let mut spans: BTreeMap<_, Vec<Span>> = BTreeMap::new();
+        for resource in request.resource_spans {
+            let resource_key = resource
+                .resource
+                .map(|r| r.encode_to_vec())
+                .unwrap_or_default();
+            for scope in resource.scope_spans {
+                let scope_key = scope.scope.map(|s| s.encode_to_vec()).unwrap_or_default();
+                let key = (resource_key.clone(), scope_key);
+                for span in scope.spans {
+                    spans.entry(key.clone()).or_default().push(span);
+                }
+            }
+        }
+        spans
+    }
+
+    proptest! {
+        #[test]
+        fn merged_requests_carry_the_same_spans_as_concatenated_ones(
+            payloads in proptest::collection::vec(arb_request(), 0..8),
+        ) {
+            let merged = merge_requests(&payloads);
+            let concatenated = payloads.concat();
+
+            prop_assert!(merged.len() <= concatenated.len());
+            prop_assert_eq!(spans_by_envelope(&merged), spans_by_envelope(&concatenated));
+        }
+
+        #[test]
+        fn merging_any_payloads_never_grows_the_body(
+            payloads in proptest::collection::vec(arb_payload(), 0..6),
+        ) {
+            let merged = merge_requests(&payloads);
+            prop_assert!(merged.len() <= payloads.concat().len());
+        }
+
+        #[test]
+        fn merging_keeps_resource_attributes(
+            attrs in proptest::collection::vec(arb_key_value(), 0..4),
+            spans in proptest::collection::vec(arb_span_data(), 1..4),
+        ) {
+            let envelope = Envelope::new(&attrs, "rolly", "1");
+            let payloads: Vec<_> = spans
+                .iter()
+                .map(|span| envelope.traces(std::slice::from_ref(span)))
+                .collect();
+            prop_assert_eq!(merge_requests(&payloads), envelope.traces(&spans));
+        }
+    }
+}
