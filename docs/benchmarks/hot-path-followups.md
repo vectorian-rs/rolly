@@ -20,9 +20,11 @@ taken right after the change's commit.
 | Step | metrics_only | sampled_1pct | full | full_global |
 |---|---:|---:|---:|---:|
 | 0. Baseline (#79) | 1228 | 1497 | 6313 | 6212 |
+| 1. Resource and scope encoded once | 1254 | 1505 | 5268 | 5171 |
 
 ## Allocations and request bytes per request
 
 | Step | metrics_only allocations | sampled_1pct allocations | full allocations | full bytes |
 |---|---:|---:|---:|---:|
 | 0. Baseline (#79) | 4.0 | 5.2 | 100.0 | 1384 |
+| 1. Resource and scope encoded once | 4.0 | 4.9 | 85.0 | 766 |
