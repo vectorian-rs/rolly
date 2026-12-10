@@ -127,6 +127,27 @@ pub fn merge_requests<P: AsRef<[u8]>>(payloads: &[P]) -> Vec<u8> {
     let mut parts: Vec<Part<'_>> = Vec::new();
     for payload in payloads {
         let payload = payload.as_ref();
+        if let Some((resource, scope, items)) = single_run(payload) {
+            match parts.last_mut() {
+                Some(Part::Resource(group)) if group.resource == resource => {
+                    match group.scopes.last_mut() {
+                        Some(last) if last.scope == scope => last.items.push(items),
+                        _ => group.scopes.push(ScopeEntry {
+                            scope,
+                            items: vec![items],
+                        }),
+                    }
+                }
+                _ => parts.push(Part::Resource(ResourceEntry {
+                    resource,
+                    scopes: vec![ScopeEntry {
+                        scope,
+                        items: vec![items],
+                    }],
+                })),
+            }
+            continue;
+        }
         let Some(entries) = parse_request(payload) else {
             parts.push(Part::Verbatim(payload));
             continue;
@@ -218,6 +239,36 @@ impl ScopeEntry<'_> {
         let items: usize = self.items.iter().map(|item| item.len()).sum();
         length_delimited_field_len(1, self.scope.len()) + items
     }
+}
+
+/// Recognize a single canonical resource/scope and borrow the whole run of
+/// item fields. No mutation until the entire payload has been validated.
+fn single_run(mut input: &[u8]) -> Option<(&[u8], &[u8], &[u8])> {
+    let (1, mut resource_entry, _) = read_field(&mut input)? else {
+        return None;
+    };
+    if !input.is_empty() {
+        return None;
+    }
+    let (1, resource, _) = read_field(&mut resource_entry)? else {
+        return None;
+    };
+    let (2, mut scope_entry, _) = read_field(&mut resource_entry)? else {
+        return None;
+    };
+    if !resource_entry.is_empty() {
+        return None;
+    }
+    let (1, scope, _) = read_field(&mut scope_entry)? else {
+        return None;
+    };
+    let items = scope_entry;
+    while !scope_entry.is_empty() {
+        let (2, _, _) = read_field(&mut scope_entry)? else {
+            return None;
+        };
+    }
+    Some((resource, scope, items))
 }
 
 /// The resource entries of a request, or `None` if it holds anything else.

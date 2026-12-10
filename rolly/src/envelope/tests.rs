@@ -72,6 +72,18 @@ fn requests_with_one_envelope_merge_into_the_request_holding_all_items() {
 }
 
 #[test]
+fn single_run_borrows_multiple_items_across_payloads() {
+    let envelope = Envelope::new(&attrs("a"), "scope", "1");
+    let a = envelope.traces(&[span(1), span(2)]);
+    let b = envelope.traces(&[span(3), span(4)]);
+    assert!(single_run(&a).is_some());
+    assert_eq!(
+        merge_requests(&[a, b]),
+        envelope.traces(&[span(1), span(2), span(3), span(4)])
+    );
+}
+
+#[test]
 fn logs_merge_the_same_way() {
     let envelope = Envelope::new(&attrs("a"), "rolly", "1");
     let logs: Vec<_> = (1..=3).map(log).collect();
