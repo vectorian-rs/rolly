@@ -24,6 +24,8 @@ taken right after the change's commit.
 | 2. Static strings borrowed | 1249 | 1468 | 4637 | 4619 |
 | 3. Scratch encode buffer, sized attribute lists | 1219 | 1453 | 4130 | 4119 |
 | 4. No attribute clone for log + span event | 1212 | 1433 | 4098 | 4045 |
+| 5. Experiment: no per-poll `Dispatch::none` (not kept) | – | – | 4123 | 4064 |
+| 5. Same run, `Dispatch::none` kept | – | – | 4045 | 4032 |
 
 ## Allocations and request bytes per request
 
@@ -34,3 +36,14 @@ taken right after the change's commit.
 | 2. Static strings borrowed | 4.0 | 4.6 | 62.0 | 766 |
 | 3. Scratch encode buffer, sized attribute lists | 4.0 | 4.5 | 43.0 | 766 |
 | 4. No attribute clone for log + span event | 4.0 | 4.4 | 38.0 | 766 |
+
+## Notes
+
+5. Each poll of an upload future sets and restores a scoped
+   `Dispatch::none`, which writes `tracing`'s global count of scoped
+   dispatchers; every tracing call on every thread reads that count. The
+   experiment removed the per-poll suppression and ran `full` and
+   `full_global` back to back with and without it. With an upload every few
+   hundred requests, the difference is within run-to-run noise, so the
+   suppression stays: removing it would let the exporter's own HTTP events
+   reach other layers, such as stderr, for no measured gain.
