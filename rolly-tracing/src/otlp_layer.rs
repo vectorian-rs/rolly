@@ -61,10 +61,12 @@ struct FieldCollector {
 }
 
 impl FieldCollector {
-    fn new(max_value: usize) -> Self {
+    /// A collector with room for `fields` attributes, the number of fields
+    /// the callsite declares, so collecting them does not grow the list.
+    fn new(max_value: usize, fields: usize) -> Self {
         Self {
             max_value,
-            attrs: Vec::new(),
+            attrs: Vec::with_capacity(fields),
             message: None,
             span_kind: None,
             status_code: None,
@@ -398,7 +400,7 @@ where
         };
         // A span whose trace is not exported keeps only its trace context.
         let exported = (self.export_traces && sampled).then(|| {
-            let mut visitor = FieldCollector::new(self.max_value);
+            let mut visitor = FieldCollector::new(self.max_value, attrs.fields().len());
             attrs.record(&mut visitor);
             ExportedSpan {
                 start_nanos: now_nanos(),
@@ -424,7 +426,7 @@ where
         let span = ctx.span(id).expect("span not found");
         let mut ext = span.extensions_mut();
         if let Some(fields) = ext.get_mut::<ExportedSpan>() {
-            let mut visitor = FieldCollector::new(self.max_value);
+            let mut visitor = FieldCollector::new(self.max_value, values.len());
             values.record(&mut visitor);
             // Replace existing attributes by key, append new ones.
             for new_kv in visitor.attrs {
@@ -478,7 +480,7 @@ where
             return;
         }
 
-        let mut visitor = FieldCollector::new(self.max_value);
+        let mut visitor = FieldCollector::new(self.max_value, event.metadata().fields().len());
         event.record(&mut visitor);
         let time = now_nanos();
         let event_name: Cow<'static, str> = match visitor.message.take() {

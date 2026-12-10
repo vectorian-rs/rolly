@@ -8,6 +8,8 @@
 //! [`merge_requests`] joins requests that share them into one request that
 //! carries each resource and scope once.
 
+use std::cell::RefCell;
+
 use crate::otlp_log::{encode_log_record, LogData};
 use crate::otlp_trace::{encode_resource, encode_scope, encode_span, KeyValue, SpanData};
 use crate::proto::{encode_bytes_field, encode_message_field_in_place};
@@ -44,19 +46,46 @@ impl Envelope {
         self.request(logs, encode_log_record)
     }
 
+    /// Encode into this thread's scratch buffer, then copy out exactly the
+    /// bytes written: one allocation of the final size, instead of a buffer
+    /// that grows several times and is later shrunk to fit.
     fn request<T>(&self, items: &[T], encode: fn(&mut Vec<u8>, &T)) -> Vec<u8> {
-        let mut buf = Vec::new();
-        encode_message_field_in_place(&mut buf, 1, |buf| {
-            buf.extend_from_slice(&self.resource);
-            encode_message_field_in_place(buf, 2, |buf| {
-                buf.extend_from_slice(&self.scope);
-                for item in items {
-                    encode_message_field_in_place(buf, 2, |buf| encode(buf, item));
-                }
+        let write = |buf: &mut Vec<u8>| {
+            encode_message_field_in_place(buf, 1, |buf| {
+                buf.extend_from_slice(&self.resource);
+                encode_message_field_in_place(buf, 2, |buf| {
+                    buf.extend_from_slice(&self.scope);
+                    for item in items {
+                        encode_message_field_in_place(buf, 2, |buf| encode(buf, item));
+                    }
+                });
             });
+        };
+        let scratch = SCRATCH.try_with(|scratch| {
+            let mut buf = scratch.try_borrow_mut().ok()?;
+            buf.clear();
+            write(&mut buf);
+            let request = buf.to_vec();
+            if buf.capacity() > MAX_SCRATCH_BYTES {
+                *buf = Vec::new();
+            }
+            Some(request)
         });
-        buf
+        scratch.ok().flatten().unwrap_or_else(|| {
+            // Thread-local storage is being torn down.
+            let mut buf = Vec::new();
+            write(&mut buf);
+            buf
+        })
     }
+}
+
+/// Largest scratch buffer a thread keeps between requests. A larger request
+/// is still encoded in it, and the buffer is freed afterwards.
+const MAX_SCRATCH_BYTES: usize = 64 * 1024;
+
+thread_local! {
+    static SCRATCH: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
 }
 
 /// Join export requests of one signal into one request body.
