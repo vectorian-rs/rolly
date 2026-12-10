@@ -170,3 +170,33 @@ async fn a_request_worth_of_bytes_is_a_full_batch() {
     let batch = buffer.take(0, None, false).unwrap();
     assert_eq!(batch.body, [[1; PAYLOAD], [2; PAYLOAD]].concat());
 }
+
+#[test]
+fn a_batch_carries_its_resource_once() {
+    use rolly::__private::{Envelope, KeyValue, SpanData, SpanKind};
+
+    let envelope = Envelope::new(&[] as &[KeyValue], "rolly", "test");
+    let span = |n: u8| SpanData {
+        trace_id: [n; 16],
+        span_id: [n; 8],
+        parent_span_id: [0; 8],
+        name: format!("span-{n}"),
+        kind: SpanKind::Internal,
+        start_time_unix_nano: 1,
+        end_time_unix_nano: 2,
+        attributes: Vec::new(),
+        events: Vec::new(),
+        dropped_events_count: 0,
+        status: None,
+    };
+    let buffer = Arc::new(Buffer::new(usize::MAX, 512, usize::MAX));
+    let wake = Notify::new();
+    for n in 1..=3 {
+        buffer.push(0, envelope.traces(&[span(n)]), &wake).unwrap();
+    }
+
+    let batch = buffer.take(0, None, true).unwrap();
+
+    assert_eq!(batch.payloads, 3);
+    assert_eq!(batch.body, envelope.traces(&[span(1), span(2), span(3)]));
+}

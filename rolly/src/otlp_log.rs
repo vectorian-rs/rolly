@@ -1,6 +1,4 @@
-use crate::otlp_trace::{
-    encode_any_value, encode_key_value, encode_resource, encode_scope, AnyValue, KeyValue,
-};
+use crate::otlp_trace::{encode_any_value, encode_key_value, AnyValue, KeyValue};
 use crate::proto::*;
 
 // --- Data types ---
@@ -33,7 +31,7 @@ pub struct LogData {
 /// Encode a LogRecord per OTLP proto field numbers:
 /// time_unix_nano(1 fixed64), severity_number(2), severity_text(3),
 /// body(5 AnyValue message), attributes(6 repeated), trace_id(9), span_id(10)
-fn encode_log_record(buf: &mut Vec<u8>, log: &LogData) {
+pub(crate) fn encode_log_record(buf: &mut Vec<u8>, log: &LogData) {
     encode_fixed64_field(buf, 1, log.time_unix_nano);
     encode_varint_field(buf, 2, log.severity_number as u64);
     encode_string_field(buf, 3, &log.severity_text);
@@ -68,28 +66,7 @@ pub fn encode_export_logs_request(
     scope_version: &str,
     logs: &[LogData],
 ) -> Vec<u8> {
-    let mut request_buf = Vec::new();
-    // ResourceLogs (field 1 of ExportLogsServiceRequest)
-    encode_message_field_in_place(&mut request_buf, 1, |buf| {
-        // Resource (field 1 of ResourceLogs)
-        encode_message_field_in_place(buf, 1, |buf| {
-            encode_resource(buf, resource_attrs);
-        });
-        // ScopeLogs (field 2 of ResourceLogs)
-        encode_message_field_in_place(buf, 2, |buf| {
-            // InstrumentationScope (field 1 of ScopeLogs)
-            encode_message_field_in_place(buf, 1, |buf| {
-                encode_scope(buf, scope_name, scope_version);
-            });
-            // LogRecords (field 2 of ScopeLogs, repeated)
-            for log in logs {
-                encode_message_field_in_place(buf, 2, |buf| {
-                    encode_log_record(buf, log);
-                });
-            }
-        });
-    });
-    request_buf
+    crate::envelope::Envelope::new(resource_attrs, scope_name, scope_version).logs(logs)
 }
 
 #[cfg(test)]

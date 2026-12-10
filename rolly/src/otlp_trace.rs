@@ -131,7 +131,7 @@ fn encode_span_event(buf: &mut Vec<u8>, event: &SpanEvent) {
 /// trace_id(1), span_id(2), parent_span_id(4), name(5), kind(6),
 /// start_time_unix_nano(7 fixed64), end_time_unix_nano(8 fixed64),
 /// attributes(9 repeated), events(11 repeated), status(15)
-fn encode_span(buf: &mut Vec<u8>, span: &SpanData) {
+pub(crate) fn encode_span(buf: &mut Vec<u8>, span: &SpanData) {
     encode_bytes_field(buf, 1, &span.trace_id);
     encode_bytes_field(buf, 2, &span.span_id);
     // field 3 = trace_state (skipped)
@@ -178,28 +178,7 @@ pub fn encode_export_trace_request(
     scope_version: &str,
     spans: &[SpanData],
 ) -> Vec<u8> {
-    let mut request_buf = Vec::new();
-    // ResourceSpans (field 1 of ExportTraceServiceRequest)
-    encode_message_field_in_place(&mut request_buf, 1, |buf| {
-        // Resource (field 1 of ResourceSpans)
-        encode_message_field_in_place(buf, 1, |buf| {
-            encode_resource(buf, resource_attrs);
-        });
-        // ScopeSpans (field 2 of ResourceSpans)
-        encode_message_field_in_place(buf, 2, |buf| {
-            // InstrumentationScope (field 1 of ScopeSpans)
-            encode_message_field_in_place(buf, 1, |buf| {
-                encode_scope(buf, scope_name, scope_version);
-            });
-            // Spans (field 2 of ScopeSpans, repeated)
-            for span in spans {
-                encode_message_field_in_place(buf, 2, |buf| {
-                    encode_span(buf, span);
-                });
-            }
-        });
-    });
-    request_buf
+    crate::envelope::Envelope::new(resource_attrs, scope_name, scope_version).traces(spans)
 }
 
 #[cfg(test)]

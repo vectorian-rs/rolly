@@ -4,6 +4,7 @@
 
 mod config;
 pub mod constants;
+mod envelope;
 mod headers;
 pub mod metrics;
 mod metrics_export;
@@ -116,6 +117,7 @@ impl TelemetrySink for NullSink {
 #[doc(hidden)]
 pub mod __private {
     pub use crate::config::DEFAULT_MAX_ATTRIBUTE_VALUE_BYTES;
+    pub use crate::envelope::{merge_requests, Envelope};
     pub use crate::otlp_log::{encode_export_logs_request, LogData, SeverityNumber};
     pub use crate::otlp_trace::{
         encode_export_trace_request, AnyValue, KeyValue, SpanData, SpanEvent, SpanKind, SpanStatus,

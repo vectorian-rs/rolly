@@ -1,0 +1,221 @@
+//! The resource and instrumentation scope around OTLP data, encoded once.
+//!
+//! Every OTLP export request for traces, logs or metrics has the same shape:
+//! a list of resource entries (field 1), each holding a `Resource` (field 1)
+//! and scope entries (field 2), each holding an `InstrumentationScope`
+//! (field 1) and the data items (field 2). [`Envelope`] encodes the resource
+//! and scope once and copies them into every request, and
+//! [`merge_requests`] joins requests that share them into one request that
+//! carries each resource and scope once.
+
+use crate::otlp_log::{encode_log_record, LogData};
+use crate::otlp_trace::{encode_resource, encode_scope, encode_span, KeyValue, SpanData};
+use crate::proto::{encode_bytes_field, encode_message_field_in_place};
+
+/// The `Resource` and `InstrumentationScope` fields of a request, encoded.
+#[derive(Debug, Clone)]
+pub struct Envelope {
+    /// The `Resource` field, or empty when the resource has no attributes.
+    resource: Vec<u8>,
+    /// The `InstrumentationScope` field, or empty for an unnamed scope.
+    scope: Vec<u8>,
+}
+
+impl Envelope {
+    pub fn new(resource_attrs: &[KeyValue], scope_name: &str, scope_version: &str) -> Self {
+        let mut resource = Vec::new();
+        encode_message_field_in_place(&mut resource, 1, |buf| {
+            encode_resource(buf, resource_attrs);
+        });
+        let mut scope = Vec::new();
+        encode_message_field_in_place(&mut scope, 1, |buf| {
+            encode_scope(buf, scope_name, scope_version);
+        });
+        Self { resource, scope }
+    }
+
+    /// An `ExportTraceServiceRequest` holding `spans`.
+    pub fn traces(&self, spans: &[SpanData]) -> Vec<u8> {
+        self.request(spans, encode_span)
+    }
+
+    /// An `ExportLogsServiceRequest` holding `logs`.
+    pub fn logs(&self, logs: &[LogData]) -> Vec<u8> {
+        self.request(logs, encode_log_record)
+    }
+
+    fn request<T>(&self, items: &[T], encode: fn(&mut Vec<u8>, &T)) -> Vec<u8> {
+        let mut buf = Vec::new();
+        encode_message_field_in_place(&mut buf, 1, |buf| {
+            buf.extend_from_slice(&self.resource);
+            encode_message_field_in_place(buf, 2, |buf| {
+                buf.extend_from_slice(&self.scope);
+                for item in items {
+                    encode_message_field_in_place(buf, 2, |buf| encode(buf, item));
+                }
+            });
+        });
+        buf
+    }
+}
+
+/// Join export requests of one signal into one request body.
+///
+/// Requests with the same resource and scope share one resource entry and
+/// one scope entry, keeping their items in order. A payload that is not a
+/// request of the shape rolly encodes (for example one with a schema URL) is
+/// copied as is; protobuf reads concatenated requests as one, so the result
+/// is the same request either way, only smaller.
+pub fn merge_requests<P: AsRef<[u8]>>(payloads: &[P]) -> Vec<u8> {
+    enum Part<'a> {
+        Resource(ResourceEntry<'a>),
+        Verbatim(&'a [u8]),
+    }
+
+    let mut parts: Vec<Part<'_>> = Vec::new();
+    for payload in payloads {
+        let payload = payload.as_ref();
+        let Some(entries) = parse_request(payload) else {
+            parts.push(Part::Verbatim(payload));
+            continue;
+        };
+        for entry in entries {
+            let same = parts.iter_mut().find_map(|part| match part {
+                Part::Resource(existing) if existing.resource == entry.resource => Some(existing),
+                _ => None,
+            });
+            match same {
+                Some(existing) => existing.absorb(entry),
+                None => parts.push(Part::Resource(entry)),
+            }
+        }
+    }
+
+    let len = payloads.iter().map(|payload| payload.as_ref().len()).sum();
+    let mut buf = Vec::with_capacity(len);
+    for part in parts {
+        match part {
+            Part::Verbatim(payload) => buf.extend_from_slice(payload),
+            Part::Resource(entry) => entry.encode(&mut buf),
+        }
+    }
+    buf
+}
+
+/// One resource entry of a request: its `Resource` body and scope entries.
+struct ResourceEntry<'a> {
+    resource: &'a [u8],
+    scopes: Vec<ScopeEntry<'a>>,
+}
+
+/// One scope entry: its `InstrumentationScope` body and its items, each a
+/// complete encoded field.
+struct ScopeEntry<'a> {
+    scope: &'a [u8],
+    items: Vec<&'a [u8]>,
+}
+
+impl<'a> ResourceEntry<'a> {
+    fn absorb(&mut self, other: ResourceEntry<'a>) {
+        for scope in other.scopes {
+            match self.scopes.iter_mut().find(|s| s.scope == scope.scope) {
+                Some(existing) => existing.items.extend(scope.items),
+                None => self.scopes.push(scope),
+            }
+        }
+    }
+
+    fn encode(&self, buf: &mut Vec<u8>) {
+        encode_message_field_in_place(buf, 1, |buf| {
+            encode_bytes_field(buf, 1, self.resource);
+            for scope in &self.scopes {
+                encode_message_field_in_place(buf, 2, |buf| {
+                    encode_bytes_field(buf, 1, scope.scope);
+                    for item in &scope.items {
+                        buf.extend_from_slice(item);
+                    }
+                });
+            }
+        });
+    }
+}
+
+/// The resource entries of a request, or `None` if it holds anything else.
+fn parse_request(mut input: &[u8]) -> Option<Vec<ResourceEntry<'_>>> {
+    let mut entries = Vec::new();
+    while !input.is_empty() {
+        let (1, body, _) = read_field(&mut input)? else {
+            return None;
+        };
+        entries.push(parse_resource_entry(body)?);
+    }
+    Some(entries)
+}
+
+fn parse_resource_entry(mut input: &[u8]) -> Option<ResourceEntry<'_>> {
+    let mut resource = None;
+    let mut scopes = Vec::new();
+    while !input.is_empty() {
+        match read_field(&mut input)? {
+            (1, body, _) if resource.is_none() => resource = Some(body),
+            (2, body, _) => scopes.push(parse_scope_entry(body)?),
+            _ => return None,
+        }
+    }
+    Some(ResourceEntry {
+        resource: resource.unwrap_or_default(),
+        scopes,
+    })
+}
+
+fn parse_scope_entry(mut input: &[u8]) -> Option<ScopeEntry<'_>> {
+    let mut scope = None;
+    let mut items = Vec::new();
+    while !input.is_empty() {
+        match read_field(&mut input)? {
+            (1, body, _) if scope.is_none() => scope = Some(body),
+            (2, _, field) => items.push(field),
+            _ => return None,
+        }
+    }
+    Some(ScopeEntry {
+        scope: scope.unwrap_or_default(),
+        items,
+    })
+}
+
+/// Split the next length-delimited field off `input`: its number, its
+/// body, and the whole field. `None` for any other wire type, a malformed
+/// field, or a body longer than what is left.
+fn read_field<'a>(input: &mut &'a [u8]) -> Option<(u64, &'a [u8], &'a [u8])> {
+    const LENGTH_DELIMITED: u64 = 2;
+    let start = *input;
+    let tag = read_varint(input)?;
+    if tag & 7 != LENGTH_DELIMITED {
+        return None;
+    }
+    let len = usize::try_from(read_varint(input)?).ok()?;
+    if len > input.len() {
+        return None;
+    }
+    let (body, rest) = input.split_at(len);
+    *input = rest;
+    let field = &start[..start.len() - rest.len()];
+    Some((tag >> 3, body, field))
+}
+
+fn read_varint(input: &mut &[u8]) -> Option<u64> {
+    let mut value = 0;
+    for shift in (0..64).step_by(7) {
+        let (&byte, rest) = input.split_first()?;
+        *input = rest;
+        value |= u64::from(byte & 0x7f) << shift;
+        if byte & 0x80 == 0 {
+            return Some(value);
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests;

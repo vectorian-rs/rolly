@@ -12,9 +12,9 @@ use tracing_subscriber::Layer;
 use std::sync::Arc;
 
 use rolly::__private::{
-    encode_export_logs_request, encode_export_trace_request, hex_to_bytes_16, now_nanos,
-    random_bytes, random_span_id, random_trace_id, resource_attributes, should_sample, AnyValue,
-    KeyValue, LogData, SeverityNumber, SpanData, SpanEvent, SpanKind, SpanStatus, StatusCode,
+    hex_to_bytes_16, now_nanos, random_bytes, random_span_id, random_trace_id, resource_attributes,
+    should_sample, AnyValue, Envelope, KeyValue, LogData, SeverityNumber, SpanData, SpanEvent,
+    SpanKind, SpanStatus, StatusCode,
 };
 use rolly::constants::fields;
 
@@ -270,9 +270,8 @@ pub(crate) struct MissingTraceContext;
 /// Custom tracing Layer that encodes spans/events as OTLP protobuf and sends via TelemetrySink.
 pub struct OtlpLayer {
     sink: Arc<dyn rolly::TelemetrySink>,
-    resource_attrs: Vec<KeyValue>,
-    scope_name: String,
-    scope_version: String,
+    /// The resource and scope around every payload, encoded once.
+    envelope: Envelope,
     export_traces: bool,
     export_logs: bool,
     log_level: LevelFilter,
@@ -296,9 +295,7 @@ impl OtlpLayer {
         );
         Self {
             sink: config.sink,
-            resource_attrs,
-            scope_name: config.scope_name.to_string(),
-            scope_version: config.scope_version.to_string(),
+            envelope: Envelope::new(&resource_attrs, config.scope_name, config.scope_version),
             export_traces: config.export_traces,
             export_logs: config.export_logs,
             log_level: LevelFilter::INFO,
@@ -528,13 +525,7 @@ where
                 span_id,
             };
 
-            let data = encode_export_logs_request(
-                &self.resource_attrs,
-                &self.scope_name,
-                &self.scope_version,
-                &[log],
-            );
-            self.sink.send_logs(data);
+            self.sink.send_logs(self.envelope.logs(&[log]));
         }
     }
 
@@ -581,13 +572,7 @@ where
             status,
         };
 
-        let data = encode_export_trace_request(
-            &self.resource_attrs,
-            &self.scope_name,
-            &self.scope_version,
-            &[span_data],
-        );
-        self.sink.send_traces(data);
+        self.sink.send_traces(self.envelope.traces(&[span_data]));
     }
 }
 
