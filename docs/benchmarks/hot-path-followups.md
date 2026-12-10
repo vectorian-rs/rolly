@@ -68,6 +68,40 @@ alternating case produces 45,568 bytes rather than the old 30,272. Only the
 last group is compared, including for nested scopes; no earlier group is scanned.
 Timing is a measurement, not a pass/fail threshold.
 
+## Should event attributes use SmallVec?
+
+Run `cargo bench --locked -p rolly-tracing --bench event_attributes`. This is a
+microbenchmark of collecting `KeyValue`s and writing the real OTLP attribute
+fields, **not** end-to-end subscriber or export latency. It compares the current
+lazy `Vec` reservation with `SmallVec<[KeyValue; 4]>` in two usage patterns:
+pass a slice to the encoder, or convert to the `Vec` that `LogData` and `SpanEvent`
+currently own. All modes assert identical wire bytes. A warmed, reused output
+buffer isolates attribute allocations. Timing includes destruction; it uses the
+same instrumented allocator in all modes and rotates their order over 21 rounds
+of 4,096 events. Allocation counts are measured separately for one event.
+
+| Attributes | Vec time | SmallVec → slice time | Vec allocations | SmallVec → slice allocations |
+|---|---:|---:|---:|---:|
+| 0 | 4.1 ns | 5.1 ns | 0 | 0 |
+| 1 numeric | 62.5 ns | 41.4 ns | 1 | 0 |
+| 4 numeric | 184.8 ns | 137.7 ns | 1 | 0 |
+| 5 numeric (first spill) | 191.1 ns | 192.0 ns | 1 | 1 |
+| 8 numeric | 273.7 ns | 275.4 ns | 1 | 1 |
+| 16 numeric | 494.2 ns | 494.9 ns | 1 | 1 |
+| 1 owned string | 71.9 ns | 53.3 ns | 2 | 1 |
+| 1 owned string + 3 numeric | 188.4 ns | 137.5 ns | 2 | 1 |
+
+**Ownership matters.** With one numeric attribute, SmallVec **converted to Vec**
+took 73.5 ns and allocated once (224 bytes), versus 62.5 ns and one allocation
+(112 bytes) for Vec. With four it took 171.7 ns but still allocated once. Above
+four both variants spill, and neither saves an allocation. SmallVec does not
+remove an owned string's allocation. The list object itself measured 240 bytes
+versus 24 for Vec on this machine, even when empty.
+
+Keep this a benchmark-only dependency for now. A log-only encoder that can
+consume an attribute slice immediately is a candidate for an end-to-end trial;
+a blanket change to lists retained in span events isn't justified by these data.
+
 ## Notes
 
 5. Each poll of an upload future sets and restores a scoped
