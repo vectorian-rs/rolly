@@ -9,29 +9,30 @@
 /// sampled: its trace is never exported, so an exemplar would link nowhere.
 /// An unsampled span does not fall back to a further ancestor; sampling is
 /// inherited, so the ancestors share its decision anyway.
+///
+/// Reads the current span ID from the registry directly instead of through
+/// `Span::current()`, which would clone the dispatcher and take and release
+/// a reference to the span on every metric call.
 pub(crate) fn current_trace_context() -> Option<([u8; 16], [u8; 8])> {
-    let mut result = None;
-    tracing::Span::current().with_subscriber(|(id, dispatch)| {
-        use tracing_subscriber::registry::LookupSpan;
-        let Some(registry) = dispatch.downcast_ref::<tracing_subscriber::Registry>() else {
-            return;
-        };
-        let Some(span_ref) = registry.span(id) else {
-            return;
-        };
+    use tracing::Subscriber;
+    use tracing_subscriber::registry::LookupSpan;
+
+    tracing::dispatcher::get_default(|dispatch| {
+        let registry = dispatch.downcast_ref::<tracing_subscriber::Registry>()?;
+        let current = registry.current_span();
+        let span_ref = registry.span(current.id()?)?;
         for span in span_ref.scope() {
             let extensions = span.extensions();
             if extensions
                 .get::<crate::otlp_layer::MissingTraceContext>()
                 .is_some()
             {
-                return;
+                return None;
             }
             if let Some(fields) = extensions.get::<crate::otlp_layer::SpanFields>() {
-                result = fields.sampled.then_some((fields.trace_id, fields.span_id));
-                return;
+                return fields.sampled.then_some((fields.trace_id, fields.span_id));
             }
         }
-    });
-    result
+        None
+    })
 }
