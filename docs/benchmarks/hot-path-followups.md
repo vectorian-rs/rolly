@@ -47,16 +47,20 @@ time of 21 merges (including output destruction), and measures allocation calls,
 reallocations and bytes allocated for one separate merge. Both measurements use
 the same instrumented system allocator. Allocated bytes are not peak RSS.
 
-Same harness on `5e46d0e` and the adjacent-only merger, on one machine:
+Same harness on `5e46d0e` (before) and `648de0b` (after), on one machine. Allocation cells show allocation calls / reallocation calls; the times are medians.
 
-| Case | Input bytes | Old median | New median | New allocations / reallocations | New allocated bytes |
-|---|---:|---:|---:|---:|---:|
-| 512 spans, one resource and scope | 45,568 | 50.3 µs | 50.7 µs | 1,538 / 7 | 250,464 |
-| 2,000 distinct resources | 37,872 | 6.49 ms | 0.047 ms | 4 / 25 | 201,712 |
-| 4,000 distinct resources | 75,872 | 27.2 ms | 0.089 ms | 4 / 28 | 403,552 |
-| 8,000 distinct resources | 151,872 | 112.9 ms | 0.177 ms | 4 / 31 | 807,232 |
-| 16,000 distinct resources | 303,872 | 574.8 ms | 0.400 ms | 4 / 34 | 1,614,592 |
-| 16,000 distinct scopes on one resource | 500,890 | 145.2 ms | 1.074 ms | 16,004 / 34 | 4,371,610 |
+| Case | Time before | Time after | Allocations before | Allocations after |
+|---|---:|---:|---:|---:|
+| 512 spans, one resource and scope | 50.3 µs | 50.7 µs | 1,538 / 7 | 1,538 / 7 |
+| 512 spans, alternating resources | 55.9 µs | 68.7 µs | 1,538 / 12 | 1,538 / 7 |
+| 2,000 distinct resources | 6.49 ms | 0.047 ms | 4 / 25 | 4 / 25 |
+| 4,000 distinct resources | 27.2 ms | 0.089 ms | 4 / 28 | 4 / 28 |
+| 8,000 distinct resources | 112.9 ms | 0.177 ms | 4 / 31 | 4 / 31 |
+| 16,000 distinct resources | 574.8 ms | 0.400 ms | 4 / 34 | 4 / 34 |
+| 2,000 distinct scopes on one resource | 2.30 ms | 0.137 ms | 2,004 / 25 | 2,004 / 25 |
+| 4,000 distinct scopes on one resource | 11.0 ms | 0.256 ms | 4,004 / 28 | 4,004 / 28 |
+| 8,000 distinct scopes on one resource | 51.8 ms | 0.521 ms | 8,004 / 31 | 8,004 / 31 |
+| 16,000 distinct scopes on one resource | 145.2 ms | 1.074 ms | 16,004 / 34 | 16,004 / 34 |
 
 The one-resource batch still encodes to **30,242 bytes** with the same allocation
 counts as before. Alternating resources intentionally stay separate: the 512-span
