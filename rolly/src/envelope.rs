@@ -115,8 +115,11 @@ thread_local! {
 /// Requests with the same resource and scope share one resource entry and
 /// one scope entry, keeping their items in order. A payload that is not a
 /// request of the shape rolly encodes (for example one with a schema URL) is
-/// copied as is; protobuf reads concatenated requests as one, so the result
-/// is the same request either way, only smaller.
+/// copied as is; protobuf reads concatenated requests as one. The result
+/// carries the same items under the same resources and scopes as the
+/// concatenated payloads, in at most as many bytes, but resource entries can
+/// come in a different order: each is placed where its resource first
+/// appeared. OTLP gives that order no meaning.
 pub fn merge_requests<P: AsRef<[u8]>>(payloads: &[P]) -> Vec<u8> {
     enum Part<'a> {
         Resource(ResourceEntry<'a>),
