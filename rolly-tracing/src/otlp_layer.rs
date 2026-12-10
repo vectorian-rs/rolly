@@ -483,29 +483,40 @@ where
         let mut visitor = FieldCollector::new(self.max_value, event.metadata().fields().len());
         event.record(&mut visitor);
         let time = now_nanos();
-        let event_name: Cow<'static, str> = match visitor.message.take() {
+        let mut name: Cow<'static, str> = match visitor.message.take() {
             Some(message) => Cow::Owned(message),
             None => Cow::Borrowed(event.metadata().name()),
         };
+        let mut attrs = visitor.attrs;
 
-        // When both exports are enabled, clone attrs for span event; move into log.
-        // When only one is enabled, no cloning needed.
-        let span_event_attrs = if need_span_event && need_log {
-            Some(visitor.attrs.clone())
-        } else if need_span_event {
-            Some(std::mem::take(&mut visitor.attrs))
-        } else {
-            None
-        };
+        if need_log {
+            let log = [LogData {
+                time_unix_nano: time,
+                severity_number: level_to_severity(event.metadata().level()),
+                severity_text: event.metadata().level().as_str(),
+                body: AnyValue::String(std::mem::take(&mut name).into_owned()),
+                attributes: std::mem::take(&mut attrs),
+                trace_id,
+                span_id,
+            }];
+            self.sink.send_logs(self.envelope.logs(&log));
+            // Hand the record's name and attributes on to the span event
+            // instead of copying them.
+            let [log] = log;
+            attrs = log.attributes;
+            if let AnyValue::String(body) = log.body {
+                name = Cow::Owned(body);
+            }
+        }
 
-        if let Some(attrs) = span_event_attrs {
-            if let Some(ref span_ref) = parent_span {
+        if need_span_event {
+            if let Some(span_ref) = parent_span {
                 let mut ext = span_ref.extensions_mut();
                 if let Some(span) = ext.get_mut::<ExportedSpan>() {
                     if span.events.len() < MAX_SPAN_EVENTS {
                         span.events.push(SpanEvent {
                             time_unix_nano: time,
-                            name: event_name.clone(),
+                            name,
                             attributes: attrs,
                         });
                     } else {
@@ -513,21 +524,6 @@ where
                     }
                 }
             }
-        }
-
-        if need_log {
-            let severity = level_to_severity(event.metadata().level());
-            let log = LogData {
-                time_unix_nano: time,
-                severity_number: severity,
-                severity_text: event.metadata().level().as_str(),
-                body: AnyValue::String(event_name.into_owned()),
-                attributes: visitor.attrs,
-                trace_id,
-                span_id,
-            };
-
-            self.sink.send_logs(self.envelope.logs(&[log]));
         }
     }
 
