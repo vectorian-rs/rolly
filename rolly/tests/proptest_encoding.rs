@@ -170,8 +170,10 @@ fn arb_any_value() -> impl Strategy<Value = AnyValue> {
 }
 
 fn arb_key_value() -> impl Strategy<Value = KeyValue> {
-    ("[a-zA-Z][a-zA-Z0-9_.]{0,31}", arb_any_value())
-        .prop_map(|(key, value)| KeyValue { key, value })
+    ("[a-zA-Z][a-zA-Z0-9_.]{0,31}", arb_any_value()).prop_map(|(key, value)| KeyValue {
+        key: key.into(),
+        value,
+    })
 }
 
 fn arb_span_kind() -> impl Strategy<Value = SpanKind> {
@@ -214,7 +216,7 @@ fn arb_span_data() -> impl Strategy<Value = SpanData> {
                     trace_id,
                     span_id,
                     parent_span_id,
-                    name,
+                    name: name.into(),
                     kind,
                     start_time_unix_nano: start,
                     end_time_unix_nano: end,
@@ -242,11 +244,11 @@ fn arb_log_data() -> impl Strategy<Value = LogData> {
     (
         any::<u64>(), // time_unix_nano
         arb_severity_number(),
-        "[A-Z]{1,8}",                                     // severity_text
-        arb_any_value(),                                  // body
-        proptest::collection::vec(arb_key_value(), 0..8), // attributes
-        any::<[u8; 16]>(),                                // trace_id
-        any::<[u8; 8]>(),                                 // span_id
+        prop::sample::select(&["TRACE", "DEBUG", "INFO", "WARN", "ERROR"][..]), // severity_text
+        arb_any_value(),                                                        // body
+        proptest::collection::vec(arb_key_value(), 0..8),                       // attributes
+        any::<[u8; 16]>(),                                                      // trace_id
+        any::<[u8; 8]>(),                                                       // span_id
     )
         .prop_map(
             |(

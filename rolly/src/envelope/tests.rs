@@ -18,7 +18,7 @@ fn span(n: u8) -> SpanData {
         trace_id: [n; 16],
         span_id: [n; 8],
         parent_span_id: [0; 8],
-        name: format!("span-{n}"),
+        name: format!("span-{n}").into(),
         kind: SpanKind::Internal,
         start_time_unix_nano: 1,
         end_time_unix_nano: 2,
@@ -33,7 +33,7 @@ fn log(n: u8) -> LogData {
     LogData {
         time_unix_nano: 1,
         severity_number: SeverityNumber::Info,
-        severity_text: "INFO".into(),
+        severity_text: "INFO",
         body: AnyValue::String(format!("log-{n}")),
         attributes: Vec::new(),
         trace_id: [n; 16],

@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use crate::proto::*;
 
 // --- Data types ---
@@ -14,7 +16,8 @@ pub enum AnyValue {
 
 #[derive(Debug, Clone)]
 pub struct KeyValue {
-    pub key: String,
+    /// Usually a `tracing` field name, which is static.
+    pub key: Cow<'static, str>,
     pub value: AnyValue,
 }
 
@@ -51,7 +54,7 @@ pub struct SpanStatus {
 #[derive(Debug, Clone)]
 pub struct SpanEvent {
     pub time_unix_nano: u64,
-    pub name: String,
+    pub name: Cow<'static, str>,
     pub attributes: Vec<KeyValue>,
 }
 
@@ -60,7 +63,7 @@ pub struct SpanData {
     pub trace_id: [u8; 16],
     pub span_id: [u8; 8],
     pub parent_span_id: [u8; 8],
-    pub name: String,
+    pub name: Cow<'static, str>,
     pub kind: SpanKind,
     pub start_time_unix_nano: u64,
     pub end_time_unix_nano: u64,

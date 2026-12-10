@@ -6,15 +6,15 @@ use rolly::bench::*;
 fn resource_attrs() -> Vec<KeyValue> {
     vec![
         KeyValue {
-            key: "service.name".to_string(),
+            key: "service.name".into(),
             value: AnyValue::String("bench-svc".to_string()),
         },
         KeyValue {
-            key: "service.version".to_string(),
+            key: "service.version".into(),
             value: AnyValue::String("0.3.0".to_string()),
         },
         KeyValue {
-            key: rolly::constants::resource::DEPLOYMENT_ENVIRONMENT_NAME.to_string(),
+            key: rolly::constants::resource::DEPLOYMENT_ENVIRONMENT_NAME.into(),
             value: AnyValue::String("production".to_string()),
         },
     ]

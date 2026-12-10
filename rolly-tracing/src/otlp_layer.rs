@@ -74,7 +74,7 @@ impl FieldCollector {
 
     fn push(&mut self, field: &Field, value: AnyValue) {
         self.attrs.push(KeyValue {
-            key: field.name().to_string(),
+            key: Cow::Borrowed(field.name()),
             value,
         });
     }
@@ -481,10 +481,10 @@ where
         let mut visitor = FieldCollector::new(self.max_value);
         event.record(&mut visitor);
         let time = now_nanos();
-        let event_name = visitor
-            .message
-            .take()
-            .unwrap_or_else(|| event.metadata().name().to_string());
+        let event_name: Cow<'static, str> = match visitor.message.take() {
+            Some(message) => Cow::Owned(message),
+            None => Cow::Borrowed(event.metadata().name()),
+        };
 
         // When both exports are enabled, clone attrs for span event; move into log.
         // When only one is enabled, no cloning needed.
@@ -518,8 +518,8 @@ where
             let log = LogData {
                 time_unix_nano: time,
                 severity_number: severity,
-                severity_text: event.metadata().level().to_string(),
-                body: AnyValue::String(event_name),
+                severity_text: event.metadata().level().as_str(),
+                body: AnyValue::String(event_name.into_owned()),
                 attributes: visitor.attrs,
                 trace_id,
                 span_id,
@@ -562,7 +562,7 @@ where
             trace_id,
             span_id,
             parent_span_id,
-            name: span.name().to_string(),
+            name: Cow::Borrowed(span.name()),
             kind: exported.kind,
             start_time_unix_nano: exported.start_nanos,
             end_time_unix_nano: now_nanos(),

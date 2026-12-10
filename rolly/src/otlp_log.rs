@@ -19,7 +19,7 @@ pub enum SeverityNumber {
 pub struct LogData {
     pub time_unix_nano: u64,
     pub severity_number: SeverityNumber,
-    pub severity_text: String,
+    pub severity_text: &'static str,
     pub body: AnyValue,
     pub attributes: Vec<KeyValue>,
     pub trace_id: [u8; 16],
@@ -34,7 +34,7 @@ pub struct LogData {
 pub(crate) fn encode_log_record(buf: &mut Vec<u8>, log: &LogData) {
     encode_fixed64_field(buf, 1, log.time_unix_nano);
     encode_varint_field(buf, 2, log.severity_number as u64);
-    encode_string_field(buf, 3, &log.severity_text);
+    encode_string_field(buf, 3, log.severity_text);
 
     encode_message_field_in_place(buf, 5, |buf| {
         encode_any_value(buf, &log.body);

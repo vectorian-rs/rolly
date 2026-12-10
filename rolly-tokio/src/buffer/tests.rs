@@ -180,7 +180,7 @@ fn a_batch_carries_its_resource_once() {
         trace_id: [n; 16],
         span_id: [n; 8],
         parent_span_id: [0; 8],
-        name: format!("span-{n}"),
+        name: format!("span-{n}").into(),
         kind: SpanKind::Internal,
         start_time_unix_nano: 1,
         end_time_unix_nano: 2,
