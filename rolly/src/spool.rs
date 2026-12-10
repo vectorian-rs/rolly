@@ -461,17 +461,18 @@ impl Spool {
         let max_age = self.config.max_age;
         let expired = |modified| now.duration_since(modified).is_ok_and(|age| age > max_age);
         let mut discards = Discards::default();
-        for signal in SIGNALS {
-            if let Some(active) = &self.active[signal.index()] {
-                if expired(self.segments[&active.seq].modified) {
-                    discards.expired += self.delete(active.seq)?;
-                }
+        let active = self.active.each_ref().map(|a| a.as_ref().map(|a| a.seq));
+        for seq in active.into_iter().flatten() {
+            if self.segments.get(&seq).is_some_and(|i| expired(i.modified)) {
+                discards.expired += self.delete(seq)?;
             }
         }
         while let Some(&(modified, seq)) = self.by_modified.first() {
             if !expired(modified) {
                 break;
             }
+            // Pop before deleting so a stale entry cannot stall the loop.
+            self.by_modified.pop_first();
             discards.expired += self.delete(seq)?;
         }
         Ok(discards)
@@ -517,7 +518,7 @@ impl Spool {
     /// The oldest segment of `signal`.
     fn oldest(&self, signal: Signal) -> Option<(u64, SegmentInfo)> {
         let &seq = self.by_signal[signal.index()].first()?;
-        Some((seq, self.segments[&seq]))
+        Some((seq, *self.segments.get(&seq)?))
     }
 
     fn track(&mut self, seq: u64, info: SegmentInfo) {
@@ -578,12 +579,14 @@ impl Spool {
             return Ok(());
         };
         drop(active.file);
+        // Index it before renaming: once out of `active`, a segment whose
+        // rename fails must still expire by age.
+        if let Some(info) = self.segments.get(&active.seq) {
+            self.by_modified.insert((info.modified, active.seq));
+        }
         let from = segment_path(&self.config.dir, signal, active.seq, ACTIVE);
         let to = segment_path(&self.config.dir, signal, active.seq, CLOSED);
-        close_segment(&from, &to)?;
-        self.by_modified
-            .insert((self.segments[&active.seq].modified, active.seq));
-        Ok(())
+        close_segment(&from, &to)
     }
 
     /// Write one framed record to the active segment of `signal`.

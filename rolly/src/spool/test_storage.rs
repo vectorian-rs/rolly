@@ -288,6 +288,24 @@ fn active_expiry_uses_latest_write_even_without_rotation() {
 }
 
 #[test]
+fn segment_that_failed_to_close_still_expires() {
+    let dir = TestDir::new("close_failure_expiry");
+    let mut spool = Spool::open(dir.config()).unwrap();
+    spool.append(Signal::Traces, b"stuck", 3).unwrap();
+    let seq = spool.active[Signal::Traces.index()].as_ref().unwrap().seq;
+    // A foreign file at the closed name makes the rename fail.
+    File::create(segment_path(&dir.0, Signal::Traces, seq, CLOSED)).unwrap();
+    assert!(spool.read(Signal::Traces, usize::MAX).is_err());
+    assert!(spool.active[Signal::Traces.index()].is_none());
+
+    spool.config.max_age = Duration::ZERO;
+    std::thread::sleep(Duration::from_millis(2));
+    let (_, discards) = spool.read(Signal::Logs, usize::MAX).unwrap();
+    assert_eq!(discards.expired, 3);
+    assert!(spool.segments.is_empty());
+}
+
+#[test]
 fn recovery_expires_newer_sequence_first_and_updates_signal_index() {
     let dir = TestDir::new("expiry_order");
     let mut config = dir.config();
