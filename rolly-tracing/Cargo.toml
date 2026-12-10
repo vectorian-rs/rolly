@@ -30,7 +30,12 @@ opentelemetry-proto = { workspace = true, features = ["logs", "metrics", "trace"
 prost = "0.14"
 stats_alloc = "0.1"
 smallvec = "1"
+tempfile = "3"
 
 [[bench]]
 name = "event_attributes"
+harness = false
+
+[[bench]]
+name = "scaling"
 harness = false

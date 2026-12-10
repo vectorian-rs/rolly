@@ -37,7 +37,7 @@
 mod fs;
 mod record;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self as std_fs, File};
 use std::io::{self, BufReader, Seek, SeekFrom};
 use std::ops::AddAssign;
@@ -238,6 +238,11 @@ pub struct Spool {
     _lock: File,
     /// Every tracked segment, keyed and so ordered by seq: oldest first.
     segments: BTreeMap<u64, SegmentInfo>,
+    /// Seek the next record for a signal without walking unrelated segments.
+    by_signal: [BTreeSet<u64>; SIGNALS.len()],
+    /// Closed segments by last write, which need not follow sequence order.
+    /// Active timestamps change on append; inspect those three slots separately.
+    by_modified: BTreeSet<(SystemTime, u64)>,
     /// Sum of `bytes` over `segments`.
     bytes: u64,
     /// The active segment of each signal, if any. Also in `segments`.
@@ -304,6 +309,8 @@ impl Spool {
             config,
             _lock: lock,
             segments: BTreeMap::new(),
+            by_signal: Default::default(),
+            by_modified: BTreeSet::new(),
             bytes: 0,
             active: Default::default(),
             next_seq,
@@ -434,7 +441,7 @@ impl Spool {
 
     /// True when `signal` has records waiting to be read.
     pub fn has_data(&self, signal: Signal) -> bool {
-        self.oldest(signal).is_some()
+        !self.by_signal[signal.index()].is_empty()
     }
 
     /// Segment files [`Spool::open`] left unread: they break the rules on
@@ -452,19 +459,19 @@ impl Spool {
     fn expire(&mut self) -> io::Result<Discards> {
         let now = SystemTime::now();
         let max_age = self.config.max_age;
-        let expired: Vec<u64> = self
-            .segments
-            .iter()
-            .filter(|(_, info)| {
-                // A modified time in the future (clock change) is not expired.
-                now.duration_since(info.modified)
-                    .is_ok_and(|age| age > max_age)
-            })
-            .map(|(&seq, _)| seq)
-            .collect();
-
+        let expired = |modified| now.duration_since(modified).is_ok_and(|age| age > max_age);
         let mut discards = Discards::default();
-        for seq in expired {
+        for signal in SIGNALS {
+            if let Some(active) = &self.active[signal.index()] {
+                if expired(self.segments[&active.seq].modified) {
+                    discards.expired += self.delete(active.seq)?;
+                }
+            }
+        }
+        while let Some(&(modified, seq)) = self.by_modified.first() {
+            if !expired(modified) {
+                break;
+            }
             discards.expired += self.delete(seq)?;
         }
         Ok(discards)
@@ -502,15 +509,20 @@ impl Spool {
             modified: meta.modified().unwrap_or_else(|_| SystemTime::now()),
         };
         self.bytes += info.bytes;
-        self.segments.insert(seq, info);
+        self.by_modified.insert((info.modified, seq));
+        self.track(seq, info);
         true
     }
 
     /// The oldest segment of `signal`.
     fn oldest(&self, signal: Signal) -> Option<(u64, SegmentInfo)> {
-        let mut segments = self.segments.iter();
-        let (&seq, &info) = segments.find(|(_, info)| info.signal == signal)?;
-        Some((seq, info))
+        let &seq = self.by_signal[signal.index()].first()?;
+        Some((seq, self.segments[&seq]))
+    }
+
+    fn track(&mut self, seq: u64, info: SegmentInfo) {
+        self.by_signal[info.signal.index()].insert(seq);
+        self.segments.insert(seq, info);
     }
 
     fn is_active(&self, seq: u64, signal: Signal) -> bool {
@@ -540,7 +552,7 @@ impl Spool {
             offset: 0,
             modified: SystemTime::now(),
         };
-        self.segments.insert(seq, info);
+        self.track(seq, info);
         self.active[signal.index()] = Some(Active {
             seq,
             file,
@@ -568,7 +580,10 @@ impl Spool {
         drop(active.file);
         let from = segment_path(&self.config.dir, signal, active.seq, ACTIVE);
         let to = segment_path(&self.config.dir, signal, active.seq, CLOSED);
-        close_segment(&from, &to)
+        close_segment(&from, &to)?;
+        self.by_modified
+            .insert((self.segments[&active.seq].modified, active.seq));
+        Ok(())
     }
 
     /// Write one framed record to the active segment of `signal`.
@@ -592,11 +607,17 @@ impl Spool {
     /// index entry and current path; the file itself is left alone.
     fn forget(&mut self, seq: u64) -> Option<(SegmentInfo, PathBuf)> {
         let info = self.segments.remove(&seq)?;
+        self.by_signal[info.signal.index()].remove(&seq);
         self.bytes -= info.bytes;
         let was_active = self.active[info.signal.index()]
             .take_if(|active| active.seq == seq)
             .is_some();
-        let ext = if was_active { ACTIVE } else { CLOSED };
+        let ext = if was_active {
+            ACTIVE
+        } else {
+            self.by_modified.remove(&(info.modified, seq));
+            CLOSED
+        };
         Some((info, segment_path(&self.config.dir, info.signal, seq, ext)))
     }
 
