@@ -75,7 +75,7 @@ fn scenarios() -> Vec<Scenario> {
     metrics_only.export_logs = false;
     let mut sampled = base();
     sampled.sampling_rate = 0.01;
-    sampled.otlp_log_level = LogLevel::WARN;
+    sampled.otlp_log_level = LogLevel::Warn;
     let full = base();
     vec![
         Scenario {

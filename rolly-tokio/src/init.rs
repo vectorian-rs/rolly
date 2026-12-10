@@ -2,7 +2,8 @@ use std::sync::Arc;
 
 #[cfg(target_os = "linux")]
 use rolly::UseMetricsState;
-use rolly::{LayerConfig, NullSink, TelemetryConfig, TelemetrySink};
+use rolly::{NullSink, TelemetryConfig, TelemetrySink};
+use rolly_tracing::LayerConfig;
 
 #[cfg(target_os = "linux")]
 use crate::metrics_export::spawn_periodic;
@@ -135,7 +136,7 @@ pub async fn init(config: TelemetryConfig) -> Result<TelemetryGuard, InitError> 
     layer_config.otlp_log_level = config.otlp_log_level;
     layer_config.max_attribute_value_bytes = config.max_attribute_value_bytes;
 
-    let layer = rolly::build_layer(&layer_config, sink.clone());
+    let layer = rolly_tracing::build_layer(&layer_config, sink.clone());
 
     tracing_subscriber::registry().with(layer).try_init()?;
     // Only now can a subscriber see the exporter's startup warnings.

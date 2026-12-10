@@ -1,7 +1,7 @@
 //! Collect registry snapshots and encode them for OTLP export.
 
 use crate::resource::resource_attributes;
-use crate::{constants, metrics, otlp_layer, otlp_metrics, MetricsRegistry};
+use crate::{constants, metrics, otlp_metrics, trace_id, MetricsRegistry};
 
 /// Configuration for metrics export encoding.
 ///
@@ -78,6 +78,6 @@ pub fn collect_and_encode_registry(
         &config.scope_version,
         &snapshots,
         registry.start_time_unix_nano(),
-        otlp_layer::now_nanos(),
+        trace_id::now_nanos(),
     ))
 }

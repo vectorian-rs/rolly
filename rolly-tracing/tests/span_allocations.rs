@@ -4,7 +4,8 @@
 
 use std::sync::Arc;
 
-use rolly::{build_layer, LayerConfig, NullSink};
+use rolly::NullSink;
+use rolly_tracing::{build_layer, LayerConfig};
 use stats_alloc::{Region, StatsAlloc, INSTRUMENTED_SYSTEM};
 use std::alloc::System;
 use tracing_subscriber::layer::SubscriberExt;

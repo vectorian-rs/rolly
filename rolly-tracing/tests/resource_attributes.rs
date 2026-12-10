@@ -8,8 +8,9 @@ use opentelemetry_proto::tonic::common::v1::any_value::Value;
 use opentelemetry_proto::tonic::common::v1::KeyValue;
 use opentelemetry_proto::tonic::metrics::v1::{metric::Data, number_data_point};
 use prost::Message;
-use rolly::{build_layer, collect_and_encode_registry, LayerConfig, MetricsExportConfig};
+use rolly::{collect_and_encode_registry, MetricsExportConfig};
 use rolly::{MetricsRegistry, TelemetrySink};
+use rolly_tracing::{build_layer, LayerConfig};
 use tracing_subscriber::layer::SubscriberExt;
 
 #[derive(Default)]

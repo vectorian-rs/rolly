@@ -1,5 +1,5 @@
 [workspace]
-members = ["rolly", "rolly-tokio"]
+members = ["rolly", "rolly-tracing", "rolly-tokio"]
 resolver = "2"
 
 [workspace.package]
@@ -17,6 +17,7 @@ mod_module_files = "warn"
 
 [workspace.dependencies]
 rolly = { path = "rolly", version = "=0.16.0" }
+rolly-tracing = { path = "rolly-tracing", version = "=0.16.0" }
 # JSON-only formatting; retain the log bridge and smallvec optimization.
 tracing-subscriber = { version = "0.3", default-features = false, features = ["env-filter", "fmt", "json", "registry", "smallvec", "tracing-log"] }
 
