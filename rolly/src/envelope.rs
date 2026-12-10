@@ -10,9 +10,14 @@
 
 use std::cell::RefCell;
 
+use crate::metrics::snapshot::MetricSnapshot;
 use crate::otlp_log::{encode_log_record, LogData};
+use crate::otlp_metrics::encode_metric;
 use crate::otlp_trace::{encode_resource, encode_scope, encode_span, KeyValue, SpanData};
-use crate::proto::{encode_bytes_field, encode_message_field_in_place};
+use crate::proto::{
+    encode_bytes_field, encode_length_delimited_header, encode_message_field_in_place,
+    length_delimited_field_len,
+};
 
 /// The `Resource` and `InstrumentationScope` fields of a request, encoded.
 #[derive(Debug, Clone)]
@@ -46,10 +51,22 @@ impl Envelope {
         self.request(logs, encode_log_record)
     }
 
+    /// An `ExportMetricsServiceRequest` holding `snapshots`.
+    pub fn metrics(
+        &self,
+        snapshots: &[MetricSnapshot],
+        start_time_unix_nano: u64,
+        time_unix_nano: u64,
+    ) -> Vec<u8> {
+        self.request(snapshots, |buf, snapshot| {
+            encode_metric(buf, snapshot, start_time_unix_nano, time_unix_nano);
+        })
+    }
+
     /// Encode into this thread's scratch buffer, then copy out exactly the
     /// bytes written: one allocation of the final size, instead of a buffer
     /// that grows several times and is later shrunk to fit.
-    fn request<T>(&self, items: &[T], encode: fn(&mut Vec<u8>, &T)) -> Vec<u8> {
+    fn request<T>(&self, items: &[T], encode: impl Fn(&mut Vec<u8>, &T)) -> Vec<u8> {
         let write = |buf: &mut Vec<u8>| {
             encode_message_field_in_place(buf, 1, |buf| {
                 buf.extend_from_slice(&self.resource);
@@ -65,23 +82,28 @@ impl Envelope {
             let mut buf = scratch.try_borrow_mut().ok()?;
             buf.clear();
             write(&mut buf);
-            let request = buf.to_vec();
-            if buf.capacity() > MAX_SCRATCH_BYTES {
-                *buf = Vec::new();
-            }
-            Some(request)
+            // A buffer this large is not kept, so hand it over instead.
+            Some(if buf.capacity() > MAX_SCRATCH_BYTES {
+                std::mem::take(&mut *buf)
+            } else {
+                buf.to_vec()
+            })
         });
-        scratch.ok().flatten().unwrap_or_else(|| {
-            // Thread-local storage is being torn down.
-            let mut buf = Vec::new();
-            write(&mut buf);
-            buf
-        })
+        match scratch {
+            Ok(Some(request)) => request,
+            // Thread-local storage is being torn down, or the buffer is in
+            // use further up this thread's stack.
+            _ => {
+                let mut buf = Vec::new();
+                write(&mut buf);
+                buf
+            }
+        }
     }
 }
 
 /// Largest scratch buffer a thread keeps between requests. A larger request
-/// is still encoded in it, and the buffer is freed afterwards.
+/// is still encoded in it, and the buffer becomes the request.
 const MAX_SCRATCH_BYTES: usize = 64 * 1024;
 
 thread_local! {
@@ -154,18 +176,46 @@ impl<'a> ResourceEntry<'a> {
         }
     }
 
+    /// Lengths are known up front, so each byte is written once instead of
+    /// being shifted into place behind a patched length.
     fn encode(&self, buf: &mut Vec<u8>) {
-        encode_message_field_in_place(buf, 1, |buf| {
-            encode_bytes_field(buf, 1, self.resource);
-            for scope in &self.scopes {
-                encode_message_field_in_place(buf, 2, |buf| {
-                    encode_bytes_field(buf, 1, scope.scope);
-                    for item in &scope.items {
-                        buf.extend_from_slice(item);
-                    }
-                });
-            }
-        });
+        let len = self.body_len();
+        if len == 0 {
+            return;
+        }
+        encode_length_delimited_header(buf, 1, len);
+        encode_bytes_field(buf, 1, self.resource);
+        for scope in &self.scopes {
+            scope.encode(buf);
+        }
+    }
+
+    fn body_len(&self) -> usize {
+        let scopes: usize = self
+            .scopes
+            .iter()
+            .map(|scope| length_delimited_field_len(2, scope.body_len()))
+            .sum();
+        length_delimited_field_len(1, self.resource.len()) + scopes
+    }
+}
+
+impl ScopeEntry<'_> {
+    fn encode(&self, buf: &mut Vec<u8>) {
+        let len = self.body_len();
+        if len == 0 {
+            return;
+        }
+        encode_length_delimited_header(buf, 2, len);
+        encode_bytes_field(buf, 1, self.scope);
+        for item in &self.items {
+            buf.extend_from_slice(item);
+        }
+    }
+
+    fn body_len(&self) -> usize {
+        let items: usize = self.items.iter().map(|item| item.len()).sum();
+        length_delimited_field_len(1, self.scope.len()) + items
     }
 }
 
@@ -233,11 +283,16 @@ fn read_field<'a>(input: &mut &'a [u8]) -> Option<(u64, &'a [u8], &'a [u8])> {
     Some((tag >> 3, body, field))
 }
 
+/// Decode a varint of at most 10 bytes that fits in a u64.
 fn read_varint(input: &mut &[u8]) -> Option<u64> {
     let mut value = 0;
     for shift in (0..64).step_by(7) {
         let (&byte, rest) = input.split_first()?;
         *input = rest;
+        // The tenth byte can only hold the top bit of a u64.
+        if shift == 63 && byte > 1 {
+            return None;
+        }
         value |= u64::from(byte & 0x7f) << shift;
         if byte & 0x80 == 0 {
             return Some(value);

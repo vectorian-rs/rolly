@@ -118,10 +118,9 @@ impl TelemetrySink for NullSink {
 pub mod __private {
     pub use crate::config::DEFAULT_MAX_ATTRIBUTE_VALUE_BYTES;
     pub use crate::envelope::{merge_requests, Envelope};
-    pub use crate::otlp_log::{encode_export_logs_request, LogData, SeverityNumber};
+    pub use crate::otlp_log::{LogData, SeverityNumber};
     pub use crate::otlp_trace::{
-        encode_export_trace_request, AnyValue, KeyValue, SpanData, SpanEvent, SpanKind, SpanStatus,
-        StatusCode,
+        AnyValue, KeyValue, SpanData, SpanEvent, SpanKind, SpanStatus, StatusCode,
     };
     pub use crate::resource::{identity, resource_attributes};
     pub use crate::trace_id::{

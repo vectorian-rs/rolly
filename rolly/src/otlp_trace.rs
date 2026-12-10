@@ -175,6 +175,7 @@ pub(crate) fn encode_span(buf: &mut Vec<u8>, span: &SpanData) {
 ///   ExportTraceServiceRequest { resource_spans: \[ResourceSpans\] }
 ///     ResourceSpans { resource(1), scope_spans(2) }
 ///       ScopeSpans { scope(1), spans(2) }
+#[cfg(any(test, feature = "_bench"))]
 pub fn encode_export_trace_request(
     resource_attrs: &[KeyValue],
     scope_name: &str,

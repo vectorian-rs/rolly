@@ -53,6 +53,9 @@ struct ExportedSpan {
 struct FieldCollector {
     /// Longest string value kept, in bytes.
     max_value: usize,
+    /// Fields the callsite declares: room reserved for attributes once the
+    /// first one arrives, so collecting them does not grow the list.
+    fields: usize,
     attrs: Vec<KeyValue>,
     message: Option<String>,
     span_kind: Option<SpanKind>,
@@ -61,12 +64,14 @@ struct FieldCollector {
 }
 
 impl FieldCollector {
-    /// A collector with room for `fields` attributes, the number of fields
-    /// the callsite declares, so collecting them does not grow the list.
+    /// A collector for a callsite that declares `fields` fields.
     fn new(max_value: usize, fields: usize) -> Self {
         Self {
             max_value,
-            attrs: Vec::with_capacity(fields),
+            fields,
+            // Allocated on the first attribute: a callsite whose fields are
+            // all a message or control values allocates nothing.
+            attrs: Vec::new(),
             message: None,
             span_kind: None,
             status_code: None,
@@ -75,6 +80,9 @@ impl FieldCollector {
     }
 
     fn push(&mut self, field: &Field, value: AnyValue) {
+        if self.attrs.capacity() == 0 {
+            self.attrs.reserve_exact(self.fields);
+        }
         self.attrs.push(KeyValue {
             key: Cow::Borrowed(field.name()),
             value,
@@ -483,31 +491,37 @@ where
         let mut visitor = FieldCollector::new(self.max_value, event.metadata().fields().len());
         event.record(&mut visitor);
         let time = now_nanos();
-        let mut name: Cow<'static, str> = match visitor.message.take() {
+        let name: Cow<'static, str> = match visitor.message.take() {
             Some(message) => Cow::Owned(message),
             None => Cow::Borrowed(event.metadata().name()),
         };
-        let mut attrs = visitor.attrs;
+        let attrs = visitor.attrs;
 
-        if need_log {
-            let log = [LogData {
+        let (name, attrs) = if need_log {
+            let log = LogData {
                 time_unix_nano: time,
                 severity_number: level_to_severity(event.metadata().level()),
                 severity_text: event.metadata().level().as_str(),
-                body: AnyValue::String(std::mem::take(&mut name).into_owned()),
-                attributes: std::mem::take(&mut attrs),
+                body: AnyValue::String(name.into_owned()),
+                attributes: attrs,
                 trace_id,
                 span_id,
-            }];
-            self.sink.send_logs(self.envelope.logs(&log));
-            // Hand the record's name and attributes on to the span event
+            };
+            self.sink
+                .send_logs(self.envelope.logs(std::slice::from_ref(&log)));
+            // Hand the record's body and attributes on to the span event
             // instead of copying them.
-            let [log] = log;
-            attrs = log.attributes;
-            if let AnyValue::String(body) = log.body {
-                name = Cow::Owned(body);
-            }
-        }
+            let LogData {
+                body, attributes, ..
+            } = log;
+            let name = match body {
+                AnyValue::String(body) => Cow::Owned(body),
+                _ => Cow::Borrowed(event.metadata().name()),
+            };
+            (name, attributes)
+        } else {
+            (name, attrs)
+        };
 
         if need_span_event {
             if let Some(span_ref) = parent_span {

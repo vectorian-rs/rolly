@@ -60,6 +60,7 @@ pub(crate) fn encode_log_record(buf: &mut Vec<u8>, log: &LogData) {
 ///   ExportLogsServiceRequest { resource_logs: \[ResourceLogs\] }
 ///     ResourceLogs { resource(1), scope_logs(2) }
 ///       ScopeLogs { scope(1), log_records(2) }
+#[cfg(any(test, feature = "_bench"))]
 pub fn encode_export_logs_request(
     resource_attrs: &[KeyValue],
     scope_name: &str,

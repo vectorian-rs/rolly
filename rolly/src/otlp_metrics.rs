@@ -1,7 +1,8 @@
+use crate::envelope::Envelope;
 use crate::metrics::snapshot::{
     CounterDataPoint, Exemplar, ExemplarValue, GaugeDataPoint, HistogramDataPoint, MetricSnapshot,
 };
-use crate::otlp_trace::{encode_resource, encode_scope, KeyValue};
+use crate::otlp_trace::KeyValue;
 use crate::proto::*;
 
 /// Encode a KeyValue from (String, String) attribute pairs.
@@ -182,7 +183,12 @@ fn encode_histogram_msg(
 ///
 /// Metric fields:
 ///   name(1), description(2), unit(3), gauge(5), sum(7), histogram(9)
-fn encode_metric(buf: &mut Vec<u8>, snapshot: &MetricSnapshot, start_time: u64, time: u64) {
+pub(crate) fn encode_metric(
+    buf: &mut Vec<u8>,
+    snapshot: &MetricSnapshot,
+    start_time: u64,
+    time: u64,
+) {
     match snapshot {
         MetricSnapshot::Counter {
             name,
@@ -244,28 +250,11 @@ pub fn encode_export_metrics_request(
     start_time_unix_nano: u64,
     time_unix_nano: u64,
 ) -> Vec<u8> {
-    let mut request_buf = Vec::new();
-    // ResourceMetrics (field 1 of ExportMetricsServiceRequest)
-    encode_message_field_in_place(&mut request_buf, 1, |buf| {
-        // Resource (field 1 of ResourceMetrics)
-        encode_message_field_in_place(buf, 1, |buf| {
-            encode_resource(buf, resource_attrs);
-        });
-        // ScopeMetrics (field 2 of ResourceMetrics)
-        encode_message_field_in_place(buf, 2, |buf| {
-            // InstrumentationScope (field 1 of ScopeMetrics)
-            encode_message_field_in_place(buf, 1, |buf| {
-                encode_scope(buf, scope_name, scope_version);
-            });
-            // Metrics (field 2 of ScopeMetrics, repeated)
-            for snapshot in snapshots {
-                encode_message_field_in_place(buf, 2, |buf| {
-                    encode_metric(buf, snapshot, start_time_unix_nano, time_unix_nano);
-                });
-            }
-        });
-    });
-    request_buf
+    Envelope::new(resource_attrs, scope_name, scope_version).metrics(
+        snapshots,
+        start_time_unix_nano,
+        time_unix_nano,
+    )
 }
 
 #[cfg(test)]

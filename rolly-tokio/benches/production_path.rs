@@ -204,6 +204,11 @@ fn production_path(c: &mut Criterion) {
         } else {
             Some(tracing::dispatcher::set_default(&dispatch))
         };
+        let flush = || {
+            if let Some(exporter) = &exporter {
+                runtime.block_on(exporter.flush());
+            }
+        };
         group.bench_function(scenario.name, |b| {
             b.iter(|| {
                 request(&requests, &latency);
@@ -211,18 +216,14 @@ fn production_path(c: &mut Criterion) {
         });
 
         // The fixed run: allocations on this thread, and bytes delivered.
-        if let Some(exporter) = &exporter {
-            runtime.block_on(exporter.flush());
-        }
+        flush();
         let bytes_before = RECEIVED_BYTES.load(Ordering::Relaxed);
         let allocations_before = allocations();
         for _ in 0..COUNTED_REQUESTS {
             request(&requests, &latency);
         }
         let allocated = allocations() - allocations_before;
-        if let Some(exporter) = &exporter {
-            runtime.block_on(exporter.flush());
-        }
+        flush();
         let bytes = RECEIVED_BYTES.load(Ordering::Relaxed) - bytes_before;
         println!(
             "{}: {:.1} allocations and {:.0} request bytes per request",
