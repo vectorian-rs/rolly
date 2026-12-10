@@ -39,6 +39,31 @@ taken right after the change's commit.
 | 4. No attribute clone for log + span event | 4.0 | 4.4 | 38.0 | 766 |
 | 6. Exemplar context read without `Span::current()` | 4.0 | 4.3 | 38.0 | 766 |
 
+## Batch merger: elapsed time and allocations
+
+Run `cargo bench --locked -p rolly --bench merge_requests`. This standalone,
+single-threaded release benchmark prebuilds its inputs, reports the median wall
+time of 21 merges (including output destruction), and measures allocation calls,
+reallocations and bytes allocated for one separate merge. Both measurements use
+the same instrumented system allocator. Allocated bytes are not peak RSS.
+
+Same harness on `5e46d0e` and the adjacent-only merger, on one machine:
+
+| Case | Input bytes | Old median | New median | New allocations / reallocations | New allocated bytes |
+|---|---:|---:|---:|---:|---:|
+| 512 spans, one resource and scope | 45,568 | 50.3 µs | 50.7 µs | 1,538 / 7 | 250,464 |
+| 2,000 distinct resources | 37,872 | 6.49 ms | 0.047 ms | 4 / 25 | 201,712 |
+| 4,000 distinct resources | 75,872 | 27.2 ms | 0.089 ms | 4 / 28 | 403,552 |
+| 8,000 distinct resources | 151,872 | 112.9 ms | 0.177 ms | 4 / 31 | 807,232 |
+| 16,000 distinct resources | 303,872 | 574.8 ms | 0.400 ms | 4 / 34 | 1,614,592 |
+| 16,000 distinct scopes on one resource | 500,890 | 145.2 ms | 1.074 ms | 16,004 / 34 | 4,371,610 |
+
+The one-resource batch still encodes to **30,242 bytes** with the same allocation
+counts as before. Alternating resources intentionally stay separate: the 512-span
+alternating case produces 45,568 bytes rather than the old 30,272. Only the
+last group is compared, including for nested scopes; no earlier group is scanned.
+Timing is a measurement, not a pass/fail threshold.
+
 ## Notes
 
 5. Each poll of an upload future sets and restores a scoped

@@ -191,7 +191,7 @@ impl Buffer {
         };
         let count = payloads.len();
         // A single payload is sent as is; a batch is joined into one body
-        // that carries each resource and scope once.
+        // that combines adjacent matching resources and scopes.
         let body = match <[Bytes; 1]>::try_from(payloads) {
             Ok([body]) => body,
             Err(payloads) => Bytes::from(rolly::__private::merge_requests(&payloads)),

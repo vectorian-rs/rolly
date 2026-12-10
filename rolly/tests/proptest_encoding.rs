@@ -309,8 +309,6 @@ proptest! {
 // ── Merging requests ────────────────────────────────────────────────────
 
 mod merging {
-    use std::collections::BTreeMap;
-
     use opentelemetry_proto::tonic::collector::trace::v1::ExportTraceServiceRequest;
     use opentelemetry_proto::tonic::trace::v1::Span;
     use proptest::prelude::*;
@@ -357,11 +355,10 @@ mod merging {
         ]
     }
 
-    /// The spans of a trace request body under each encoded resource and
-    /// scope, in order.
-    fn spans_by_envelope(body: &[u8]) -> BTreeMap<(Vec<u8>, Vec<u8>), Vec<Span>> {
+    /// Flatten in wire order without sorting or regrouping by envelope.
+    fn ordered_spans(body: &[u8]) -> Vec<(Vec<u8>, Vec<u8>, Span)> {
         let request = ExportTraceServiceRequest::decode(body).unwrap();
-        let mut spans: BTreeMap<_, Vec<Span>> = BTreeMap::new();
+        let mut spans = Vec::new();
         for resource in request.resource_spans {
             let resource_key = resource
                 .resource
@@ -369,9 +366,8 @@ mod merging {
                 .unwrap_or_default();
             for scope in resource.scope_spans {
                 let scope_key = scope.scope.map(|s| s.encode_to_vec()).unwrap_or_default();
-                let key = (resource_key.clone(), scope_key);
                 for span in scope.spans {
-                    spans.entry(key.clone()).or_default().push(span);
+                    spans.push((resource_key.clone(), scope_key.clone(), span));
                 }
             }
         }
@@ -387,7 +383,7 @@ mod merging {
             let concatenated = payloads.concat();
 
             prop_assert!(merged.len() <= concatenated.len());
-            prop_assert_eq!(spans_by_envelope(&merged), spans_by_envelope(&concatenated));
+            prop_assert_eq!(ordered_spans(&merged), ordered_spans(&concatenated));
         }
 
         #[test]

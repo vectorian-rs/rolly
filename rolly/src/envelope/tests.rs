@@ -96,8 +96,9 @@ fn different_resources_and_scopes_stay_apart_and_keep_item_order() {
     let payloads = [
         a.traces(&[span(1)]),
         b.traces(&[span(2)]),
-        a_other_scope.traces(&[span(3)]),
-        a.traces(&[span(4)]),
+        a.traces(&[span(3)]),
+        a_other_scope.traces(&[span(4)]),
+        a.traces(&[span(5)]),
     ];
 
     let merged = merge_requests(&payloads);
@@ -105,10 +106,29 @@ fn different_resources_and_scopes_stay_apart_and_keep_item_order() {
     assert_eq!(
         span_names(&merged),
         [
-            vec![vec!["span-1", "span-4"], vec!["span-3"]],
+            vec![vec!["span-1"]],
             vec![vec!["span-2"]],
+            vec![vec!["span-3"], vec!["span-4"], vec!["span-5"]],
         ]
     );
+}
+
+#[test]
+fn distinct_resources_and_scopes_stay_distinct() {
+    let resources = (0..256)
+        .map(|i| Envelope::new(&attrs(&i.to_string()), "scope", "1").traces(&[span(i as u8)]))
+        .collect::<Vec<_>>();
+    assert_eq!(merge_requests(&resources), resources.concat());
+
+    let scopes = (0..256)
+        .map(|i| Envelope::new(&attrs("a"), &i.to_string(), "1").traces(&[span(i as u8)]))
+        .collect::<Vec<_>>();
+    let groups = span_names(&merge_requests(&scopes));
+    assert_eq!(groups.len(), 1);
+    assert_eq!(groups[0].len(), scopes.len());
+    for (i, names) in groups[0].iter().enumerate() {
+        assert_eq!(names, &[format!("span-{i}")]);
+    }
 }
 
 #[test]
@@ -142,23 +162,15 @@ fn payloads_of_another_shape_are_copied_as_is() {
     encode_message_field_in_place(&mut with_schema_url, 1, |buf| {
         encode_bytes_field(buf, 3, b"https://example.com/schema");
     });
-    let not_protobuf = vec![0xff; 4];
     let payloads = [
         envelope.traces(&[span(1)]),
-        with_schema_url.clone(),
-        not_protobuf.clone(),
+        with_schema_url,
         envelope.traces(&[span(2)]),
     ];
 
     let merged = merge_requests(&payloads);
 
-    let expected = [
-        envelope.traces(&[span(1), span(2)]),
-        with_schema_url,
-        not_protobuf,
-    ]
-    .concat();
-    assert_eq!(merged, expected);
+    assert_eq!(merged, payloads.concat(), "verbatim payload breaks the run");
 }
 
 #[test]

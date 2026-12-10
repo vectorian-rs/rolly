@@ -5,8 +5,8 @@
 //! and scope entries (field 2), each holding an `InstrumentationScope`
 //! (field 1) and the data items (field 2). [`Envelope`] encodes the resource
 //! and scope once and copies them into every request, and
-//! [`merge_requests`] joins requests that share them into one request that
-//! carries each resource and scope once.
+//! [`merge_requests`] avoids repeating matching resource and scope wrappers
+//! in consecutive requests.
 
 use std::cell::RefCell;
 
@@ -112,14 +112,12 @@ thread_local! {
 
 /// Join export requests of one signal into one request body.
 ///
-/// Requests with the same resource and scope share one resource entry and
-/// one scope entry, keeping their items in order. A payload that is not a
-/// request of the shape rolly encodes (for example one with a schema URL) is
-/// copied as is; protobuf reads concatenated requests as one. The result
-/// carries the same items under the same resources and scopes as the
-/// concatenated payloads, in at most as many bytes, but resource entries can
-/// come in a different order: each is placed where its resource first
-/// appeared. OTLP gives that order no meaning.
+/// Only adjacent matching resources and scopes are coalesced, including across
+/// payload boundaries. A payload of another shape (for example one with a
+/// schema URL) is copied verbatim and ends the run. The flattened sequence of
+/// (resource, scope, item) is identical to concatenation, in no more bytes.
+/// Each incoming group compares only with the last one; parsing, comparing
+/// borrowed bytes, and encoding take O(total input bytes + payload count).
 pub fn merge_requests<P: AsRef<[u8]>>(payloads: &[P]) -> Vec<u8> {
     enum Part<'a> {
         Resource(ResourceEntry<'a>),
@@ -134,13 +132,11 @@ pub fn merge_requests<P: AsRef<[u8]>>(payloads: &[P]) -> Vec<u8> {
             continue;
         };
         for entry in entries {
-            let same = parts.iter_mut().find_map(|part| match part {
-                Part::Resource(existing) if existing.resource == entry.resource => Some(existing),
-                _ => None,
-            });
-            match same {
-                Some(existing) => existing.absorb(entry),
-                None => parts.push(Part::Resource(entry)),
+            match parts.last_mut() {
+                Some(Part::Resource(existing)) if existing.resource == entry.resource => {
+                    existing.absorb(entry);
+                }
+                _ => parts.push(Part::Resource(entry)),
             }
         }
     }
@@ -172,9 +168,11 @@ struct ScopeEntry<'a> {
 impl<'a> ResourceEntry<'a> {
     fn absorb(&mut self, other: ResourceEntry<'a>) {
         for scope in other.scopes {
-            match self.scopes.iter_mut().find(|s| s.scope == scope.scope) {
-                Some(existing) => existing.items.extend(scope.items),
-                None => self.scopes.push(scope),
+            match self.scopes.last_mut() {
+                Some(existing) if existing.scope == scope.scope => {
+                    existing.items.extend(scope.items)
+                }
+                _ => self.scopes.push(scope),
             }
         }
     }
