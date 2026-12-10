@@ -1,17 +1,18 @@
 # rolly
 
-Lightweight Rust observability. Hand-rolled OTLP protobuf over HTTP, built on [tracing](https://docs.rs/tracing).
+Lightweight Rust observability. Hand-rolled OTLP protobuf over HTTP, with spans and events captured from [tracing](https://docs.rs/tracing).
 
-7 direct dependencies. No `opentelemetry`, `tonic`, or `prost`.
+No `opentelemetry`, `tonic`, or `prost`. The core has 5 direct dependencies and none on a logging or tracing library.
 
 ## Crates
 
 | Crate | Description |
 |-------|-------------|
-| [`rolly`](https://crates.io/crates/rolly) | Runtime-agnostic core. Encoding, metrics, tracing layer. Zero runtime deps. |
-| [`rolly-tokio`](https://crates.io/crates/rolly-tokio) | Tokio transport. Batching HTTP exporter via reqwest. |
+| [`rolly`](https://crates.io/crates/rolly) | Core. OTLP encoding, metrics, disk spool, configuration. No runtime, and no logging or tracing library. |
+| [`rolly-tracing`](https://crates.io/crates/rolly-tracing) | The `tracing` layer: spans and events become OTLP traces and logs. |
+| [`rolly-tokio`](https://crates.io/crates/rolly-tokio) | Tokio transport: batching HTTP exporter via reqwest, and `init`. |
 
-Both share a workspace version. Add the runtime crate that matches your async runtime — it re-exports everything from `rolly` core.
+All three share a workspace version. Most applications add only `rolly-tokio`: it re-exports everything from `rolly` and, with its default `tracing` feature, the `rolly-tracing` layer (`build_layer`, `LayerConfig`) and `init`. See [Transport only](#transport-only) for the exporter alone.
 
 Upgrading? See the [0.16 → 1.0 migration guide](docs/migration-1.0.md).
 
@@ -73,7 +74,7 @@ The config says where each signal goes:
 | `otlp_traces_endpoint`, `otlp_logs_endpoint`, `otlp_metrics_endpoint` | `Some(OtlpEndpoint::base(url))`: rolly appends `/v1/traces`, `/v1/logs` or `/v1/metrics` to the URL's path, before any query. `Some(OtlpEndpoint::full(url))`: the complete URL, used as-is. `None`: the signal is not exported. |
 | `otlp_headers` | HTTP headers sent with every request, such as an API key. |
 | `otlp_compression` | `Compression::Gzip` or `Compression::None` (default). |
-| `otlp_log_level` | Minimum severity for OTLP log records (`LogLevel::INFO` by default). Set `LogLevel::TRACE` for every application log level or `LogLevel::OFF` to disable log records. Does not affect stderr, traces or span events. |
+| `otlp_log_level` | Minimum severity for OTLP log records (`LogLevel::Info` by default). Set `LogLevel::Trace` for every application log level or `LogLevel::Off` to disable log records. Does not affect stderr, traces or span events. |
 | `limits` | Startup timeout, memory budgets, export deadline and the opt-in disk spool. |
 
 `init` returns an error, and installs nothing, if the configuration is invalid (including an endpoint that is not an absolute `http://` or `https://` URL), a global tracing subscriber is already set, or a configured endpoint fails its startup checks:
@@ -182,8 +183,7 @@ For frameworks that manage their own tracing subscriber:
 ```rust
 # #[tokio::main]
 # async fn main() -> Result<(), Box<dyn std::error::Error>> {
-use rolly_tokio::{TokioExporter, ExporterConfig, TelemetryGuard, TelemetrySink};
-use rolly::{build_layer, LayerConfig};
+use rolly_tokio::{build_layer, ExporterConfig, LayerConfig, TelemetryGuard, TelemetrySink, TokioExporter};
 use std::sync::Arc;
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
@@ -213,8 +213,11 @@ guard.shutdown().await;
 
 ## CLI / No Runtime
 
+Add `rolly` and `rolly-tracing`; no async runtime is needed.
+
 ```rust
-use rolly::{build_layer, LayerConfig, NullSink};
+use rolly::NullSink;
+use rolly_tracing::{build_layer, LayerConfig};
 use std::sync::Arc;
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
@@ -229,6 +232,17 @@ let layer = build_layer(&config, Arc::new(NullSink));
 
 tracing_subscriber::registry().with(layer).init();
 ```
+
+## Transport only
+
+Turn off `rolly-tokio`'s default `tracing` feature to omit `rolly-tracing`, `tracing-subscriber`, and the `init` and `build_layer` APIs. The exporter and standalone metrics still work. The transport uses `tracing` to emit diagnostics and suppress instrumentation around its own HTTP work; it does not install a subscriber. The `rolly` core itself has no logging or tracing dependencies.
+
+```toml
+[dependencies]
+rolly-tokio = { version = "0.16", default-features = false }
+```
+
+`TokioExporter` accepts encoded OTLP requests through `TelemetrySink`, and `start_metrics` exports an app-owned `MetricsRegistry`. Metric exemplars read the current trace context through `rolly::metrics::set_trace_context_source`; `rolly-tracing` registers its source when it builds its layer.
 
 ## Signals
 

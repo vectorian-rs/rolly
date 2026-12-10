@@ -4,25 +4,6 @@ use super::test_support::{mock_sink, test_config, MockMessage};
 use super::*;
 
 #[test]
-fn hex_to_bytes_16_valid() {
-    let result = hex_to_bytes_16("0102030405060708090a0b0c0d0e0f10");
-    assert_eq!(
-        result,
-        Ok([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16])
-    );
-}
-
-#[test]
-fn hex_to_bytes_16_wrong_length() {
-    assert!(hex_to_bytes_16("0102").is_err());
-}
-
-#[test]
-fn hex_to_bytes_16_invalid_chars() {
-    assert!(hex_to_bytes_16("zz02030405060708090a0b0c0d0e0f10").is_err());
-}
-
-#[test]
 fn field_collector_handles_all_types() {
     let (sink, rx) = mock_sink();
     let layer = OtlpLayer::new(test_config(sink));

@@ -19,6 +19,22 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.99.1
       - uses: Swatinem/rust-cache@v2
       - run: cargo check --workspace --all-targets
+      # The exporter builds without the frontend; core has no logging or tracing.
+      - run: cargo check --locked -p rolly-tokio --no-default-features
+      - name: transport-only build has no tracing frontend
+        run: |
+          deps=$(cargo tree --locked -p rolly-tokio --no-default-features -e normal --prefix none)
+          if grep -E '^(rolly-tracing|tracing-subscriber) ' <<<"$deps"; then
+            echo "rolly-tokio without default features must not pull in a tracing frontend"
+            exit 1
+          fi
+      - name: rolly has no logging or tracing dependency
+        run: |
+          deps=$(cargo tree -p rolly -e normal --prefix none)
+          if grep -E '^(tracing|tracing-core|tracing-subscriber|log) ' <<<"$deps"; then
+            echo "rolly must not depend on a logging or tracing library"
+            exit 1
+          fi
 
   docs:
     name: Rustdoc
@@ -60,7 +76,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.99.1
       - uses: Swatinem/rust-cache@v2
-      - run: cargo test -p rolly -p rolly-tokio
+      - run: cargo test -p rolly -p rolly-tracing -p rolly-tokio
 
   # Wire-compatibility: rolly encodes, prost/opentelemetry-proto decodes
   wire-compat:

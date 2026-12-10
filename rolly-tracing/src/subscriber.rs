@@ -6,7 +6,9 @@ use tracing_subscriber::filter::filter_fn;
 use tracing_subscriber::{fmt, EnvFilter, Layer};
 
 use crate::otlp_layer::{OtlpLayer, OtlpLayerConfig};
-use crate::{LayerConfig, TelemetrySink};
+use rolly::TelemetrySink;
+
+use crate::LayerConfig;
 
 /// Build telemetry layers without installing a global subscriber.
 ///
@@ -83,7 +85,7 @@ const EXPORTER_CRATES: [&str; 8] = [
 /// Exclude exporter diagnostics and transport crates, including their module
 /// targets, but not unrelated targets such as `hyperion`.
 fn excluded_otlp_target(target: &str) -> bool {
-    target == crate::constants::EXPORTER_DIAGNOSTICS_TARGET
+    target == rolly::constants::EXPORTER_DIAGNOSTICS_TARGET
         || EXPORTER_CRATES.iter().any(|name| {
             target
                 .strip_prefix(name)

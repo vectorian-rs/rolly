@@ -27,13 +27,13 @@ async fn counter_exemplar_contains_span_trace_id() {
 
     let sink: Arc<dyn rolly::TelemetrySink> = Arc::new(exporter.clone());
 
-    let mut layer_config = rolly::LayerConfig::default();
+    let mut layer_config = rolly_tokio::LayerConfig::default();
     layer_config.export_logs = false;
     layer_config.service_name = "exemplar-test".into();
     layer_config.service_version = "0.0.1".into();
     layer_config.environment = "test".into();
     layer_config.scope_version = "test".to_string();
-    let layer = rolly::build_layer(&layer_config, sink.clone());
+    let layer = rolly_tokio::build_layer(&layer_config, sink.clone());
     let subscriber = tracing_subscriber::registry().with(layer);
     let _guard = tracing::subscriber::set_default(subscriber);
 

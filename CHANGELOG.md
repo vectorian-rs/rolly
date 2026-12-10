@@ -8,8 +8,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- `rolly-tracing`, a new crate with `build_layer` and `LayerConfig`. The core is logging-independent; the Tokio transport still uses `tracing` for diagnostics and HTTP suppression.
+- `rolly::metrics::set_trace_context_source` tells metric exemplars how to find the current trace context. `rolly-tracing` sets it when it builds its layer.
+- `rolly-tokio` has a default `tracing` feature for `init` and the re-exported layer. Disabling it leaves the exporter, standalone metrics, and transport diagnostics available.
 - `rolly_tokio::init(config).await` is the one way to set up telemetry: it checks every configured endpoint, starts the exporter and installs the global subscriber, and returns `Result<TelemetryGuard, InitError>`. Each endpoint must accept a connection (directly or through a proxy), complete TLS for `https`, and answer an empty OTLP export with HTTP 200, as every export must, sent with the configured headers and compression. Connection failures, timeouts and HTTP 429, 502, 503 and 504 are retried until `ExporterLimits::startup_timeout` (default 10 seconds); TLS failures and other statuses fail at once. A collector endpoint whose path is `/` is reported with a warning once the subscriber is installed. `StartError::Unreachable` holds an `EndpointError` that names the signal and the failed `EndpointCheck`, never the URL.
-- The Tokio exporter prints one stderr line when a signal's endpoint goes down (no connection, no answer, or HTTP 429, 502, 503 or 504) and one when it accepts an export again, with the outage length. Works with or without the disk spool.
+- The Tokio exporter emits one diagnostic when a signal's endpoint goes down (no connection, no answer, or HTTP 429, 502, 503 or 504) and one when it accepts an export again, with the outage length. Works with or without the disk spool.
 - `TelemetryConfig::limits` sets the startup timeout, memory budgets, export and shutdown deadlines, and disk spool for `init`.
 - `rolly-tokio/examples/config_from_env.rs` and a README section show how to build a `TelemetryConfig` from the standard `OTEL_*` variables in application code.
 - `InstrumentOptions` and the registry's `counter_with_options`, `gauge_with_options`, and `histogram_with_options` methods support setting the OTLP unit and cardinality limit together.
@@ -21,7 +24,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Gzip request compression: `rolly::Compression`, set with `TelemetryConfig::otlp_compression`, `ExporterConfig::compression` or `MetricsConfig::compression`. Each request is compressed once, at the fastest gzip level, on Tokio's blocking pool and within its export deadline, and retries resend the same bytes. If compression uses up the deadline, nothing is sent, the batch is reported as failed, and the collector is not treated as unavailable. Spooled data is stored uncompressed. Off by default.
 
 ### Changed
-- **Breaking:** OTLP log records now default to `INFO`; set `otlp_log_level = LogLevel::TRACE` to include application `DEBUG` and `TRACE` records again, or `LogLevel::OFF` to disable log records. This does not change trace sampling, span events or stderr filtering.
+- **Breaking:** The `tracing` layer moved from `rolly` to `rolly-tracing`. `rolly` no longer depends on `tracing` or `tracing-subscriber`. Use `rolly_tracing::{build_layer, LayerConfig}`; `rolly-tokio` still re-exports them, so `rolly_tokio::build_layer` is unchanged.
+- **Breaking:** Metric registry warnings (an instrument registered as another type, options that differ from the first registration, a cardinality limit reached) go to stderr instead of being emitted as `tracing::warn!` events. A differing-options warning is printed once per process.
+- **Breaking:** OTLP log records now default to `INFO`; set `otlp_log_level = LogLevel::Trace` to include application `DEBUG` and `TRACE` records again, or `LogLevel::Off` to disable log records. This does not change trace sampling, span events or stderr filtering.
 - **Breaking:** `init_global_once` and `try_init_global` are removed; use `init(config).await`. It returns an error instead of panicking, including when a global subscriber is already set.
 - **Breaking:** `TokioExporter::start`, `TokioExporter::start_with_limits` and `start_metrics` are `async` and check their endpoints the same way before starting. A collector that is down at startup is now an error.
 - **Breaking:** `ExporterLimits` moved to `rolly` (still available as `rolly_tokio::ExporterLimits`) and gained `startup_timeout`.

@@ -8,6 +8,7 @@ pub(crate) mod snapshot;
 
 use std::sync::{Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
+pub use exemplars::{set_trace_context_source, TraceContextSource};
 pub use instruments::{Counter, Gauge, Histogram};
 pub use registry::{global_registry, MetricsRegistry};
 

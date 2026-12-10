@@ -7,7 +7,8 @@ use opentelemetry_proto::tonic::collector::logs::v1::ExportLogsServiceRequest;
 use opentelemetry_proto::tonic::collector::trace::v1::ExportTraceServiceRequest;
 use opentelemetry_proto::tonic::common::v1::any_value::Value;
 use prost::Message;
-use rolly::{build_layer, LayerConfig, LogLevel, TelemetrySink};
+use rolly::TelemetrySink;
+use rolly_tracing::{build_layer, LayerConfig, LogLevel};
 use tracing_log::NormalizeEvent;
 use tracing_subscriber::filter::LevelFilter;
 use tracing_subscriber::layer::{Context, SubscriberExt};
@@ -110,7 +111,7 @@ fn info_and_above_are_exported_by_default() {
 
 #[test]
 fn log_threshold_does_not_change_traces_or_span_events() {
-    for level in [LogLevel::OFF, LogLevel::INFO, LogLevel::TRACE] {
+    for level in [LogLevel::Off, LogLevel::Info, LogLevel::Trace] {
         let sink = capture(Some(level), || {
             tracing::debug_span!("app span").in_scope(|| {
                 tracing::trace!("app event");
@@ -122,7 +123,7 @@ fn log_threshold_does_not_change_traces_or_span_events() {
         assert_eq!(spans.len(), 1);
         assert_eq!(spans[0].name, "app span");
         assert_eq!(spans[0].events, ["app event"]);
-        if level == LogLevel::TRACE {
+        if level == LogLevel::Trace {
             assert_eq!(sink.log_bodies(), ["app event"]);
         } else {
             assert!(sink.log_bodies().is_empty());
@@ -132,7 +133,7 @@ fn log_threshold_does_not_change_traces_or_span_events() {
 
 #[test]
 fn exporter_crates_are_never_exported() {
-    let sink = capture(Some(LogLevel::TRACE), || {
+    let sink = capture(Some(LogLevel::Trace), || {
         tracing::error!(target: "hyper_util::client::legacy", "hidden hyper_util");
         tracing::error!(target: "reqwest::connect", "hidden reqwest");
         tracing::error!(target: "rustls", "hidden rustls");
@@ -191,7 +192,7 @@ fn bridged_exporter_records_reach_local_layers_but_not_otlp() {
         let sink = Arc::new(Captured::default());
         let mut config = LayerConfig::default();
         config.log_to_stderr = false;
-        config.otlp_log_level = LogLevel::TRACE;
+        config.otlp_log_level = LogLevel::Trace;
         let local = LocalTargets::default();
         let local_layer: Box<dyn Layer<_> + Send + Sync> = if filtered {
             Box::new(local.clone().with_filter(LevelFilter::TRACE))

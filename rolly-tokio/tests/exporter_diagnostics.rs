@@ -67,7 +67,7 @@ async fn diagnostics_are_local_and_trace_export_goes_idle_after_replay() {
         })
         .with_filter(filter_fn(|metadata| metadata.target() == DIAGNOSTICS));
     let mut layer = LayerConfig::default();
-    layer.otlp_log_level = LogLevel::TRACE;
+    layer.otlp_log_level = LogLevel::Trace;
     tracing_subscriber::registry()
         .with(build_layer(&layer, Arc::new(exporter.clone())))
         .with(local)
