@@ -1,0 +1,28 @@
+# Hot-path follow-ups: measurements
+
+Measurements for the hot-path follow-up changes, one row per change, each
+taken right after the change's commit.
+
+## How they were taken
+
+- Benchmark: `cargo bench -p rolly-tokio --bench production_path -- --save-baseline <step>`.
+  See the benchmark's header for the request it measures and its scenarios.
+- Time: criterion's median per request.
+- Allocations and bytes: the benchmark's fixed run of 10,000 requests after
+  each scenario. Allocations are counted on the application thread only.
+  Bytes are request bodies the local collector received (no compression).
+- Machine: Apple M1 Max, rustc 1.99.1, release profile, nothing else running.
+- `no_rolly` (the floor, about 0.5 µs) is noisy run to run and is left out
+  of the tables.
+
+## Time per request (ns, median)
+
+| Step | metrics_only | sampled_1pct | full | full_global |
+|---|---:|---:|---:|---:|
+| 0. Baseline (#79) | 1228 | 1497 | 6313 | 6212 |
+
+## Allocations and request bytes per request
+
+| Step | metrics_only allocations | sampled_1pct allocations | full allocations | full bytes |
+|---|---:|---:|---:|---:|
+| 0. Baseline (#79) | 4.0 | 5.2 | 100.0 | 1384 |
