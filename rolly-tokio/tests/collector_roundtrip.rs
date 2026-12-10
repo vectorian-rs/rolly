@@ -130,6 +130,49 @@ async fn traces_and_logs_arrive_at_collector_with_unique_resource_keys() {
     }
 }
 
+#[tokio::test]
+#[ignore = "requires the real OTLP Collector configured in CI"]
+async fn a_batch_of_spans_arrives_under_one_resource() {
+    use rolly_tokio::{build_layer, ExporterConfig, LayerConfig, TokioExporter};
+    use tracing_subscriber::layer::SubscriberExt;
+
+    wait_for_collector().await;
+    let marker = unique_marker();
+    let mut exporter_config = ExporterConfig::default();
+    exporter_config.traces_url = Some("http://127.0.0.1:14318/v1/traces".into());
+    let exporter = TokioExporter::start(exporter_config).await.unwrap();
+
+    let mut layer = LayerConfig::default();
+    layer.service_name = marker.clone();
+    layer.export_logs = false;
+    let subscriber =
+        tracing_subscriber::registry().with(build_layer(&layer, Arc::new(exporter.clone())));
+    tracing::subscriber::with_default(subscriber, || {
+        for n in 0..3 {
+            tracing::info_span!("batched-span", n).in_scope(|| {});
+        }
+    });
+    // The three spans are still queued, so shutdown sends them as one batch.
+    exporter.shutdown().await;
+
+    let resources = poll_output(
+        "traces.json",
+        &format!("missing spans for {marker}"),
+        |contents| {
+            contents
+                .lines()
+                .filter(|line| line.contains(&marker))
+                .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+                .find_map(|payload| payload["resourceSpans"].as_array().cloned())
+        },
+    )
+    .await;
+    assert_eq!(resources.len(), 1, "one resource entry per batch");
+    let spans = resources[0]["scopeSpans"][0]["spans"].as_array().unwrap();
+    assert_eq!(spans.len(), 3);
+    assert!(spans.iter().all(|span| span["name"] == "batched-span"));
+}
+
 /// A marker unique to this run, so stale file output can never satisfy a test.
 fn unique_marker() -> String {
     format!(
