@@ -16,6 +16,25 @@ fn test_log() -> LogData {
 }
 
 #[test]
+fn borrowed_text_log_matches_owned_wire_bytes() {
+    let envelope = crate::envelope::Envelope::new(&[], "scope", "1");
+    for message in ["", "event metadata", "formatted 値"] {
+        let mut owned = test_log();
+        owned.body = AnyValue::String(message.into());
+        let view = LogData {
+            body: message,
+            attributes: owned.attributes.as_slice(),
+            time_unix_nano: owned.time_unix_nano,
+            severity_number: owned.severity_number,
+            severity_text: owned.severity_text,
+            trace_id: owned.trace_id,
+            span_id: owned.span_id,
+        };
+        assert_eq!(envelope.text_log(&view), envelope.logs(&[owned]));
+    }
+}
+
+#[test]
 fn encode_log_record_contains_time() {
     let log = test_log();
     let mut buf = Vec::new();

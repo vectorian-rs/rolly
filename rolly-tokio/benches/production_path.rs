@@ -124,6 +124,8 @@ fn scenarios() -> Vec<Scenario> {
     let mut metrics_only = base();
     metrics_only.export_traces = false;
     metrics_only.export_logs = false;
+    let mut logs_only = base();
+    logs_only.export_traces = false;
     let mut sampled = base();
     sampled.sampling_rate = 0.01;
     sampled.otlp_log_level = LogLevel::Warn;
@@ -135,6 +137,7 @@ fn scenarios() -> Vec<Scenario> {
     vec![
         scenario("no_rolly", None, false),
         scenario("metrics_only", Some(metrics_only), false),
+        scenario("logs_only", Some(logs_only), false),
         scenario("sampled_1pct", Some(sampled), false),
         scenario("full", Some(base()), false),
         // Last: a global default can be set once per process.
@@ -209,18 +212,22 @@ fn production_path(c: &mut Criterion) {
                 runtime.block_on(exporter.flush());
             }
         };
-        group.bench_function(scenario.name, |b| {
-            b.iter(|| {
+        let workload = || {
+            if scenario.name == "logs_only" {
+                tracing::info!(items = 25_u64, cached = true);
+                tracing::info!(items = 25_u64, "handled {} items", std::hint::black_box(25));
+            } else {
                 request(&requests, &latency);
-            })
-        });
+            }
+        };
+        group.bench_function(scenario.name, |b| b.iter(&workload));
 
         // The fixed run: allocations on this thread, and bytes delivered.
         flush();
         let bytes_before = RECEIVED_BYTES.load(Ordering::Relaxed);
         let allocations_before = allocations();
         for _ in 0..COUNTED_REQUESTS {
-            request(&requests, &latency);
+            workload();
         }
         let allocated = allocations() - allocations_before;
         flush();
