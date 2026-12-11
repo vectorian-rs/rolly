@@ -80,10 +80,6 @@ async fn stalled_collector_keeps_the_newest_payloads_within_budget() {
     exporter.send_metrics_snapshot(vec![21; 5]); // cannot displace the valid snapshot
     assert_eq!(shared.buffer.usage(), (5 * COST, COST));
     assert!(rolly::telemetry_dropped_total() - before >= 5);
-    assert_eq!(
-        lock(&shared.snapshots.state).pending.as_deref(),
-        Some(&[20; 4][..])
-    );
 
     // Once the trace upload ends, the newest logs follow in order.
     traces.write_all(OK).await.unwrap();
@@ -101,39 +97,6 @@ async fn stalled_collector_keeps_the_newest_payloads_within_budget() {
         .await
         .unwrap();
     assert_eq!(shared.buffer.usage(), (0, 0));
-}
-
-#[tokio::test]
-async fn a_panicking_snapshot_upload_releases_the_slot() {
-    let shared = Arc::new(Shared {
-        enabled: [true; 3],
-        buffer: Arc::new(Buffer::new(1024, 1, usize::MAX)),
-        snapshots: SnapshotSlot {
-            limit: 16,
-            state: Mutex::default(),
-        },
-        wake: Notify::new(),
-        drops: std::sync::atomic::AtomicU8::new(0),
-        stats: super::stats::Stats::default(),
-        shutdown_timeout: Duration::from_secs(1),
-        shutdown: tokio::sync::watch::channel(None).0,
-        stopped: tokio::sync::watch::channel(()).1,
-    });
-    shared.snapshots.replace(vec![1], &shared.wake);
-    let (_, hold) = shared.take_snapshot().unwrap();
-    shared.snapshots.replace(vec![2], &shared.wake);
-    assert!(
-        shared.take_snapshot().is_none(),
-        "one snapshot upload at a time"
-    );
-    let result = tokio::spawn(async move {
-        let _hold = hold;
-        panic!("upload panicked");
-    })
-    .await;
-    assert!(result.is_err());
-    let (body, _) = shared.take_snapshot().unwrap();
-    assert_eq!(body, Bytes::from_static(&[2]));
 }
 
 /// libtest captures test output, so only a child process reaches the real

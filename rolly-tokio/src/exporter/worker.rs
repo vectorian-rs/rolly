@@ -14,10 +14,10 @@ use tokio::time::Instant;
 use crate::buffer::Reservation;
 use crate::delivery::{self, Outcome, Verdict};
 use crate::spooler::{Spill, Spooler};
-use crate::sync::lock;
 
+use super::shared::{Drops, Shared, SnapshotHold};
 use super::stats::{Availability, HealthChange};
-use super::{Ack, Shared, SnapshotHold, METRICS, SIGNALS};
+use super::{Ack, METRICS, SIGNALS};
 
 /// Dispatch slot for cumulative snapshots, after the signals in [`SIGNALS`].
 /// Snapshots go to the metrics endpoint.
@@ -34,7 +34,7 @@ pub(super) struct Worker {
     /// The disk spool, if one is configured and open.
     disk: Option<Disk>,
     failures: FailureLog,
-    /// Drop reasons already warned about, as [`super::Drops`] bits.
+    /// Drop reasons already warned about, as [`Drops`] bits.
     warned: u8,
 }
 
@@ -133,14 +133,7 @@ impl Endpoint {
 /// freed and counted instead of waiting for a worker that is gone.
 impl Drop for Worker {
     fn drop(&mut self) {
-        let pending = {
-            let mut state = lock(&self.shared.snapshots.state);
-            state.closed = true;
-            state.pending.take()
-        };
-        rolly::__private::add_dropped_total(
-            self.shared.buffer.discard() + u64::from(pending.is_some()),
-        );
+        self.shared.discard_queued();
     }
 }
 
@@ -357,7 +350,7 @@ impl Worker {
     /// Spooled data is not replayed during a drain.
     async fn drain(&mut self, shutdown: bool) {
         let barrier = if shutdown {
-            lock(&self.shared.snapshots.state).closed = true;
+            self.shared.close_snapshots();
             self.shared.buffer.close()
         } else {
             self.shared.buffer.barrier()
@@ -445,7 +438,7 @@ impl Worker {
     fn warn_about_drops(&mut self) {
         let new = self.shared.drops.load(Ordering::Relaxed) & !self.warned;
         self.warned |= new;
-        for (bit, message) in super::Drops::MESSAGES {
+        for (bit, message) in Drops::MESSAGES {
             if new & bit != 0 {
                 tracing::warn!(target: crate::DIAGNOSTICS, "{message} (counted by telemetry_dropped_total)");
             }

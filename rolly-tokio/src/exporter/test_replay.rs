@@ -1,4 +1,5 @@
 use rolly::spool::{Signal, SpoolConfig};
+use std::sync::atomic::Ordering;
 
 use super::test_support::in_child_process;
 use super::*;
@@ -28,7 +29,6 @@ fn spool_is_empty(dir: &std::path::Path) -> bool {
 #[tokio::test]
 async fn an_unavailable_collector_spools_then_replays_in_order() {
     use crate::test_http::{collector, TempDir};
-    use std::sync::atomic::Ordering;
     use tokio::time::timeout;
 
     let dir = TempDir::new("replay");
@@ -109,7 +109,6 @@ async fn shutdown_expiry_preserves_unacknowledged_spool_data() {
 #[tokio::test]
 async fn replayed_batches_carry_headers_and_are_gzipped_from_uncompressed_spool() {
     use crate::test_http::{collector, gunzip, header, TempDir};
-    use std::sync::atomic::Ordering;
     use tokio::time::timeout;
 
     let dir = TempDir::new("replay-headers-gzip");
@@ -230,7 +229,6 @@ async fn failed_disk_writes_count_as_drops_only_for_batches_never_sent() {
 #[tokio::test]
 async fn spooled_batches_survive_an_exporter_restart() {
     use crate::test_http::{collector, TempDir};
-    use std::sync::atomic::Ordering;
     use tokio::time::timeout;
 
     let dir = TempDir::new("restart");
@@ -255,7 +253,6 @@ async fn spooled_batches_survive_an_exporter_restart() {
 #[tokio::test]
 async fn rejected_batches_and_snapshots_are_never_spooled() {
     use crate::test_http::{collector, TempDir};
-    use std::sync::atomic::Ordering;
 
     let dir = TempDir::new("rejected");
     let rejecting = collector("400 Bad Request").await;
@@ -274,7 +271,6 @@ async fn rejected_batches_and_snapshots_are_never_spooled() {
 #[tokio::test]
 async fn replay_keeps_spooled_data_the_collector_did_not_take() {
     use crate::test_http::{collector, TempDir};
-    use std::sync::atomic::Ordering;
 
     let dir = TempDir::new("kept");
     let unavailable = collector("503 Service Unavailable").await;
@@ -427,7 +423,6 @@ async fn a_failed_replay_does_not_hold_back_new_batches() {
 #[tokio::test]
 async fn an_unavailable_endpoint_does_not_hold_back_other_signals() {
     use crate::test_http::{collector, TempDir};
-    use std::sync::atomic::Ordering;
 
     let dir = TempDir::new("per_signal");
     let traces = collector("503 Service Unavailable").await;
