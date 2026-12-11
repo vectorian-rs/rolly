@@ -303,4 +303,6 @@ fn read_varint(input: &mut &[u8]) -> Option<u64> {
 }
 
 #[cfg(test)]
+mod test_properties;
+#[cfg(test)]
 mod tests;

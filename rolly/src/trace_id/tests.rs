@@ -1,4 +1,5 @@
 use super::*;
+use proptest::{prop_assert, prop_assert_eq};
 
 #[test]
 fn deterministic_for_same_request_id() {
@@ -122,4 +123,19 @@ fn should_sample_respects_rate_approximately() {
         "expected ~50% sampled, got {:.1}%",
         ratio * 100.0
     );
+}
+
+proptest::proptest! {
+    #[test]
+    fn hex_to_bytes_16_roundtrip(s in "\\PC{0,64}") {
+        let result = hex_to_bytes_16(&s);
+        let is_valid_hex_32 = s.len() == 32 && s.chars().all(|c| c.is_ascii_hexdigit());
+        if is_valid_hex_32 {
+            let bytes = result.unwrap();
+            let roundtrip = hex_encode(&bytes);
+            prop_assert_eq!(roundtrip, s.to_ascii_lowercase());
+        } else {
+            prop_assert!(result.is_err());
+        }
+    }
 }
