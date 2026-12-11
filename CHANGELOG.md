@@ -29,6 +29,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `production_path` benchmark: one instrumented request through `build_layer`, the Tokio exporter and HTTP to a local collector, with no rolly, metrics only, 1% sampled tracing and full tracing.
 
 ### Changed
+- Stderr `RUST_LOG` filtering now uses target prefixes and levels instead of `EnvFilter`. Bracketed span and field directives are no longer supported and cause the filter to fall back to `info`, with a warning on stderr. OTLP export is unchanged.
 - Spans whose trace is not exported (sampled out, or with trace export off) keep only their trace context: no attribute copies, timing or event storage. In the `production_path` benchmark a request costs 41% less with metrics only and 35% less with 1% sampling; exported spans move their data out at close instead of copying it (13% less with full tracing).
 - String values longer than 32 KiB are now cut; raise `max_attribute_value_bytes` to keep longer ones.
 - Failed exports and replays are warned about at once, then at most once a minute per endpoint, with `not_reported` counting the failures between; failures still held back when the endpoint recovers are counted in its recovery event (`failures_not_reported`), or in one warning at shutdown. Before, an outage without a disk spool printed one warning per batch. All exporter diagnostics, including the oversized-snapshot warning, are now emitted by the worker.
