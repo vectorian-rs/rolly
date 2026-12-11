@@ -29,6 +29,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `production_path` benchmark: one instrumented request through `build_layer`, the Tokio exporter and HTTP to a local collector, with no rolly, metrics only, 1% sampled tracing and full tracing.
 
 ### Changed
+- Disk spool expiry and per-signal lookups no longer scan the entire backlog. Deduplication of wide resource attributes and updates on wide spans no longer scan a growing attribute list for every key. See the [scaling benchmarks](docs/benchmarks/quadratic-followups.md).
 - Spans whose trace is not exported (sampled out, or with trace export off) keep only their trace context: no attribute copies, timing or event storage. In the `production_path` benchmark a request costs 41% less with metrics only and 35% less with 1% sampling; exported spans move their data out at close instead of copying it (13% less with full tracing).
 - The tracing layer encodes its resource and scope once instead of for every span and log record, and the Tokio exporter joins a live batch's payloads so adjacent items sharing a resource and scope need only one wrapper, without changing item order. Payloads from other `TelemetrySink` users that are not shaped like rolly's are still sent as they are, and disk replays still join spooled batches as stored, so a replayed request repeats the resource once per spooled batch.
 - The tracing layer no longer copies strings `tracing` provides as `&'static str`: attribute keys, span names, event names and severity text.

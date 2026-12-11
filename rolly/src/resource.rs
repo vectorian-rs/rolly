@@ -42,15 +42,46 @@ pub fn resource_attributes(
     );
     // An explicit custom value overrides a built-in value. For duplicate
     // custom keys, retain the last value without emitting a duplicate key.
+    // For ordinary small configurations a bounded scan costs no extra allocation.
+    let mut positions = (custom.len() > 16)
+        .then(|| std::collections::HashMap::<&str, usize>::with_capacity(custom.len()));
     for (key, value) in custom {
         if IDENTITY_KEYS.contains(&key.as_str()) {
             continue;
         }
-        if let Some(existing) = attrs.iter_mut().find(|attr| attr.key == *key) {
+        let idx = match &mut positions {
+            Some(map) => *map.entry(key).or_insert(attrs.len()),
+            None => attrs
+                .iter()
+                .position(|attr| attr.key == *key)
+                .unwrap_or(attrs.len()),
+        };
+        if let Some(existing) = attrs.get_mut(idx) {
             existing.value = AnyValue::String(value.clone());
         } else {
             attrs.push(attribute(key, value));
         }
     }
     attrs
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wide_resource_keeps_first_position_and_last_value() {
+        let mut custom: Vec<_> = (0..32)
+            .map(|i| (format!("key{i}"), format!("v{i}")))
+            .collect();
+        custom.push(("key1".into(), "latest".into()));
+        custom.push(("service.name".into(), "override".into()));
+        let attrs = resource_attributes("original", "1", "test", &custom);
+        assert_eq!(attrs.len(), 35);
+        assert!(matches!(&attrs[0].value, AnyValue::String(s) if s == "override"));
+        for (i, attr) in attrs[3..].iter().enumerate() {
+            assert_eq!(attr.key, format!("key{i}"));
+        }
+        assert!(matches!(&attrs[4].value, AnyValue::String(s) if s == "latest"));
+    }
 }

@@ -1543,6 +1543,7 @@ dependencies = [
  "rolly",
  "smallvec",
  "stats_alloc",
+ "tempfile",
  "tracing",
  "tracing-log",
  "tracing-subscriber",

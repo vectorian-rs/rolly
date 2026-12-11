@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::fmt;
 
 use tracing::field::{Field, Visit};
@@ -39,6 +40,12 @@ pub struct SpanFields {
 struct ExportedSpan {
     start_nanos: u64,
     attrs: Vec<KeyValue>,
+    // Built only when a wide span receives an update, never for events.
+    #[expect(
+        clippy::box_collection,
+        reason = "keep unused index overhead to one pointer per exported span"
+    )]
+    positions: Option<Box<HashMap<Cow<'static, str>, usize>>>,
     kind: SpanKind,
     status_code: StatusCode,
     status_message: Option<String>,
@@ -413,6 +420,7 @@ where
             ExportedSpan {
                 start_nanos: now_nanos(),
                 attrs: visitor.attrs,
+                positions: None,
                 kind: visitor.span_kind.unwrap_or(SpanKind::Internal),
                 status_code: visitor.status_code.unwrap_or(StatusCode::Unset),
                 status_message: visitor.status_message,
@@ -438,7 +446,23 @@ where
             values.record(&mut visitor);
             // Replace existing attributes by key, append new ones.
             for new_kv in visitor.attrs {
-                if let Some(existing) = fields.attrs.iter_mut().find(|kv| kv.key == new_kv.key) {
+                let idx = if fields.attrs.len() < 16 {
+                    fields.attrs.iter().position(|kv| kv.key == new_kv.key)
+                } else {
+                    let positions = fields.positions.get_or_insert_with(|| {
+                        let mut map = HashMap::with_capacity(fields.attrs.len());
+                        for (i, attr) in fields.attrs.iter().enumerate() {
+                            map.entry(attr.key.clone()).or_insert(i);
+                        }
+                        Box::new(map)
+                    });
+                    Some(
+                        *positions
+                            .entry(new_kv.key.clone())
+                            .or_insert(fields.attrs.len()),
+                    )
+                };
+                if let Some(existing) = idx.and_then(|i| fields.attrs.get_mut(i)) {
                     existing.value = new_kv.value;
                 } else {
                     fields.attrs.push(new_kv);
