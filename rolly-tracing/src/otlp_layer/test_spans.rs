@@ -303,3 +303,30 @@ fn all_span_kind_variants_parse() {
         }
     }
 }
+
+#[test]
+fn span_retains_the_first_128_events_and_reports_the_remainder() {
+    use opentelemetry_proto::tonic::collector::trace::v1::ExportTraceServiceRequest;
+    use prost::Message;
+
+    let (sink, rx) = mock_sink();
+    let layer = OtlpLayer::new(OtlpLayerConfig {
+        export_logs: false,
+        ..test_config(sink)
+    });
+    tracing::subscriber::with_default(tracing_subscriber::registry().with(layer), || {
+        let _entered = tracing::info_span!("busy").entered();
+        for n in 0..131 {
+            tracing::info!("event {n}");
+        }
+    });
+    let MockMessage::Traces(body) = rx.try_recv().unwrap() else {
+        panic!("expected closed span")
+    };
+    let request = ExportTraceServiceRequest::decode(body.as_slice()).unwrap();
+    let span = &request.resource_spans[0].scope_spans[0].spans[0];
+    assert_eq!(span.events.len(), 128);
+    assert_eq!(span.events[0].name, "event 0");
+    assert_eq!(span.events[127].name, "event 127");
+    assert_eq!(span.dropped_events_count, 3);
+}
