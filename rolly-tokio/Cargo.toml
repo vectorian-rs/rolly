@@ -17,7 +17,7 @@ workspace = true
 default = ["tracing"]
 # `init` and the `rolly-tracing` layer re-exported as `build_layer`.
 # Transport diagnostics and HTTP suppression work even without this integration.
-tracing = ["dep:rolly-tracing", "dep:tracing-subscriber"]
+tracing = ["dep:rolly-tracing", "dep:tracing-subscriber", "dep:tracing-log"]
 _bench = ["rolly/_bench", "rolly-tracing?/_bench"]
 
 [dependencies]
@@ -33,6 +33,7 @@ reqwest = { version = "0.12.28", default-features = false, features = ["rustls-t
 tokio = { version = "1.41", features = ["sync", "time", "rt", "rt-multi-thread", "macros", "net"] }
 rolly-tracing = { workspace = true, optional = true }
 tracing = "0.1"
+tracing-log = { version = "0.2", optional = true }
 tracing-subscriber = { workspace = true, optional = true }
 
 [dev-dependencies]

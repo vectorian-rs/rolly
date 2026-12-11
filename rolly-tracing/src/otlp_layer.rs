@@ -177,10 +177,15 @@ where
             return;
         }
         let span = ctx.span(id).expect("span not found");
+        if span.extensions().get::<ExportedSpan>().is_none() {
+            return;
+        }
+        // Formatting a field runs application code. It may read this span
+        // again (e.g. to attach an exemplar); hold no extensions lock here.
+        let mut visitor = FieldCollector::new(self.max_value, values.len());
+        values.record(&mut visitor);
         let mut ext = span.extensions_mut();
         if let Some(fields) = ext.get_mut::<ExportedSpan>() {
-            let mut visitor = FieldCollector::new(self.max_value, values.len());
-            values.record(&mut visitor);
             // Replace existing attributes by key, append new ones.
             for new_kv in visitor.attrs {
                 let idx = if fields.attrs.len() < 16 {

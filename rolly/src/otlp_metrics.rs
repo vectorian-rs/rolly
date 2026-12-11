@@ -4,7 +4,7 @@ use crate::envelope::Envelope;
 use crate::metrics::snapshot::{
     CounterDataPoint, Exemplar, ExemplarValue, GaugeDataPoint, HistogramDataPoint, MetricSnapshot,
 };
-use crate::otlp_common::KeyValue;
+use crate::otlp_common::{encode_string_value, KeyValue};
 use crate::proto::*;
 
 /// Encode a KeyValue from (String, String) attribute pairs.
@@ -12,7 +12,7 @@ use crate::proto::*;
 fn encode_attr_key_value(buf: &mut Vec<u8>, key: &str, value: &str) {
     encode_string_field(buf, 1, key);
     encode_message_field_in_place(buf, 2, |buf| {
-        encode_string_field(buf, 1, value); // AnyValue.string_value = field 1
+        encode_string_value(buf, value);
     });
 }
 

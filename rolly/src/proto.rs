@@ -39,9 +39,6 @@ pub(crate) fn encode_varint_field_always(buf: &mut Vec<u8>, field: u32, val: u64
 /// Encode a string field (tag + length + UTF-8 bytes).
 /// Skips the field if the string is empty (proto3 default).
 pub(crate) fn encode_string_field(buf: &mut Vec<u8>, field: u32, s: &str) {
-    if s.is_empty() {
-        return;
-    }
     encode_bytes_field(buf, field, s.as_bytes());
 }
 
@@ -51,8 +48,12 @@ pub(crate) fn encode_bytes_field(buf: &mut Vec<u8>, field: u32, data: &[u8]) {
     if data.is_empty() {
         return;
     }
-    encode_tag(buf, field, WIRE_TYPE_LENGTH_DELIMITED);
-    encode_varint(buf, data.len() as u64);
+    encode_bytes_field_always(buf, field, data);
+}
+
+/// Encode selected length-delimited fields (e.g. a oneof), even when empty.
+pub(crate) fn encode_bytes_field_always(buf: &mut Vec<u8>, field: u32, data: &[u8]) {
+    encode_length_delimited_header(buf, field, data.len());
     buf.extend_from_slice(data);
 }
 

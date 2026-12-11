@@ -5,6 +5,38 @@ use rolly::bench::{encode_export_logs_request, AnyValue, KeyValue, LogData, Seve
 use super::resource_attrs;
 
 #[test]
+fn empty_bodies_preserve_the_selected_oneof() {
+    use opentelemetry_proto::tonic::common::v1::any_value::Value;
+    for (body, expected) in [
+        (
+            AnyValue::String(String::new()),
+            Value::StringValue(String::new()),
+        ),
+        (AnyValue::Bytes(vec![]), Value::BytesValue(vec![])),
+    ] {
+        let log = LogData {
+            time_unix_nano: 1,
+            severity_number: SeverityNumber::Info,
+            severity_text: "INFO",
+            body,
+            attributes: vec![],
+            trace_id: [0; 16],
+            span_id: [0; 8],
+        };
+        let bytes = encode_export_logs_request(&[], "test", "", &[log]);
+        let req = ExportLogsServiceRequest::decode(bytes.as_slice()).unwrap();
+        assert_eq!(
+            req.resource_logs[0].scope_logs[0].log_records[0]
+                .body
+                .as_ref()
+                .unwrap()
+                .value,
+            Some(expected)
+        );
+    }
+}
+
+#[test]
 fn log_request_decodes_via_prost() {
     let log = LogData {
         time_unix_nano: 5_000_000_000,

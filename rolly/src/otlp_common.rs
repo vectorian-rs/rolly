@@ -3,7 +3,7 @@
 use std::borrow::Cow;
 
 use crate::proto::{
-    encode_bytes_field, encode_fixed64_field_always, encode_message_field_in_place,
+    encode_bytes_field_always, encode_fixed64_field_always, encode_message_field_in_place,
     encode_string_field, encode_varint_field_always,
 };
 
@@ -31,6 +31,12 @@ pub struct KeyValue {
     pub value: AnyValue,
 }
 
+/// Select AnyValue.string_value even for an empty string. Used by metric
+/// labels as well as general OTLP attributes and log bodies.
+pub(crate) fn encode_string_value(buf: &mut Vec<u8>, value: &str) {
+    encode_bytes_field_always(buf, 1, value.as_bytes());
+}
+
 /// Encode an AnyValue into a protobuf AnyValue message.
 /// AnyValue proto: oneof value { string_value=1, bool_value=2, int_value=3, double_value=4, bytes_value=7 }
 ///
@@ -38,11 +44,11 @@ pub struct KeyValue {
 /// that must be encoded (they're inside a oneof, not default scalars).
 pub(crate) fn encode_any_value(buf: &mut Vec<u8>, val: &AnyValue) {
     match val {
-        AnyValue::String(s) => encode_string_field(buf, 1, s),
+        AnyValue::String(s) => encode_string_value(buf, s),
         AnyValue::Bool(b) => encode_varint_field_always(buf, 2, *b as u64),
         AnyValue::Int(i) => encode_varint_field_always(buf, 3, i.cast_unsigned()),
         AnyValue::Double(d) => encode_fixed64_field_always(buf, 4, d.to_bits()),
-        AnyValue::Bytes(b) => encode_bytes_field(buf, 7, b),
+        AnyValue::Bytes(b) => encode_bytes_field_always(buf, 7, b),
     }
 }
 

@@ -2,6 +2,20 @@ use super::test_support::test_config;
 use super::*;
 
 #[test]
+fn exporter_debug_omits_urls_and_header_values() {
+    let mut config = ExporterConfig::default();
+    let url =
+        Some("https://secret-user:secret-password@example.com/v1?token=secret-query".to_owned());
+    config.traces_url = url.clone();
+    config.logs_url = url.clone();
+    config.metrics_url = url;
+    config.headers = [("authorization", "secret-header")].into();
+    let debug = format!("{config:?}");
+    assert!(!debug.contains("secret-"));
+    assert!(debug.contains("traces_enabled: true") && debug.contains("authorization"));
+}
+
+#[test]
 fn http_client_start_error_preserves_the_transport_cause() {
     use std::error::Error;
 
