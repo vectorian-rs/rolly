@@ -7,13 +7,13 @@ fn make_payload(size: usize) -> Vec<u8> {
         trace_id: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16],
         span_id: [1, 2, 3, 4, 5, 6, 7, 8],
         parent_span_id: [0; 8],
-        name: "GET /api/v1/users".to_string(),
+        name: "GET /api/v1/users".into(),
         kind: SpanKind::Server,
         start_time_unix_nano: 1_700_000_000_000_000_000,
         end_time_unix_nano: 1_700_000_000_050_000_000,
         attributes: (0..size)
             .map(|i| KeyValue {
-                key: format!("attr.{}", i),
+                key: format!("attr.{}", i).into(),
                 value: AnyValue::String(format!("val-{}", i)),
             })
             .collect(),
@@ -25,7 +25,7 @@ fn make_payload(size: usize) -> Vec<u8> {
         }),
     };
     let attrs = vec![KeyValue {
-        key: "service.name".to_string(),
+        key: "service.name".into(),
         value: AnyValue::String("bench-svc".to_string()),
     }];
     encode_export_trace_request(&attrs, "rolly", "0.2.0", &[span])

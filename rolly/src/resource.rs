@@ -27,7 +27,7 @@ pub fn resource_attributes(
 ) -> Vec<KeyValue> {
     fn attribute(key: &str, value: &str) -> KeyValue {
         KeyValue {
-            key: key.to_owned(),
+            key: key.to_owned().into(),
             value: AnyValue::String(value.to_owned()),
         }
     }
