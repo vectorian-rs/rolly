@@ -521,31 +521,18 @@ where
         };
         let attrs = visitor.attrs;
 
-        let (name, attrs) = if need_log {
+        if need_log {
             let log = LogData {
                 time_unix_nano: time,
                 severity_number: level_to_severity(event.metadata().level()),
                 severity_text: event.metadata().level().as_str(),
-                body: AnyValue::String(name.into_owned()),
-                attributes: attrs,
+                body: name.as_ref(),
+                attributes: attrs.as_slice(),
                 trace_id,
                 span_id,
             };
-            self.sink
-                .send_logs(self.envelope.logs(std::slice::from_ref(&log)));
-            // Hand the record's body and attributes on to the span event
-            // instead of copying them.
-            let LogData {
-                body, attributes, ..
-            } = log;
-            let name = match body {
-                AnyValue::String(body) => Cow::Owned(body),
-                _ => Cow::Borrowed(event.metadata().name()),
-            };
-            (name, attributes)
-        } else {
-            (name, attrs)
-        };
+            self.sink.send_logs(self.envelope.text_log(&log));
+        }
 
         if need_span_event {
             if let Some(span_ref) = parent_span {

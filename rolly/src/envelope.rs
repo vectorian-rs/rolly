@@ -51,6 +51,14 @@ impl Envelope {
         self.request(logs, encode_log_record)
     }
 
+    /// Encode a borrowed tracing event before the visitor is dropped.
+    pub fn text_log(&self, log: &LogData<&str, &[KeyValue]>) -> Vec<u8> {
+        self.request(
+            std::slice::from_ref(log),
+            crate::otlp_log::encode_text_record,
+        )
+    }
+
     /// An `ExportMetricsServiceRequest` holding `snapshots`.
     pub fn metrics(
         &self,
