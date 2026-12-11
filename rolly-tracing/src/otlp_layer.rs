@@ -25,11 +25,10 @@ const MAX_SPAN_EVENTS: usize = 128;
 // --- Span extensions ---
 
 /// Trace context of a span, read by its children, its logs and metric
-/// exemplars. Every span with trace context has it. Public so
-/// PropagationLayer can read it.
-pub struct SpanFields {
-    pub trace_id: [u8; 16],
-    pub span_id: [u8; 8],
+/// exemplars. Every span with trace context has it.
+pub(crate) struct SpanFields {
+    pub(crate) trace_id: [u8; 16],
+    pub(crate) span_id: [u8; 8],
     pub(crate) parent_span_id: [u8; 8],
     /// Whether this span (and its descendants) should be exported.
     pub(crate) sampled: bool,
