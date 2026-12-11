@@ -1,3 +1,5 @@
+//! Protobuf wire primitives used by the OTLP encoders.
+
 /// Wire types per protobuf spec.
 const WIRE_TYPE_VARINT: u8 = 0;
 const WIRE_TYPE_FIXED64: u8 = 1;

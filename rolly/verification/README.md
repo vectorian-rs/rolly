@@ -21,7 +21,7 @@ Bounded models of the current exporter protocols and the metrics registry. These
 
 | File | Current source correspondence | Properties |
 |------|-------------------------------|------------|
-| `specs/exporter.tla` | `rolly-tokio/src/buffer.rs`, `src/exporter.rs`, `src/exporter/worker.rs` | Charged-byte budget including reservations, half-budget flight cap, largest-signal/FIFO eviction, batching, separate snapshot slot, flush barrier and graceful shutdown |
+| `specs/exporter.tla` | `rolly-tokio/src/buffer.rs`, `src/exporter/shared.rs`, `src/exporter/worker.rs` | Charged-byte budget including reservations, half-budget flight cap, largest-signal/FIFO eviction, batching, separate snapshot slot, flush barrier and graceful shutdown |
 | `specs/spool_replay.tla` | `rolly/src/spool.rs`, `rolly-tokio/src/spooler.rs`, `src/exporter/worker.rs`, `src/delivery.rs` | Segment retention, oldest-first per-signal reads, merge/split/consume rules, independent probes and hold-back, disk disable, restart/duplicate replay |
 | `specs/metrics_registry.tla` | `rolly/src/metrics/registry.rs`, `src/metrics/instruments.rs` | RwLock/mutex hierarchy, concurrent read/write/collect |
 

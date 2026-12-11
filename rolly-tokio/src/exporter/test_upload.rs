@@ -175,7 +175,6 @@ fn exporter_config_with_batch_settings() {
         batch_size: 100,
         flush_interval: Duration::from_millis(500),
         max_concurrent_exports: 2,
-        backpressure_strategy: BackpressureStrategy::Drop,
         ..ExporterConfig::default()
     };
     assert_eq!(config.batch_size, 100);
@@ -222,7 +221,6 @@ async fn exporter_batches_traces_up_to_batch_size() {
         batch_size: 3,
         flush_interval: Duration::from_secs(60),
         max_concurrent_exports: 4,
-        backpressure_strategy: BackpressureStrategy::Drop,
         ..ExporterConfig::default()
     };
     let exporter = Exporter::start_unchecked(config, ExporterLimits::default()).unwrap();
@@ -281,7 +279,6 @@ async fn exporter_flushes_on_interval() {
         batch_size: 100, // large batch size — won't trigger batch flush
         flush_interval: Duration::from_millis(200), // short interval
         max_concurrent_exports: 4,
-        backpressure_strategy: BackpressureStrategy::Drop,
         ..ExporterConfig::default()
     };
     let exporter = Exporter::start_unchecked(config, ExporterLimits::default()).unwrap();
@@ -338,7 +335,6 @@ async fn exporter_batches_traces_and_logs_independently() {
         batch_size: 2,
         flush_interval: Duration::from_secs(60),
         max_concurrent_exports: 4,
-        backpressure_strategy: BackpressureStrategy::Drop,
         ..ExporterConfig::default()
     };
     let exporter = Exporter::start_unchecked(config, ExporterLimits::default()).unwrap();
@@ -417,7 +413,6 @@ async fn exporter_sends_concurrently_not_sequentially() {
         batch_size: 1, // flush on every message — creates many concurrent posts
         flush_interval: Duration::from_secs(60),
         max_concurrent_exports: 8,
-        backpressure_strategy: BackpressureStrategy::Drop,
         ..ExporterConfig::default()
     };
     let exporter = Exporter::start_unchecked(config, ExporterLimits::default()).unwrap();
@@ -481,7 +476,6 @@ async fn exporter_limits_concurrent_exports() {
         batch_size: 1,
         flush_interval: Duration::from_secs(60),
         max_concurrent_exports: max_exports,
-        backpressure_strategy: BackpressureStrategy::Drop,
         ..ExporterConfig::default()
     };
     let exporter = Exporter::start_unchecked(config, ExporterLimits::default()).unwrap();

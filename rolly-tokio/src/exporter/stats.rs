@@ -7,8 +7,8 @@ use std::time::Duration;
 use tokio::time::Instant;
 
 use super::SIGNALS;
-use crate::buffer::lock;
 use crate::delivery::Outcome;
+use crate::sync::lock;
 
 /// A point-in-time view of an exporter, for health checks and dashboards.
 ///
@@ -18,8 +18,11 @@ use crate::delivery::Outcome;
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct ExporterStats {
+    /// State and counters for trace uploads.
     pub traces: EndpointStats,
+    /// State and counters for log uploads.
     pub logs: EndpointStats,
+    /// State and counters for metric uploads.
     pub metrics: EndpointStats,
     /// Bytes in uploads in flight, for all signals, charged as in
     /// [`ExporterLimits::max_buffered_bytes`](rolly::ExporterLimits::max_buffered_bytes).
@@ -96,7 +99,7 @@ impl Stats {
         // A 200 with an invalid acknowledgment is not retried, but is not
         // confirmed delivery either. Count it independently of the replay verdict.
         match outcome {
-            Some(Outcome::Delivered | Outcome::Warning | Outcome::PartialRejection(_)) => {
+            Some(outcome) if outcome.accepted() => {
                 counters.accepted += 1;
             }
             Some(_) => counters.failed += 1,

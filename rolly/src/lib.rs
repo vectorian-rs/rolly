@@ -2,6 +2,8 @@
 //! disk spool. Independent of any logging or tracing library: `rolly-tracing`
 //! captures spans and events from `tracing`, and `rolly-tokio` exports.
 
+#![warn(missing_docs)]
+
 mod config;
 pub mod constants;
 mod envelope;
@@ -15,16 +17,16 @@ pub(crate) mod proto;
 mod resource;
 /// On-disk spool that keeps telemetry while the OTLP collector is unreachable.
 ///
-/// A low-level building block for the runtime crates (`rolly-tokio`,
-/// `rolly-monoio`); applications do not use it directly.
+/// `rolly-tokio` uses this low-level storage API; applications normally configure
+/// it through [`ExporterLimits::disk`].
 pub mod spool;
-pub mod trace_id;
+mod trace_id;
 pub(crate) mod use_metrics;
 
 pub use config::{
     Compression, ExporterLimits, InvalidOtlpEndpoint, LogLevel, OtlpEndpoint, TelemetryConfig,
 };
-pub use headers::OtlpHeaders;
+pub use headers::{InvalidOtlpHeaders, OtlpHeaders};
 pub use metrics::{
     counter, gauge, histogram, Counter, Gauge, Histogram, InstrumentOptions, MetricsRegistry,
 };
@@ -40,21 +42,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Global counter for telemetry messages dropped by exporter admission limits.
 ///
-/// Shared across all exporter implementations (tokio, monoio, etc.).
+/// Shared by producers and exporters in this process.
 static DROPPED_TOTAL: AtomicU64 = AtomicU64::new(0);
-
-/// Increment the global telemetry drop counter.
-///
-/// Called by exporter implementations when a message is dropped
-/// due to backpressure.
-pub fn increment_dropped_total() {
-    add_dropped_total(1);
-}
-
-/// Add `count` to the global telemetry drop counter.
-pub fn add_dropped_total(count: u64) {
-    DROPPED_TOTAL.fetch_add(count, Ordering::Relaxed);
-}
 
 /// Return the total number of telemetry messages dropped by exporter admission limits:
 /// the memory budget, and a disk spool's limits (data it deletes when full or expired,
@@ -64,17 +53,6 @@ pub fn add_dropped_total(count: u64) {
 /// batch whose upload failed and whose disk write then failed.
 pub fn telemetry_dropped_total() -> u64 {
     DROPPED_TOTAL.load(Ordering::Relaxed)
-}
-
-// ── BackpressureStrategy ────────────────────────────────────────────────
-
-/// Configures behavior when the telemetry channel is full.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-#[non_exhaustive]
-pub enum BackpressureStrategy {
-    /// Drop the message and increment `telemetry_dropped_total()`. Non-blocking.
-    #[default]
-    Drop,
 }
 
 // ── TelemetrySink ───────────────────────────────────────────────────────
@@ -116,6 +94,21 @@ impl TelemetrySink for NullSink {
 /// other's exact versions and use these to build OTLP data.
 #[doc(hidden)]
 pub mod __private {
+    use super::{Ordering, DROPPED_TOTAL};
+
+    /// Increment the global telemetry drop counter.
+    ///
+    /// Called by exporter implementations when a message is dropped
+    /// due to backpressure.
+    pub fn increment_dropped_total() {
+        add_dropped_total(1);
+    }
+
+    /// Add `count` to the global telemetry drop counter.
+    pub fn add_dropped_total(count: u64) {
+        DROPPED_TOTAL.fetch_add(count, Ordering::Relaxed);
+    }
+
     pub use crate::config::DEFAULT_MAX_ATTRIBUTE_VALUE_BYTES;
     pub use crate::envelope::{merge_requests, Envelope};
     pub use crate::otlp_log::{LogData, SeverityNumber};
@@ -157,12 +150,8 @@ pub mod bench {
     };
     pub use crate::proto::{encode_message_field, encode_message_field_in_place};
     pub use crate::trace_id::{generate_span_id, generate_trace_id, hex_encode};
-    pub use crate::BackpressureStrategy;
 
-    #[allow(clippy::result_unit_err)]
-    pub fn hex_to_bytes_16(s: &str) -> Result<[u8; 16], ()> {
-        crate::trace_id::hex_to_bytes_16(s)
-    }
+    pub use crate::trace_id::hex_to_bytes_16;
 
     // Thin wrappers for pub(crate) proto functions
     pub fn encode_varint_field(buf: &mut Vec<u8>, field: u32, val: u64) {

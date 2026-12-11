@@ -8,7 +8,10 @@
 //!
 //! `init` and the re-exported `rolly-tracing` layer (`build_layer`,
 //! `LayerConfig`) need the default `tracing` feature. Without it, the
-//! exporter and metrics export do not depend on `tracing`.
+//! exporter and metrics export do not install a subscriber or depend on the
+//! tracing frontend. The transport still emits `tracing` diagnostics.
+
+#![warn(missing_docs)]
 
 mod ack;
 mod buffer;
@@ -17,9 +20,11 @@ mod exporter;
 mod guard;
 #[cfg(feature = "tracing")]
 mod init;
+mod loss;
 mod metrics_export;
 mod probe;
 mod spooler;
+mod sync;
 #[cfg(test)]
 mod test_http;
 
@@ -36,8 +41,20 @@ pub use init::{init, InitError};
 pub use metrics_export::{spawn_metrics_loop, start_metrics, MetricsConfig};
 pub use probe::{EndpointCheck, EndpointError};
 
-// Re-export everything from rolly core, and the tracing layer.
-pub use rolly::*;
+// Application-facing core APIs. Keep crate-to-crate internals out of this facade.
+pub use rolly::{
+    collect_and_encode_metrics, collect_and_encode_registry, collect_use_metrics, counter, gauge,
+    histogram, telemetry_dropped_total, Compression, Counter, ExporterLimits, Gauge, Histogram,
+    InstrumentOptions, InvalidOtlpEndpoint, InvalidOtlpHeaders, LogLevel, MetricsExportConfig,
+    MetricsRegistry, NullSink, OtlpEndpoint, OtlpHeaders, TelemetryConfig, TelemetrySink,
+    UseMetricsState,
+};
+
+/// Disk spool settings for the Tokio exporter.
+pub mod spool {
+    pub use rolly::spool::SpoolConfig;
+}
+
 #[cfg(feature = "tracing")]
 pub use rolly_tracing::{build_layer, LayerConfig};
 

@@ -1,3 +1,5 @@
+//! Coordinate periodic tasks, final metrics collection and bounded exporter shutdown.
+
 use std::sync::Arc;
 
 use tokio::runtime::Handle;
@@ -12,12 +14,23 @@ use crate::TokioExporter;
 /// running to wait for pending export attempts. Inside Tokio, dropping the
 /// guard only schedules a best-effort drain; runtime teardown can cancel it.
 /// Outside Tokio, the guard waits up to the configured shutdown deadline.
-/// Created by [`crate::init`] or [`crate::start_metrics`], or manually.
+/// Created by [`crate::start_metrics`] or manually.
+#[cfg_attr(feature = "tracing", doc = "Also returned by [`crate::init`].")]
+#[must_use = "keep the guard alive until telemetry should shut down"]
 pub struct TelemetryGuard {
     exporter: Option<TokioExporter>,
     task_handles: Vec<tokio::task::JoinHandle<()>>,
     /// Stored so we can do one final metrics collect on shutdown.
     metrics_flush: Option<Arc<MetricsFlushState>>,
+}
+
+impl std::fmt::Debug for TelemetryGuard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TelemetryGuard")
+            .field("exporter", &self.exporter)
+            .field("background_tasks", &self.task_handles.len())
+            .finish_non_exhaustive()
+    }
 }
 
 impl From<TokioExporter> for TelemetryGuard {
@@ -74,6 +87,9 @@ async fn drain(exporter: TokioExporter, metrics: Option<Arc<MetricsFlushState>>,
     }
     exporter.shutdown_at(at).await;
 }
+
+#[cfg(test)]
+mod tests;
 
 impl Drop for TelemetryGuard {
     fn drop(&mut self) {

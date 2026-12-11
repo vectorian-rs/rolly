@@ -1,3 +1,5 @@
+//! Create and parse trace context and make deterministic sampling decisions.
+
 use std::cell::RefCell;
 
 use rand::{
@@ -32,6 +34,7 @@ pub fn random_bytes(bytes: &mut [u8]) -> Option<()> {
 /// Random IDs come from a per-thread generator seeded once from the
 /// operating system. After a `fork` without `exec`, parent and child
 /// continue the forking thread's generator and produce the same IDs.
+#[cfg(any(test, feature = "_bench"))]
 pub fn generate_trace_id(request_id: Option<&str>) -> Option<[u8; 16]> {
     if let Some(id) = request_id.filter(|id| !id.is_empty() && *id != "-") {
         let hash = blake3::hash(id.as_bytes());
@@ -52,6 +55,7 @@ pub fn random_trace_id(fill: fn(&mut [u8]) -> Option<()>) -> Option<[u8; 16]> {
 }
 
 /// A random, nonzero 64-bit span ID, or `None` when one cannot be generated.
+#[cfg(any(test, feature = "_bench"))]
 pub fn generate_span_id() -> Option<[u8; 8]> {
     random_span_id(random_bytes)
 }
@@ -64,6 +68,7 @@ pub fn random_span_id(fill: fn(&mut [u8]) -> Option<()>) -> Option<[u8; 8]> {
 }
 
 /// Encode bytes as lowercase hex. Used for trace_id/span_id display.
+#[cfg(any(test, kani, feature = "_bench"))]
 pub fn hex_encode(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut s = String::with_capacity(bytes.len() * 2);
@@ -76,18 +81,17 @@ pub fn hex_encode(bytes: &[u8]) -> String {
 
 /// Parse a 32-character hex trace ID, as found in a `trace_id` field.
 #[doc(hidden)]
-#[allow(clippy::result_unit_err)]
-pub fn hex_to_bytes_16(s: &str) -> Result<[u8; 16], ()> {
+pub fn hex_to_bytes_16(s: &str) -> Option<[u8; 16]> {
     if s.len() != 32 {
-        return Err(());
+        return None;
     }
     let mut out = [0u8; 16];
     for (i, chunk) in s.as_bytes().chunks(2).enumerate() {
-        let hi = hex_nibble(chunk[0]).ok_or(())?;
-        let lo = hex_nibble(chunk[1]).ok_or(())?;
+        let hi = hex_nibble(chunk[0])?;
+        let lo = hex_nibble(chunk[1])?;
         out[i] = (hi << 4) | lo;
     }
-    Ok(out)
+    Some(out)
 }
 
 fn hex_nibble(b: u8) -> Option<u8> {
@@ -115,13 +119,15 @@ pub fn should_sample(trace_id: [u8; 16], sampling_rate: f64) -> bool {
     normalized < sampling_rate
 }
 
-/// Nanoseconds since the Unix epoch, or 0 if the clock is before it.
+/// Nanoseconds since the Unix epoch, clamped to the OTLP timestamp range.
 #[doc(hidden)]
 pub fn now_nanos() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::SystemTime::UNIX_EPOCH)
         .unwrap_or_default()
-        .as_nanos() as u64
+        .as_nanos()
+        .try_into()
+        .unwrap_or(u64::MAX)
 }
 
 #[cfg(test)]
@@ -173,6 +179,6 @@ mod kani_proofs {
         let buf: [u8; 34] = [b'0'; 34];
         // SAFETY: all bytes are 0x30 ('0'), valid UTF-8
         let s = unsafe { core::str::from_utf8_unchecked(&buf[..len]) };
-        assert!(hex_to_bytes_16(s).is_err());
+        assert!(hex_to_bytes_16(s).is_none());
     }
 }

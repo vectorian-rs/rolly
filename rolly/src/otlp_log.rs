@@ -1,28 +1,44 @@
+//! Encode OTLP log records and their associated trace context.
+
 use crate::otlp_trace::{encode_any_value, encode_key_value, AnyValue, KeyValue};
 use crate::proto::*;
 
 // --- Data types ---
 
+/// Lowest numeric severity in each OTLP severity band.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u64)]
-#[allow(dead_code)]
 pub enum SeverityNumber {
+    /// Fine-grained diagnostic record.
     Trace = 1,
+    /// Debugging record.
     Debug = 5,
+    /// Informational record.
     Info = 9,
+    /// Warning record.
     Warn = 13,
+    /// Error record.
     Error = 17,
+    /// Fatal error record.
     Fatal = 21,
 }
 
+/// One log record and its optional trace correlation.
 #[derive(Debug, Clone)]
 pub struct LogData {
+    /// Event time in nanoseconds since the Unix epoch.
     pub time_unix_nano: u64,
+    /// Numeric OTLP severity.
     pub severity_number: SeverityNumber,
+    /// Original severity label.
     pub severity_text: &'static str,
+    /// Structured or textual event body.
     pub body: AnyValue,
+    /// Fields recorded alongside the body.
     pub attributes: Vec<KeyValue>,
+    /// Associated trace ID, or zero when absent.
     pub trace_id: [u8; 16],
+    /// Associated span ID, or zero when absent.
     pub span_id: [u8; 8],
 }
 

@@ -1,3 +1,5 @@
+//! Schedule periodic metrics collection and export on Tokio.
+
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -5,7 +7,7 @@ use rolly::{
     constants, Compression, MetricsExportConfig, MetricsRegistry, OtlpHeaders, TelemetrySink,
 };
 
-use crate::buffer::lock;
+use crate::sync::lock;
 use crate::{ExporterConfig, ExporterLimits, StartError, TelemetryGuard, TokioExporter};
 
 pub(super) const DEFAULT_METRICS_INTERVAL: Duration = Duration::from_secs(60);
@@ -67,9 +69,13 @@ impl MetricsFlushState {
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct MetricsConfig {
+    /// Service name exported as `service.name`.
     pub service_name: String,
+    /// Service version exported as `service.version`.
     pub service_version: String,
+    /// Deployment reported as `deployment.environment.name`.
     pub environment: String,
+    /// Additional OTLP resource attributes; later values override earlier ones.
     pub resource_attributes: Vec<(String, String)>,
     /// Defaults to 60 seconds. The first collection waits one full interval.
     pub interval: Duration,

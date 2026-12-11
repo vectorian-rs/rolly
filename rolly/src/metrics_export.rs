@@ -19,7 +19,9 @@ use crate::{constants, metrics, otlp_metrics, trace_id, MetricsRegistry};
 pub struct MetricsExportConfig {
     /// Service name for the OTLP resource.
     pub service_name: String,
+    /// Service version exported as `service.version`.
     pub service_version: String,
+    /// Deployment reported as `deployment.environment.name`.
     pub environment: String,
     /// Extra OTLP resource attributes. The last value for a key wins;
     /// custom values can override generated resource attributes.

@@ -48,6 +48,15 @@ pub struct MetricsRegistry {
     start_time_unix_nano: u64,
 }
 
+impl std::fmt::Debug for MetricsRegistry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MetricsRegistry")
+            .field("default_max_cardinality", &self.default_max_cardinality)
+            .field("capture_exemplars", &self.capture_exemplars)
+            .finish_non_exhaustive()
+    }
+}
+
 impl Default for MetricsRegistry {
     fn default() -> Self {
         Self::new()

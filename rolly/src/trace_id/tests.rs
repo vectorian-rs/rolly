@@ -1,4 +1,5 @@
 use super::*;
+use proptest::{prop_assert, prop_assert_eq};
 
 #[test]
 fn deterministic_for_same_request_id() {
@@ -62,18 +63,18 @@ fn hex_to_bytes_16_valid() {
     let result = hex_to_bytes_16("0102030405060708090a0b0c0d0e0f10");
     assert_eq!(
         result,
-        Ok([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16])
+        Some([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16])
     );
 }
 
 #[test]
 fn hex_to_bytes_16_wrong_length() {
-    assert!(hex_to_bytes_16("0102").is_err());
+    assert!(hex_to_bytes_16("0102").is_none());
 }
 
 #[test]
 fn hex_to_bytes_16_invalid_chars() {
-    assert!(hex_to_bytes_16("zz02030405060708090a0b0c0d0e0f10").is_err());
+    assert!(hex_to_bytes_16("zz02030405060708090a0b0c0d0e0f10").is_none());
 }
 
 #[test]
@@ -122,4 +123,19 @@ fn should_sample_respects_rate_approximately() {
         "expected ~50% sampled, got {:.1}%",
         ratio * 100.0
     );
+}
+
+proptest::proptest! {
+    #[test]
+    fn hex_to_bytes_16_roundtrip(s in "\\PC{0,64}") {
+        let result = hex_to_bytes_16(&s);
+        let is_valid_hex_32 = s.len() == 32 && s.chars().all(|c| c.is_ascii_hexdigit());
+        if is_valid_hex_32 {
+            let bytes = result.unwrap();
+            let roundtrip = hex_encode(&bytes);
+            prop_assert_eq!(roundtrip, s.to_ascii_lowercase());
+        } else {
+            prop_assert!(result.is_none());
+        }
+    }
 }

@@ -4,6 +4,7 @@ use tracing_subscriber::layer::SubscriberExt;
 
 use super::test_support::{mock_sink, test_config, MockMessage};
 use super::*;
+use rolly::__private::hex_to_bytes_16;
 
 #[test]
 fn sampling_rate_zero_keeps_correlated_logs_but_no_traces() {

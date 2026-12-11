@@ -1,3 +1,5 @@
+//! OTLP/HTTP uploads: request construction, retry deadlines and acknowledgment classification.
+
 use std::error::Error;
 use std::io::{self, Write};
 use std::time::{Duration, SystemTime};
@@ -89,12 +91,26 @@ impl Outcome {
         }
     }
 
+    /// A valid success acknowledgment (possibly with a warning or rejected items).
+    /// An unconfirmed HTTP 200 must not be replayed, but is not accepted for stats.
+    pub(crate) fn accepted(&self) -> bool {
+        matches!(
+            self,
+            Self::Delivered | Self::Warning | Self::PartialRejection(_)
+        )
+    }
+
+    /// Unlike stats, diagnostics also report valid acknowledgments carrying
+    /// a collector warning or partial rejection.
+    pub(crate) fn needs_diagnostic(&self) -> bool {
+        !matches!(self, Self::Delivered)
+    }
+
     /// What this outcome says about the collector and the data.
     pub(crate) fn verdict(&self) -> Verdict {
         match self {
-            Self::Delivered | Self::Warning | Self::PartialRejection(_) | Self::Unconfirmed => {
-                Verdict::Taken
-            }
+            outcome if outcome.accepted() => Verdict::Taken,
+            Self::Unconfirmed => Verdict::Taken,
             Self::Http(status) if matches!(status.as_u16(), 400 | 413) => Verdict::Refused,
             Self::Deadline | Self::Disconnected => Verdict::Unanswered,
             Self::ConnectFailed => Verdict::Down,
@@ -146,7 +162,7 @@ impl From<Ack> for Outcome {
 /// client's header map. Values are marked sensitive so the HTTP stack never
 /// indexes or prints them. Errors never include a value.
 pub(crate) fn headers(headers: &OtlpHeaders) -> Result<HeaderMap, &'static str> {
-    headers.validate()?;
+    headers.validate().map_err(|error| error.as_str())?;
     let mut map = HeaderMap::new();
     for (name, value) in headers.iter() {
         // Cannot fail after validation; the HTTP crate's rules are the same.

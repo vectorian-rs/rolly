@@ -147,6 +147,7 @@ impl SpoolConfig {
 /// Corrupt tails are the exception: how many items one held is unknown, so
 /// each counts as one.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Discards {
     /// Deleted to stay within `max_bytes`.
     pub full: u64,
@@ -335,7 +336,7 @@ impl Spool {
     /// disk.
     pub fn append(&mut self, signal: Signal, record: &[u8], items: u32) -> io::Result<Discards> {
         let mut discards = Discards::default();
-        let framed = (HEADER_LEN + record.len()) as u64;
+        let framed = HEADER_LEN as u64 + record.len() as u64;
         if framed > self.config.max_bytes || u32::try_from(record.len()).is_err() {
             discards.oversized += u64::from(items);
             return Ok(discards);
@@ -344,7 +345,7 @@ impl Spool {
         discards += self.expire()?;
         // Oldest first, any signal. Terminates: `framed <= max_bytes` and an
         // empty spool holds zero bytes.
-        while self.bytes + framed > self.config.max_bytes {
+        while self.bytes > self.config.max_bytes - framed {
             let Some(&oldest) = self.segments.keys().next() else {
                 break;
             };
@@ -400,7 +401,9 @@ impl Spool {
                 // The rest of the segment, up to `max_bytes`; `read_records`
                 // grows it for a first record larger than that.
                 body: Vec::with_capacity(
-                    info.bytes.saturating_sub(info.offset).min(max_bytes as u64) as usize,
+                    usize::try_from(info.bytes.saturating_sub(info.offset))
+                        .unwrap_or(usize::MAX)
+                        .min(max_bytes),
                 ),
                 items: 0,
                 records: 0,
@@ -601,7 +604,7 @@ impl Spool {
             return Err(io::Error::other("spool lost track of its active segment"));
         };
         record::write_record(&mut active.file, record, items)?;
-        let framed = (HEADER_LEN + record.len()) as u64;
+        let framed = HEADER_LEN as u64 + record.len() as u64;
         info.bytes += framed;
         info.unconsumed += u64::from(items);
         info.modified = SystemTime::now();

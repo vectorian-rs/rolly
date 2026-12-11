@@ -57,6 +57,6 @@ fn validate_rejects_bad_names_reserved_names_and_control_characters() {
         ("x-api-key", "secret\u{7f}token"),
     ] {
         let error = OtlpHeaders::from([(name, value)]).validate().unwrap_err();
-        assert!(!error.contains("secret"), "{error}");
+        assert!(!format!("{error} {error:?}").contains("secret"), "{error}");
     }
 }
