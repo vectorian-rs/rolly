@@ -410,8 +410,7 @@ impl Worker {
                 }
                 None => {}
             }
-            let failed = attempt.filter(|a| a.outcome != Outcome::Delivered);
-            if let Some(attempt) = failed {
+            if let Some(attempt) = attempt.filter(|a| a.outcome.needs_diagnostic()) {
                 if let Some(not_reported) = self.failures.allow(endpoint, now) {
                     // Outcome's Display omits request URLs and untrusted collector text.
                     let (outcome, kept_on_disk) = (&attempt.outcome, attempt.kept_on_disk);

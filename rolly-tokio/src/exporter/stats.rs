@@ -96,7 +96,7 @@ impl Stats {
         // A 200 with an invalid acknowledgment is not retried, but is not
         // confirmed delivery either. Count it independently of the replay verdict.
         match outcome {
-            Some(Outcome::Delivered | Outcome::Warning | Outcome::PartialRejection(_)) => {
+            Some(outcome) if outcome.accepted() => {
                 counters.accepted += 1;
             }
             Some(_) => counters.failed += 1,

@@ -89,12 +89,26 @@ impl Outcome {
         }
     }
 
+    /// A valid success acknowledgment (possibly with a warning or rejected items).
+    /// An unconfirmed HTTP 200 must not be replayed, but is not accepted for stats.
+    pub(crate) fn accepted(&self) -> bool {
+        matches!(
+            self,
+            Self::Delivered | Self::Warning | Self::PartialRejection(_)
+        )
+    }
+
+    /// Unlike stats, diagnostics also report valid acknowledgments carrying
+    /// a collector warning or partial rejection.
+    pub(crate) fn needs_diagnostic(&self) -> bool {
+        !matches!(self, Self::Delivered)
+    }
+
     /// What this outcome says about the collector and the data.
     pub(crate) fn verdict(&self) -> Verdict {
         match self {
-            Self::Delivered | Self::Warning | Self::PartialRejection(_) | Self::Unconfirmed => {
-                Verdict::Taken
-            }
+            outcome if outcome.accepted() => Verdict::Taken,
+            Self::Unconfirmed => Verdict::Taken,
             Self::Http(status) if matches!(status.as_u16(), 400 | 413) => Verdict::Refused,
             Self::Deadline | Self::Disconnected => Verdict::Unanswered,
             Self::ConnectFailed => Verdict::Down,
