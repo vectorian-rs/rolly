@@ -5,7 +5,6 @@ use crate::proto::*;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u64)]
-#[allow(dead_code)]
 pub enum SeverityNumber {
     Trace = 1,
     Debug = 5,

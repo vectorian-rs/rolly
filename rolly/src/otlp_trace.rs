@@ -5,7 +5,6 @@ use crate::proto::*;
 // --- Data types ---
 
 #[derive(Debug, Clone)]
-#[allow(dead_code)]
 pub enum AnyValue {
     String(String),
     Int(i64),
@@ -23,7 +22,6 @@ pub struct KeyValue {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u64)]
-#[allow(dead_code)]
 pub enum SpanKind {
     Unspecified = 0,
     Internal = 1,
@@ -35,7 +33,6 @@ pub enum SpanKind {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u64)]
-#[allow(dead_code)]
 pub enum StatusCode {
     Unset = 0,
     Ok = 1,
