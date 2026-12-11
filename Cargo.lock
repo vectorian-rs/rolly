@@ -1533,6 +1533,7 @@ dependencies = [
  "opentelemetry-proto",
  "prost",
  "rolly",
+ "serde_json",
  "smallvec",
  "stats_alloc",
  "tempfile",

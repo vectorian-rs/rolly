@@ -32,4 +32,7 @@ fn event_evaluation_follows_the_combined_interest_of_all_layers() {
         .with_filter(tracing_subscriber::filter::LevelFilter::DEBUG);
     tracing::subscriber::with_default(base().with(local), || emit(&calls));
     assert_eq!(calls.get(), 1);
+    let unfiltered = tracing_subscriber::fmt::layer().with_writer(std::io::sink);
+    tracing::subscriber::with_default(base().with(unfiltered), || emit(&calls));
+    assert_eq!(calls.get(), 2);
 }

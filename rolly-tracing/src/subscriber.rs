@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use tracing_subscriber::filter::{filter_fn, LevelFilter, Targets};
-use tracing_subscriber::{fmt, Layer};
+use tracing_subscriber::Layer;
 
 use crate::otlp_layer::{OtlpLayer, OtlpLayerConfig};
 use rolly::TelemetrySink;
@@ -76,14 +76,7 @@ where
     };
     let filtered_fmt = config
         .log_to_stderr
-        .then(|| {
-            fmt::layer()
-                .json()
-                .with_target(true)
-                .with_current_span(true)
-                .with_span_list(false)
-                .with_writer(std::io::stderr)
-        })
+        .then(crate::stderr::layer)
         .with_filter(targets);
 
     let sampling_rate = config.sampling_rate.clamp(0.0, 1.0);
