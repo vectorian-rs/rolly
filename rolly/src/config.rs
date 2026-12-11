@@ -42,7 +42,12 @@ pub enum LogLevel {
 /// Default for `max_attribute_value_bytes`.
 pub const DEFAULT_MAX_ATTRIBUTE_VALUE_BYTES: usize = 32 * 1024;
 
-/// Configuration for the telemetry stack.
+/// Configuration shared by the telemetry frontend and exporter.
+///
+/// This type lives in core so applications can build one configuration without
+/// depending on a particular subscriber. Core stores the capture settings as
+/// data; the tracing frontend implements stderr filtering, trace sampling and
+/// field truncation. Core itself installs no subscriber and reads no `RUST_LOG`.
 ///
 /// Start from [`Self::default`], then assign any fields you want to
 /// override. rolly never reads environment variables or config files, except
