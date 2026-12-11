@@ -8,6 +8,8 @@
 //!
 //! The core does not depend on this crate or on `tracing`.
 
+#![warn(missing_docs)]
+
 mod config;
 mod exemplars;
 pub(crate) mod otlp_layer;

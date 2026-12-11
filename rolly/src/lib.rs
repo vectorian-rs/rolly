@@ -2,6 +2,8 @@
 //! disk spool. Independent of any logging or tracing library: `rolly-tracing`
 //! captures spans and events from `tracing`, and `rolly-tokio` exports.
 
+#![warn(missing_docs)]
+
 mod config;
 pub mod constants;
 mod envelope;

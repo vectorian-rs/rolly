@@ -10,6 +10,8 @@
 //! `LayerConfig`) need the default `tracing` feature. Without it, the
 //! exporter and metrics export do not depend on `tracing`.
 
+#![warn(missing_docs)]
+
 mod ack;
 mod buffer;
 mod delivery;
