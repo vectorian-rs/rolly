@@ -119,18 +119,8 @@ impl OtlpLayer {
         }
     }
 
-    pub(crate) fn with_log_level(mut self, log_level: rolly::LogLevel) -> Self {
-        use rolly::LogLevel;
-
-        self.log_level = match log_level {
-            LogLevel::Off => LevelFilter::OFF,
-            LogLevel::Error => LevelFilter::ERROR,
-            LogLevel::Warn => LevelFilter::WARN,
-            LogLevel::Info => LevelFilter::INFO,
-            LogLevel::Debug => LevelFilter::DEBUG,
-            LogLevel::Trace => LevelFilter::TRACE,
-            _ => LevelFilter::OFF,
-        };
+    pub(crate) fn with_log_level(mut self, log_level: LevelFilter) -> Self {
+        self.log_level = log_level;
         self
     }
 

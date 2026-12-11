@@ -406,7 +406,9 @@ impl Exporter {
                 u64::from(tx.try_send(message).is_err())
             }
         };
-        rolly::__private::add_dropped_total(dropped);
+        if dropped != 0 {
+            rolly::__private::add_dropped_total(dropped);
+        }
     }
 
     // Only the built-in collector can assert that every submission contains
