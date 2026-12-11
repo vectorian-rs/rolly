@@ -159,17 +159,26 @@ fn main() -> Result {
         .transpose()?;
     if let Some(loops) = loops {
         let started = Instant::now();
+        let mut upload_error = None;
         for window in 0..loops {
             let at = Instant::now();
             let first = window * LOOP_JOBS;
             let mut latencies = capture(&mut spool, &config, first..first + LOOP_JOBS, Some(at))?;
             if let Some(uploader) = &uploader {
-                uploader.replay(&mut spool)?;
+                // Unsent chunks stay in the spool, so the next window's replay retries them.
+                upload_error = uploader.replay(&mut spool).err();
+                if let Some(error) = &upload_error {
+                    eprintln!("Upload after sample {} failed: {error}", window + 1);
+                }
             }
             thread::sleep((at + LOOP_PERIOD).saturating_duration_since(Instant::now()));
             report_sample(window + 1, at.elapsed(), &mut latencies);
         }
         report_run(loops * LOOP_JOBS, started.elapsed());
+        // Only the final replay decides the exit status: earlier failures were retried.
+        if let Some(error) = upload_error {
+            return Err(error);
+        }
     } else {
         if !replay_only {
             capture(&mut spool, &config, 0..3, None)?;

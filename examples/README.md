@@ -123,7 +123,7 @@ In Honeycomb, find the `rolly-demo-cli` and `rolly-demo-tokio` services and filt
 
 ### Run paced samples and compare delivery
 
-Both apps accept `--loop N`. Each window is 10 seconds, with 10 jobs paced one per second. Use `--loop 60` for about 10 minutes or `--loop 100` for about 16 minutes and 40 seconds. An overrun (for example, if the CLI has to wait on its blocking upload) can make a window longer. The CLI batches after each window's jobs; Tokio exports in the background.
+Both apps accept `--loop N`. Each window is 10 seconds, with 10 jobs paced one per second. Use `--loop 60` for about 10 minutes or `--loop 100` for about 16 minutes and 40 seconds. An overrun (for example, if the CLI has to wait on its blocking upload) can make a window longer. The CLI batches after each window's jobs; Tokio exports in the background. If a CLI upload fails, the CLI reports the error and keeps the unsent data in the spool. The next window's upload retries it. The run exits with an error only if the last upload fails.
 
 With the Honeycomb Collector above still running, try one window first:
 
