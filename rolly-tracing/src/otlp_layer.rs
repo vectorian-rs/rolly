@@ -1,3 +1,6 @@
+use std::borrow::Cow;
+use std::fmt;
+
 use tracing::field::{Field, Visit};
 use tracing::level_filters::LevelFilter;
 use tracing::span::{Attributes, Id, Record};
@@ -20,27 +23,27 @@ const MAX_SPAN_EVENTS: usize = 128;
 
 // --- Span extensions ---
 
-struct SpanTiming {
-    start_nanos: u64,
-}
-
-/// Events collected during a span's lifetime, exported in the OTLP events array.
-struct SpanEvents {
-    events: Vec<SpanEvent>,
-    dropped: u32,
-}
-
-/// Span context stored in tracing extensions. Public so PropagationLayer can read it.
+/// Trace context of a span, read by its children, its logs and metric
+/// exemplars. Every span with trace context has it. Public so
+/// PropagationLayer can read it.
 pub struct SpanFields {
-    pub(crate) attrs: Vec<KeyValue>,
     pub trace_id: [u8; 16],
     pub span_id: [u8; 8],
     pub(crate) parent_span_id: [u8; 8],
     /// Whether this span (and its descendants) should be exported.
     pub(crate) sampled: bool,
-    pub(crate) span_kind: SpanKind,
-    pub(crate) status_code: StatusCode,
-    pub(crate) status_message: Option<String>,
+}
+
+/// What an exported span collects until it closes. Only spans whose trace is
+/// exported have it, so its presence is the one test for "exported".
+struct ExportedSpan {
+    start_nanos: u64,
+    attrs: Vec<KeyValue>,
+    kind: SpanKind,
+    status_code: StatusCode,
+    status_message: Option<String>,
+    events: Vec<SpanEvent>,
+    dropped_events: u32,
 }
 
 // --- Shared visitor ---
@@ -48,8 +51,9 @@ pub struct SpanFields {
 /// Visitor that collects tracing fields into KeyValue pairs.
 /// Used for both span attributes and event fields.
 struct FieldCollector {
+    /// Longest string value kept, in bytes.
+    max_value: usize,
     attrs: Vec<KeyValue>,
-    trace_id: Option<[u8; 16]>,
     message: Option<String>,
     span_kind: Option<SpanKind>,
     status_code: Option<StatusCode>,
@@ -57,10 +61,10 @@ struct FieldCollector {
 }
 
 impl FieldCollector {
-    fn new() -> Self {
+    fn new(max_value: usize) -> Self {
         Self {
+            max_value,
             attrs: Vec::new(),
-            trace_id: None,
             message: None,
             span_kind: None,
             status_code: None,
@@ -68,86 +72,147 @@ impl FieldCollector {
         }
     }
 
+    fn push(&mut self, field: &Field, value: AnyValue) {
+        self.attrs.push(KeyValue {
+            key: field.name().to_string(),
+            value,
+        });
+    }
+
+    /// `value` as an owned string of at most `max_value` bytes, cut at a
+    /// character boundary. Owned values are reused, not copied.
+    fn bounded(&self, value: Cow<'_, str>) -> String {
+        let end = value.floor_char_boundary(self.max_value);
+        match value {
+            Cow::Borrowed(value) => value[..end].to_string(),
+            Cow::Owned(mut value) => {
+                value.truncate(end);
+                value
+            }
+        }
+    }
+
     /// Shared field-matching logic used by both record_str and record_debug.
-    fn record_field(&mut self, field: &Field, value: &str) {
+    fn record_field(&mut self, field: &Field, value: Cow<'_, str>) {
         match field.name() {
             "message" => {
-                self.message = Some(value.to_string());
+                self.message = Some(self.bounded(value));
             }
-            // Kept as a span attribute so trace_id is visible in backends
-            // that display raw attributes (e.g. Jaeger, Grafana Tempo).
-            // trace_id is a wire-level OTLP field, not a span attribute.
-            // Backends (Jaeger, Tempo, Honeycomb) surface it from the wire
-            // proto directly — no need to duplicate in the attributes array.
-            fields::TRACE_ID => {
-                if let Ok(bytes) = hex_to_bytes_16(value) {
-                    self.trace_id = (bytes != [0; 16]).then_some(bytes);
-                }
-            }
+            // A wire-level OTLP field, read by `on_new_span` through
+            // `TraceIdField`; not an attribute.
+            fields::TRACE_ID => {}
             // otel.* fields are semantic control signals consumed by OtlpLayer;
             // they map to OTLP Span fields, not attributes.
             fields::OTEL_KIND => {
-                self.span_kind = parse_span_kind(value);
+                self.span_kind = parse_span_kind(&value);
             }
             fields::OTEL_STATUS_CODE => {
-                self.status_code = parse_status_code(value);
+                self.status_code = parse_status_code(&value);
             }
             fields::OTEL_STATUS_MESSAGE => {
-                self.status_message = Some(value.to_string());
+                self.status_message = Some(self.bounded(value));
             }
             _ => {
-                self.attrs.push(KeyValue {
-                    key: field.name().to_string(),
-                    value: AnyValue::String(value.to_string()),
-                });
+                let value = AnyValue::String(self.bounded(value));
+                self.push(field, value);
             }
         }
     }
 }
 
 impl Visit for FieldCollector {
-    fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
-        let s = format!("{:?}", value);
-        // Strip surrounding quotes from Debug output (e.g. "\"server\"" → "server")
-        // so that otel.* semantic fields work with %value and Display wrappers.
-        let stripped = s
-            .strip_prefix('"')
-            .and_then(|s| s.strip_suffix('"'))
-            .unwrap_or(&s);
-        self.record_field(field, stripped);
+    fn record_debug(&mut self, field: &Field, value: &dyn fmt::Debug) {
+        // Control values are parsed, not exported: never cut them short.
+        let max = match field.name() {
+            fields::OTEL_KIND | fields::OTEL_STATUS_CODE => CONTROL_VALUE_BYTES,
+            _ => self.max_value,
+        };
+        let value = debug_string(value, max);
+        self.record_field(field, Cow::Owned(value));
     }
 
     fn record_str(&mut self, field: &Field, value: &str) {
-        self.record_field(field, value);
+        self.record_field(field, Cow::Borrowed(value));
     }
 
     fn record_i64(&mut self, field: &Field, value: i64) {
-        self.attrs.push(KeyValue {
-            key: field.name().to_string(),
-            value: AnyValue::Int(value),
-        });
+        self.push(field, AnyValue::Int(value));
     }
 
     fn record_u64(&mut self, field: &Field, value: u64) {
-        self.attrs.push(KeyValue {
-            key: field.name().to_string(),
-            value: AnyValue::Int(value.min(i64::MAX as u64) as i64),
-        });
+        self.push(field, AnyValue::Int(value.min(i64::MAX as u64) as i64));
     }
 
     fn record_bool(&mut self, field: &Field, value: bool) {
-        self.attrs.push(KeyValue {
-            key: field.name().to_string(),
-            value: AnyValue::Bool(value),
-        });
+        self.push(field, AnyValue::Bool(value));
     }
 
     fn record_f64(&mut self, field: &Field, value: f64) {
-        self.attrs.push(KeyValue {
-            key: field.name().to_string(),
-            value: AnyValue::Double(value),
-        });
+        self.push(field, AnyValue::Double(value));
     }
+}
+
+/// Longest `otel.kind` or `otel.status_code` value read; every valid one
+/// is shorter.
+const CONTROL_VALUE_BYTES: usize = 16;
+
+/// Reads only an explicit `trace_id` field, so a span whose trace will not
+/// be exported costs no attribute copies.
+#[derive(Default)]
+struct TraceIdField(Option<[u8; 16]>);
+
+impl Visit for TraceIdField {
+    fn record_debug(&mut self, field: &Field, value: &dyn fmt::Debug) {
+        if field.name() == fields::TRACE_ID {
+            // A valid trace ID is 32 hex digits; anything longer is invalid.
+            self.record_str(field, &debug_string(value, 33));
+        }
+    }
+
+    fn record_str(&mut self, field: &Field, value: &str) {
+        if field.name() == fields::TRACE_ID {
+            self.0 = hex_to_bytes_16(value)
+                .ok()
+                .filter(|bytes| *bytes != [0; 16]);
+        }
+    }
+}
+
+/// `value`'s Debug output, without the quotes Debug puts around a complete
+/// string (so `otel.*` fields work with `%value` and Display wrappers), at
+/// most `max` bytes. Formatting stops once the limit is reached.
+fn debug_string(value: &dyn fmt::Debug, max: usize) -> String {
+    struct Bounded {
+        out: String,
+        max: usize,
+    }
+    impl fmt::Write for Bounded {
+        fn write_str(&mut self, s: &str) -> fmt::Result {
+            let room = self.max - self.out.len();
+            if s.len() <= room {
+                self.out.push_str(s);
+                Ok(())
+            } else {
+                self.out.push_str(&s[..s.floor_char_boundary(room)]);
+                Err(fmt::Error)
+            }
+        }
+    }
+    // Room for the two quotes, which are removed below.
+    let mut bounded = Bounded {
+        out: String::new(),
+        max: max.saturating_add(2),
+    };
+    let complete = fmt::write(&mut bounded, format_args!("{value:?}")).is_ok();
+    let mut out = bounded.out;
+    // Only complete output shows whether the value was a quoted string; a
+    // cut value keeps its first character.
+    if complete && out.len() >= 2 && out.starts_with('"') && out.ends_with('"') {
+        out.pop();
+        out.remove(0);
+    }
+    out.truncate(out.floor_char_boundary(max));
+    out
 }
 
 // --- Helpers ---
@@ -211,6 +276,8 @@ pub struct OtlpLayer {
     export_traces: bool,
     export_logs: bool,
     log_level: LevelFilter,
+    /// Longest string value exported from application fields.
+    max_value: usize,
     /// Sampling rate: 1.0 = all, 0.0 = none. Deterministic based on trace_id.
     sampling_rate: f64,
     fill_id: fn(&mut [u8]) -> Option<()>,
@@ -235,6 +302,7 @@ impl OtlpLayer {
             export_traces: config.export_traces,
             export_logs: config.export_logs,
             log_level: LevelFilter::INFO,
+            max_value: rolly::__private::DEFAULT_MAX_ATTRIBUTE_VALUE_BYTES,
             sampling_rate: config.sampling_rate,
             fill_id: random_bytes,
         }
@@ -252,6 +320,11 @@ impl OtlpLayer {
             LogLevel::Trace => LevelFilter::TRACE,
             _ => LevelFilter::OFF,
         };
+        self
+    }
+
+    pub(crate) fn with_max_value_bytes(mut self, max_value: usize) -> Self {
+        self.max_value = max_value;
         self
     }
 
@@ -275,9 +348,6 @@ where
     fn on_new_span(&self, attrs: &Attributes<'_>, id: &Id, ctx: Context<'_, S>) {
         let span = ctx.span(id).expect("span not found");
 
-        let mut visitor = FieldCollector::new();
-        attrs.record(&mut visitor);
-
         let parent_fields = match span.parent() {
             Some(parent) => {
                 let extensions = parent.extensions();
@@ -295,10 +365,14 @@ where
         // 1. Inherit from parent span (child spans always share the parent's trace)
         // 2. Use explicit trace_id attribute from span fields
         // 3. Generate a new random trace ID for root spans
-        let trace_id = parent_fields
-            .map(|(trace_id, _, _)| trace_id)
-            .or(visitor.trace_id)
-            .or_else(|| random_trace_id(self.fill_id));
+        let trace_id = match parent_fields {
+            Some((trace_id, _, _)) => Some(trace_id),
+            None => {
+                let mut explicit = TraceIdField::default();
+                attrs.record(&mut explicit);
+                explicit.0.or_else(|| random_trace_id(self.fill_id))
+            }
+        };
         let (Some(trace_id), Some(span_id)) = (trace_id, random_span_id(self.fill_id)) else {
             self.untraced(&span);
             static WARNED: std::sync::atomic::AtomicBool =
@@ -319,31 +393,41 @@ where
             None => should_sample(trace_id, self.sampling_rate),
         };
 
-        let mut ext = span.extensions_mut();
-        ext.insert(SpanTiming {
-            start_nanos: now_nanos(),
-        });
-        ext.insert(SpanFields {
-            attrs: visitor.attrs,
+        let fields = SpanFields {
             trace_id,
             span_id,
             parent_span_id,
             sampled,
-            span_kind: visitor.span_kind.unwrap_or(SpanKind::Internal),
-            status_code: visitor.status_code.unwrap_or(StatusCode::Unset),
-            status_message: visitor.status_message,
+        };
+        // A span whose trace is not exported keeps only its trace context.
+        let exported = (self.export_traces && sampled).then(|| {
+            let mut visitor = FieldCollector::new(self.max_value);
+            attrs.record(&mut visitor);
+            ExportedSpan {
+                start_nanos: now_nanos(),
+                attrs: visitor.attrs,
+                kind: visitor.span_kind.unwrap_or(SpanKind::Internal),
+                status_code: visitor.status_code.unwrap_or(StatusCode::Unset),
+                status_message: visitor.status_message,
+                events: Vec::new(),
+                dropped_events: 0,
+            }
         });
-        ext.insert(SpanEvents {
-            events: Vec::new(),
-            dropped: 0,
-        });
+        let mut ext = span.extensions_mut();
+        ext.insert(fields);
+        if let Some(exported) = exported {
+            ext.insert(exported);
+        }
     }
 
     fn on_record(&self, id: &Id, values: &Record<'_>, ctx: Context<'_, S>) {
+        if !self.export_traces {
+            return;
+        }
         let span = ctx.span(id).expect("span not found");
         let mut ext = span.extensions_mut();
-        if let Some(fields) = ext.get_mut::<SpanFields>() {
-            let mut visitor = FieldCollector::new();
+        if let Some(fields) = ext.get_mut::<ExportedSpan>() {
+            let mut visitor = FieldCollector::new(self.max_value);
             values.record(&mut visitor);
             // Replace existing attributes by key, append new ones.
             for new_kv in visitor.attrs {
@@ -354,7 +438,7 @@ where
                 }
             }
             if let Some(kind) = visitor.span_kind {
-                fields.span_kind = kind;
+                fields.kind = kind;
             }
             if let Some(code) = visitor.status_code {
                 fields.status_code = code;
@@ -397,7 +481,7 @@ where
             return;
         }
 
-        let mut visitor = FieldCollector::new();
+        let mut visitor = FieldCollector::new(self.max_value);
         event.record(&mut visitor);
         let time = now_nanos();
         let event_name = visitor
@@ -418,15 +502,15 @@ where
         if let Some(attrs) = span_event_attrs {
             if let Some(ref span_ref) = parent_span {
                 let mut ext = span_ref.extensions_mut();
-                if let Some(span_events) = ext.get_mut::<SpanEvents>() {
-                    if span_events.events.len() < MAX_SPAN_EVENTS {
-                        span_events.events.push(SpanEvent {
+                if let Some(span) = ext.get_mut::<ExportedSpan>() {
+                    if span.events.len() < MAX_SPAN_EVENTS {
+                        span.events.push(SpanEvent {
                             time_unix_nano: time,
                             name: event_name.clone(),
                             attributes: attrs,
                         });
                     } else {
-                        span_events.dropped += 1;
+                        span.dropped_events += 1;
                     }
                 }
             }
@@ -460,71 +544,40 @@ where
         }
 
         let span = ctx.span(&id).expect("span not found");
-        let ext = span.extensions();
-
-        let (
-            start_nanos,
-            attrs,
-            trace_id,
-            span_id,
-            parent_span_id,
-            span_kind,
-            status,
-            events,
-            dropped_events_count,
-        ) = {
-            let timing = match ext.get::<SpanTiming>() {
-                Some(t) => t,
-                None => return,
-            };
-            let fields = match ext.get::<SpanFields>() {
-                Some(f) => f,
-                None => return,
-            };
-
-            if !fields.sampled {
+        // The span is closing: move its data out instead of copying it.
+        let (exported, context) = {
+            let mut ext = span.extensions_mut();
+            let Some(exported) = ext.remove::<ExportedSpan>() else {
                 return;
-            }
-
-            let status = match fields.status_code {
-                StatusCode::Unset => None,
-                code => Some(SpanStatus {
-                    message: fields.status_message.clone().unwrap_or_default(),
-                    code,
-                }),
             };
-
-            let (events, dropped_events_count) = ext
-                .get::<SpanEvents>()
-                .map(|e| (e.events.clone(), e.dropped))
-                .unwrap_or_default();
-
+            let Some(fields) = ext.get_mut::<SpanFields>() else {
+                return;
+            };
             (
-                timing.start_nanos,
-                fields.attrs.clone(),
-                fields.trace_id,
-                fields.span_id,
-                fields.parent_span_id,
-                fields.span_kind,
-                status,
-                events,
-                dropped_events_count,
+                exported,
+                (fields.trace_id, fields.span_id, fields.parent_span_id),
             )
         };
-
-        let end_nanos = now_nanos();
+        let (trace_id, span_id, parent_span_id) = context;
+        let status = match exported.status_code {
+            StatusCode::Unset => None,
+            code => Some(SpanStatus {
+                message: exported.status_message.unwrap_or_default(),
+                code,
+            }),
+        };
 
         let span_data = SpanData {
             trace_id,
             span_id,
             parent_span_id,
             name: span.name().to_string(),
-            kind: span_kind,
-            start_time_unix_nano: start_nanos,
-            end_time_unix_nano: end_nanos,
-            attributes: attrs,
-            events,
-            dropped_events_count,
+            kind: exported.kind,
+            start_time_unix_nano: exported.start_nanos,
+            end_time_unix_nano: now_nanos(),
+            attributes: exported.attrs,
+            events: exported.events,
+            dropped_events_count: exported.dropped_events,
             status,
         };
 

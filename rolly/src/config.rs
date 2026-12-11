@@ -39,6 +39,9 @@ pub enum LogLevel {
     Trace,
 }
 
+/// Default for `max_attribute_value_bytes`.
+pub const DEFAULT_MAX_ATTRIBUTE_VALUE_BYTES: usize = 32 * 1024;
+
 /// Configuration for the telemetry stack.
 ///
 /// Start from [`Self::default`], then assign any fields you want to
@@ -109,6 +112,10 @@ pub struct TelemetryConfig {
     /// Minimum severity for OTLP log records. Defaults to [`LogLevel::Info`].
     /// Does not affect stderr, traces, or events attached to spans.
     pub otlp_log_level: LogLevel,
+    /// Longest string value exported from application fields, in bytes:
+    /// attribute values, log bodies, span event names and status messages.
+    /// Longer values are cut at a character boundary. Defaults to 32 KiB.
+    pub max_attribute_value_bytes: usize,
     /// Startup checks, memory budgets, export deadline and the opt-in disk
     /// spool.
     pub limits: ExporterLimits,
@@ -132,6 +139,7 @@ impl Default for TelemetryConfig {
             otlp_headers: OtlpHeaders::new(),
             otlp_compression: Compression::None,
             otlp_log_level: LogLevel::Info,
+            max_attribute_value_bytes: DEFAULT_MAX_ATTRIBUTE_VALUE_BYTES,
             limits: ExporterLimits::default(),
         }
     }
@@ -166,6 +174,13 @@ pub struct ExporterLimits {
     /// Maximum size of each full cumulative snapshot. At most one is pending
     /// and one is in flight, with a separate budget from ordinary payloads.
     pub max_metrics_snapshot_bytes: usize,
+    /// Largest request body sent to a collector, before compression.
+    /// Batches and disk replays are cut to fit, except that a single batch
+    /// spooled under a larger limit is replayed whole; a single payload or
+    /// snapshot larger than this is dropped and counted, with one warning. Defaults
+    /// to 4 MiB, the default gRPC limit of the OpenTelemetry Collector; set
+    /// it to your collector's or vendor's limit. Must be nonzero.
+    pub max_request_bytes: usize,
     /// Maximum time spent on one export, including compression, all attempts
     /// and delays. Must be nonzero and at most one hour.
     pub export_timeout: Duration,
@@ -186,6 +201,7 @@ impl Default for ExporterLimits {
             startup_timeout: Duration::from_secs(10),
             max_buffered_bytes: 8 * 1024 * 1024,
             max_metrics_snapshot_bytes: 4 * 1024 * 1024,
+            max_request_bytes: 4 * 1024 * 1024,
             export_timeout: Duration::from_secs(10),
             shutdown_timeout: Duration::from_secs(5),
             disk: None,
