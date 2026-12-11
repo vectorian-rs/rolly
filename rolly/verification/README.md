@@ -118,20 +118,18 @@ cargo fuzz run --fuzz-dir verification/fuzz fuzz_encode_trace -- -max_total_time
 
 ## Kani Model Checking
 
-Each module declares `#[cfg(kani)] mod kani_proofs;`. Its harnesses use CBMC to check bounded properties of the implementation. Kani’s bundled Rust compiler must support the workspace’s `rust-version`.
+Each module declares `#[cfg(kani)] mod kani_proofs;`. Its harnesses use CBMC to check bounded properties of the implementation. The optional mise task pins Kani 0.68.0, whose Rust 1.100 nightly supports the workspace minimum of 1.99.1. Kani sets up its own toolchain on first use; ordinary builds and `mise run verify` do not require it.
+
+At `ce2282e` on macOS arm64, Kani 0.68.0 verified all 15 protobuf and trace-ID harnesses and 3 of 5 metrics harnesses. `attrs_hash_no_panic` and `attrs_hash_order_independent` failed unwinding assertions in the harnesses’ ASCII-input setup loops: the loops traverse 18 and 8 bytes respectively, but both harnesses specify `#[kani::unwind(5)]`. The hash properties remain unproved; these failures are not counterexamples to the hash implementation.
 
 ### Running
 
 ```bash
-# Install Kani
-cargo install --locked kani-verifier
-cargo kani setup
+# From the workspace root: install the verifier on first use and run all proofs.
+mise run kani
 
-# Run all proofs
-cargo kani
-
-# Run a specific harness
-cargo kani --harness encode_varint_no_panic
+# Run a single harness with the same verifier.
+mise run kani -- --harness encode_varint_no_panic
 ```
 
 ## Property-Based Tests (proptest)
