@@ -114,6 +114,14 @@ pub struct Exporter {
     transport: Transport,
 }
 
+impl fmt::Debug for Exporter {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Exporter")
+            .field("stats", &self.stats())
+            .finish_non_exhaustive()
+    }
+}
+
 #[derive(Clone)]
 enum Transport {
     Http(mpsc::Sender<Ack>, Arc<Shared>),
