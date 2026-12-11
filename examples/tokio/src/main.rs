@@ -4,8 +4,8 @@ use std::{env, sync::Arc, time::Duration};
 
 use rolly::metrics::global_registry;
 use rolly_example_support::{
-    config, loop_work, metrics_config, parse_loops, report_run, report_sample, Jobs, Result,
-    LOOP_JOBS, LOOP_PERIOD,
+    config, has_endpoint, loop_work, metrics_config, parse_loops, report_run, report_sample, Jobs,
+    Result, LOOP_JOBS, LOOP_PERIOD,
 };
 use rolly_tokio::{
     build_layer, init, spawn_metrics_loop, spool::SpoolConfig, ExporterConfig, ExporterStats,
@@ -44,10 +44,7 @@ async fn main() -> Result {
     };
 
     let mut config = config("rolly-demo-tokio", env!("CARGO_PKG_VERSION"))?;
-    if config.otlp_traces_endpoint.is_none()
-        && config.otlp_logs_endpoint.is_none()
-        && config.otlp_metrics_endpoint.is_none()
-    {
+    if !has_endpoint(&config) {
         return Err("set OTEL_EXPORTER_OTLP_ENDPOINT (or a full per-signal endpoint)".into());
     }
     config.metrics_flush_interval = Some(if loops.is_some() {
@@ -83,12 +80,7 @@ async fn run_jobs(count: u32, paced: bool, stats: impl Fn() -> Option<ExporterSt
     for id in 0..count {
         let elapsed = async {
             let started = Instant::now();
-            tokio::time::sleep(if paced {
-                loop_work(id)
-            } else {
-                Duration::from_millis(100)
-            })
-            .await;
+            tokio::time::sleep(loop_work(id)).await;
             let elapsed = started.elapsed();
             let remaining = if paced {
                 LOOP_JOBS - id % LOOP_JOBS - 1

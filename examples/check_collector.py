@@ -36,9 +36,9 @@ def run(package, name, args=(), cargo_flags=(), status=0, **settings):
     return result.stdout
 
 
-def attrs(row, field="attributes"):
+def attrs(row):
     return {entry["key"]: next(iter(entry["value"].values()))
-            for entry in row.get(field, [])}
+            for entry in row.get("attributes", [])}
 
 
 def records(name, filename, group, scope, items):

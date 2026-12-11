@@ -22,7 +22,7 @@ pub fn parse_loops(arg: Option<&OsStr>) -> Result<u32> {
         })
 }
 
-/// Simulated work, identical for both binaries in paced mode.
+/// Simulated work, identical for both binaries.
 pub fn loop_work(id: u32) -> Duration {
     Duration::from_millis(20 + 20 * u64::from(id % 5))
 }
@@ -107,6 +107,12 @@ pub fn config(default_service: &str, version: &str) -> Result<TelemetryConfig> {
     config.otlp_log_level = LogLevel::Info;
     config.max_attribute_value_bytes = 65;
     Ok(config)
+}
+
+pub fn has_endpoint(config: &TelemetryConfig) -> bool {
+    config.otlp_traces_endpoint.is_some()
+        || config.otlp_logs_endpoint.is_some()
+        || config.otlp_metrics_endpoint.is_some()
 }
 
 pub fn metrics_config(config: &TelemetryConfig) -> MetricsExportConfig {

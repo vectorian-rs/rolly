@@ -33,9 +33,8 @@ def summarize(text):
                   if name == metric and (label is None or label in labels.split(","))]
         return sum(values) if values else None
 
-    def byte_total(metric, label):
-        value = total(metric, label)
-        return int(value) if value is not None else None
+    def as_int(value):
+        return None if value is None else int(value)
 
     def http(side):
         post = 'http_request_method="POST"'
@@ -43,10 +42,10 @@ def summarize(text):
         seconds = total(prefix + "duration_seconds_sum", post)
         count = total(prefix + "duration_seconds_count", post)
         return {
-            "http_requests": int(count) if count is not None else None,
+            "http_requests": as_int(count),
             "mean_http_ms": round(seconds * 1000 / count, 3) if seconds is not None and count else None,
-            "request_body_bytes": byte_total(prefix + "body_size_bytes_sum", post),
-            "response_body_bytes": byte_total(f"http_{side}_response_body_size_bytes_sum", post),
+            "request_body_bytes": as_int(total(prefix + "body_size_bytes_sum", post)),
+            "response_body_bytes": as_int(total(f"http_{side}_response_body_size_bytes_sum", post)),
         }
 
     signals = {

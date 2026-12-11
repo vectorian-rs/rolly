@@ -20,8 +20,8 @@ use rolly::{
     TelemetryConfig, TelemetrySink, UseMetricsState,
 };
 use rolly_example_support::{
-    config, loop_work, metrics_config, parse_loops, report_run, report_sample, Jobs, Result,
-    LOOP_JOBS, LOOP_PERIOD,
+    config, has_endpoint, loop_work, metrics_config, parse_loops, report_run, report_sample, Jobs,
+    Result, LOOP_JOBS, LOOP_PERIOD,
 };
 use rolly_tracing::{build_layer, LayerConfig};
 use tracing_subscriber::layer::SubscriberExt;
@@ -96,7 +96,7 @@ fn capture(
             }
             latencies.push(Jobs::span(id).in_scope(|| {
                 let started = Instant::now();
-                thread::sleep(window.map_or(Duration::from_millis(30), |_| loop_work(id)));
+                thread::sleep(loop_work(id));
                 let elapsed = started.elapsed();
                 jobs.finish(id, elapsed, last - id);
                 elapsed
@@ -145,9 +145,7 @@ fn main() -> Result {
     }
 
     let config = config("rolly-demo-cli", env!("CARGO_PKG_VERSION"))?;
-    let has_endpoint = config.otlp_traces_endpoint.is_some()
-        || config.otlp_logs_endpoint.is_some()
-        || config.otlp_metrics_endpoint.is_some();
+    let has_endpoint = has_endpoint(&config);
     if replay_only && !has_endpoint {
         return Err("set an OTEL_EXPORTER_OTLP_*ENDPOINT before replaying".into());
     }
