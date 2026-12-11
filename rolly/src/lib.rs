@@ -66,17 +66,6 @@ pub fn telemetry_dropped_total() -> u64 {
     DROPPED_TOTAL.load(Ordering::Relaxed)
 }
 
-// ── BackpressureStrategy ────────────────────────────────────────────────
-
-/// Configures behavior when the telemetry channel is full.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-#[non_exhaustive]
-pub enum BackpressureStrategy {
-    /// Drop the message and increment `telemetry_dropped_total()`. Non-blocking.
-    #[default]
-    Drop,
-}
-
 // ── TelemetrySink ───────────────────────────────────────────────────────
 
 /// Sink for encoded OTLP protobuf payloads.
@@ -157,7 +146,6 @@ pub mod bench {
     };
     pub use crate::proto::{encode_message_field, encode_message_field_in_place};
     pub use crate::trace_id::{generate_span_id, generate_trace_id, hex_encode};
-    pub use crate::BackpressureStrategy;
 
     #[allow(clippy::result_unit_err)]
     pub fn hex_to_bytes_16(s: &str) -> Result<[u8; 16], ()> {

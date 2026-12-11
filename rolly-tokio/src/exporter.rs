@@ -15,7 +15,6 @@ use tokio::time::Instant;
 
 use crate::buffer::{lock, Buffer, Rejected, PAYLOAD_OVERHEAD};
 use crate::delivery;
-pub use rolly::BackpressureStrategy;
 use rolly::{Compression, ExporterLimits, OtlpEndpoint, OtlpHeaders};
 
 use self::worker::Worker;
@@ -70,7 +69,6 @@ pub struct ExporterConfig {
     pub batch_size: usize,
     pub flush_interval: Duration,
     pub max_concurrent_exports: usize,
-    pub backpressure_strategy: BackpressureStrategy,
     /// HTTP headers sent with every request, to every endpoint, such as an
     /// API key. Checked by [`OtlpHeaders::validate`] when the exporter
     /// starts. Values are never logged.
@@ -89,7 +87,6 @@ impl Default for ExporterConfig {
             batch_size: 512,
             flush_interval: Duration::from_secs(1),
             max_concurrent_exports: 4,
-            backpressure_strategy: BackpressureStrategy::Drop,
             headers: OtlpHeaders::new(),
             compression: Compression::None,
         }
@@ -407,16 +404,13 @@ impl Exporter {
     #[cfg(any(test, feature = "_bench"))]
     #[doc(hidden)]
     pub fn start_test() -> (Self, mpsc::Receiver<ExportMessage>) {
-        Self::start_test_with_capacity(64, BackpressureStrategy::Drop)
+        Self::start_test_with_capacity(64)
     }
 
     /// Create a test exporter with a specific channel capacity.
     #[cfg(any(test, feature = "_bench"))]
     #[doc(hidden)]
-    pub fn start_test_with_capacity(
-        capacity: usize,
-        _strategy: BackpressureStrategy,
-    ) -> (Self, mpsc::Receiver<ExportMessage>) {
+    pub fn start_test_with_capacity(capacity: usize) -> (Self, mpsc::Receiver<ExportMessage>) {
         let (tx, rx) = mpsc::channel(capacity);
         (
             Self {

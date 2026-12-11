@@ -7,7 +7,7 @@ pub use endpoint::{InvalidOtlpEndpoint, OtlpEndpoint};
 use std::time::Duration;
 
 use crate::spool::SpoolConfig;
-use crate::{constants, BackpressureStrategy, OtlpHeaders};
+use crate::{constants, OtlpHeaders};
 
 /// Compression applied to OTLP/HTTP request bodies.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -98,9 +98,6 @@ pub struct TelemetryConfig {
     /// same decision across services. Log and metric export are independent of this setting.
     /// Defaults to 1.0 (no sampling) if None.
     pub sampling_rate: Option<f64>,
-    /// What to do when the export channel is full.
-    /// Defaults to `BackpressureStrategy::Drop`.
-    pub backpressure_strategy: BackpressureStrategy,
     /// Custom OTel resource attributes. The last value for a key wins;
     /// custom values can override generated resource attributes.
     pub resource_attributes: Vec<(String, String)>,
@@ -134,7 +131,6 @@ impl Default for TelemetryConfig {
             use_metrics_interval: None,
             metrics_flush_interval: None,
             sampling_rate: None,
-            backpressure_strategy: BackpressureStrategy::Drop,
             resource_attributes: Vec::new(),
             otlp_headers: OtlpHeaders::new(),
             otlp_compression: Compression::None,

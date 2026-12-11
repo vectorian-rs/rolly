@@ -10,7 +10,7 @@ fn drop_counter_is_callable() {
 async fn drop_counter_increments_on_channel_full() {
     let before = rolly::telemetry_dropped_total();
     // Capacity 2: fill channel, then the 3rd send should drop
-    let (exporter, _rx) = Exporter::start_test_with_capacity(2, BackpressureStrategy::Drop);
+    let (exporter, _rx) = Exporter::start_test_with_capacity(2);
     exporter.send_traces(vec![0x0A]);
     exporter.send_traces(vec![0x0A]);
     // Channel is full now
@@ -22,7 +22,7 @@ async fn drop_counter_increments_on_channel_full() {
 #[tokio::test]
 async fn drop_counter_increments_for_logs_and_traces() {
     let before = rolly::telemetry_dropped_total();
-    let (exporter, _rx) = Exporter::start_test_with_capacity(1, BackpressureStrategy::Drop);
+    let (exporter, _rx) = Exporter::start_test_with_capacity(1);
     exporter.send_traces(vec![0x0A]); // fills the channel
     exporter.send_traces(vec![0x0A]); // dropped
     exporter.send_logs(vec![0x0A]); // dropped

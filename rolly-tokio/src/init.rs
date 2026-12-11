@@ -106,7 +106,6 @@ pub async fn init(config: TelemetryConfig) -> Result<TelemetryGuard, InitError> 
                 traces_url: signal_url(&config.otlp_traces_endpoint, "/v1/traces"),
                 logs_url: signal_url(&config.otlp_logs_endpoint, "/v1/logs"),
                 metrics_url: signal_url(&config.otlp_metrics_endpoint, "/v1/metrics"),
-                backpressure_strategy: config.backpressure_strategy,
                 headers: config.otlp_headers.clone(),
                 compression: config.otlp_compression,
                 ..ExporterConfig::default()
