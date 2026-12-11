@@ -120,7 +120,7 @@ pub(crate) fn encode_any_value(buf: &mut Vec<u8>, val: &AnyValue) {
     match val {
         AnyValue::String(s) => encode_string_field(buf, 1, s),
         AnyValue::Bool(b) => encode_varint_field_always(buf, 2, *b as u64),
-        AnyValue::Int(i) => encode_varint_field_always(buf, 3, *i as u64),
+        AnyValue::Int(i) => encode_varint_field_always(buf, 3, i.cast_unsigned()),
         AnyValue::Double(d) => encode_fixed64_field_always(buf, 4, d.to_bits()),
         AnyValue::Bytes(b) => encode_bytes_field(buf, 7, b),
     }
