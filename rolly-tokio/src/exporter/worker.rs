@@ -15,6 +15,7 @@ use crate::buffer::{lock, Reservation};
 use crate::delivery::{self, Outcome, Verdict};
 use crate::spooler::{Spill, Spooler};
 
+use super::stats::{Availability, HealthChange};
 use super::{Ack, Shared, SnapshotHold, METRICS, SIGNALS};
 
 /// Dispatch slot for cumulative snapshots, after the signals in [`SIGNALS`].
@@ -31,50 +32,49 @@ pub(super) struct Worker {
     ready: [bool; 3],
     /// The disk spool, if one is configured and open.
     disk: Option<Disk>,
-    health: Health,
-    warned_full: bool,
+    failures: FailureLog,
+    /// Drop reasons already warned about, as [`super::Drops`] bits.
+    warned: u8,
 }
 
-/// Whether each endpoint looks down, kept with or without a disk spool so
-/// that each change is reported once.
+/// Failed exports are warned about at once for each endpoint, then at most
+/// once per [`FAILURE_LOG_INTERVAL`], with the number not reported between.
+/// An outage would otherwise print one warning per batch.
 #[derive(Default)]
-struct Health {
-    /// When an export first found the endpoint unavailable.
-    down_since: [Option<Instant>; SIGNALS.len()],
+struct FailureLog {
+    last: [Option<Instant>; SIGNALS.len()],
+    suppressed: [u64; SIGNALS.len()],
 }
 
-#[derive(Debug, PartialEq, Eq)]
-enum HealthChange {
-    Down,
-    Back(Duration),
-}
+const FAILURE_LOG_INTERVAL: Duration = Duration::from_secs(60);
 
-impl Health {
-    /// Record what a finished job learned and report only health transitions.
-    fn observe(
-        &mut self,
-        endpoint: usize,
-        collector: &Collector,
-        now: Instant,
-    ) -> Option<HealthChange> {
-        let since = &mut self.down_since[endpoint];
-        match (collector, *since) {
-            (Collector::Down(_), None) => {
-                *since = Some(now);
-                Some(HealthChange::Down)
-            }
-            (Collector::Answered, Some(down_at)) => {
-                *since = None;
-                Some(HealthChange::Back(now.saturating_duration_since(down_at)))
-            }
-            _ => None,
+impl FailureLog {
+    /// Whether to warn about a failure now; if so, how many earlier failures
+    /// were not reported.
+    fn allow(&mut self, endpoint: usize, now: Instant) -> Option<u64> {
+        let recent = self.last[endpoint]
+            .is_some_and(|last| now.saturating_duration_since(last) < FAILURE_LOG_INTERVAL);
+        if recent {
+            self.suppressed[endpoint] += 1;
+            return None;
         }
+        self.last[endpoint] = Some(now);
+        Some(std::mem::take(&mut self.suppressed[endpoint]))
+    }
+
+    /// The endpoint answered again: report its next failure at once.
+    /// Returns the failures not reported so far.
+    fn reset(&mut self, endpoint: usize) -> u64 {
+        self.last[endpoint] = None;
+        std::mem::take(&mut self.suppressed[endpoint])
     }
 }
 
 struct Disk {
     spool: Arc<Spooler>,
     endpoints: [Endpoint; SIGNALS.len()],
+    /// Most body bytes one replay request merges, within the request limit.
+    max_replay: usize,
 }
 
 /// Replay state of one signal's endpoint.
@@ -117,11 +117,11 @@ impl Endpoint {
     }
 }
 
-impl Default for Endpoint {
-    fn default() -> Self {
+impl Endpoint {
+    fn new(replay_limit: usize) -> Self {
         Self {
             replay: None,
-            replay_limit: REPLAY_BYTES,
+            replay_limit,
             probe: None,
         }
     }
@@ -175,6 +175,33 @@ struct Report {
     /// Set by a replay whose merged request was refused, or got no answer:
     /// merge at most this many bytes from now on.
     replay_limit: Option<usize>,
+    /// The upload the job made, if it made one.
+    attempt: Option<Attempt>,
+}
+
+/// One upload and how it ended, for the statistics and diagnostics the
+/// worker keeps. Jobs do not log.
+struct Attempt {
+    outcome: Outcome,
+    /// The batch is on disk: spooled after failing, or kept by a replay.
+    kept_on_disk: bool,
+    kind: AttemptKind,
+}
+
+enum AttemptKind {
+    Export,
+    Replay { retrying_smaller: bool },
+}
+
+impl Collector {
+    /// What this says about whether the endpoint is available.
+    fn availability(&self) -> Availability {
+        match self {
+            Self::Down(_) => Availability::Down,
+            Self::Answered => Availability::Answered,
+            Self::Unknown | Self::Failed(_) => Availability::Unknown,
+        }
+    }
 }
 
 impl Report {
@@ -183,6 +210,7 @@ impl Report {
             signal,
             collector,
             replay_limit: None,
+            attempt: None,
         }
     }
 }
@@ -201,7 +229,7 @@ enum Collector {
 }
 
 /// Replay merges consecutive spooled batches of one signal into requests of
-/// up to this size.
+/// up to this size, or the request limit if that is smaller.
 const REPLAY_BYTES: usize = 1024 * 1024;
 const PROBE_MIN: Duration = Duration::from_secs(1);
 const PROBE_MAX: Duration = Duration::from_secs(30);
@@ -227,9 +255,9 @@ impl Worker {
             jobs: JoinSet::new(),
             next_signal: 0,
             ready: [false; 3],
-            warned_full: false,
+            warned: 0,
             disk: None,
-            health: Health::default(),
+            failures: FailureLog::default(),
         }
     }
 
@@ -239,12 +267,14 @@ impl Worker {
         mut shutdown: watch::Receiver<Option<Instant>>,
         flush_interval: Duration,
         disk: Option<SpoolConfig>,
+        max_request: usize,
     ) {
         if let Some(config) = disk {
             let spool = Spooler::open(config, self.uploader.timeout).await;
             self.disk = spool.map(|spool| Disk {
                 spool,
-                endpoints: Default::default(),
+                endpoints: [Endpoint::new(REPLAY_BYTES.min(max_request)); SIGNALS.len()],
+                max_replay: REPLAY_BYTES.min(max_request),
             });
         }
         let shared = self.shared.clone();
@@ -257,7 +287,7 @@ impl Worker {
                 self.drain(true).await;
                 break;
             }
-            self.warn_if_full();
+            self.warn_about_drops();
             self.dispatch(None, &mut true);
             let probe_at = self.start_replays();
             tokio::select! {
@@ -304,8 +334,15 @@ impl Worker {
                 None => break,
             }
         }
-        self.warn_if_full();
+        self.warn_about_drops();
         if shutdown {
+            for (endpoint, signal) in SIGNALS.iter().enumerate() {
+                let not_reported = self.failures.reset(endpoint);
+                if not_reported > 0 {
+                    tracing::warn!(target: crate::DIAGNOSTICS, signal = signal.directory_name(),
+                        not_reported, "Collector exports failed since the last warning");
+                }
+            }
             // Release the spool directory before acknowledging shutdown.
             self.disk = None;
         }
@@ -321,16 +358,43 @@ impl Worker {
             }
         };
         if let Some(report) = &report {
-            let signal = SIGNALS[report.signal].directory_name();
-            match self
-                .health
-                .observe(report.signal, &report.collector, Instant::now())
-            {
+            let now = Instant::now();
+            let endpoint = report.signal;
+            let signal = SIGNALS[endpoint].directory_name();
+            let attempt = report.attempt.as_ref();
+            let change = self.shared.stats.record(
+                endpoint,
+                attempt.map(|a| &a.outcome),
+                report.collector.availability(),
+                now,
+            );
+            match change {
                 Some(HealthChange::Down) => tracing::warn!(target: crate::DIAGNOSTICS,
                     signal, "Collector endpoint is down"),
-                Some(HealthChange::Back(duration)) => tracing::info!(target: crate::DIAGNOSTICS,
-                    signal, outage_seconds = duration.as_secs_f64(), "Collector endpoint is back"),
+                Some(HealthChange::Back(duration)) => {
+                    let not_reported = self.failures.reset(endpoint);
+                    tracing::info!(target: crate::DIAGNOSTICS,
+                        signal, outage_seconds = duration.as_secs_f64(), failures_not_reported = not_reported,
+                        "Collector endpoint is back");
+                }
                 None => {}
+            }
+            let failed = attempt.filter(|a| a.outcome != Outcome::Delivered);
+            if let Some(attempt) = failed {
+                if let Some(not_reported) = self.failures.allow(endpoint, now) {
+                    // Outcome's Display omits request URLs and untrusted collector text.
+                    let (outcome, kept_on_disk) = (&attempt.outcome, attempt.kept_on_disk);
+                    match attempt.kind {
+                        AttemptKind::Export => tracing::warn!(target: crate::DIAGNOSTICS,
+                            signal, outcome = %outcome, kept_on_disk, not_reported,
+                            "Collector export did not complete cleanly"),
+                        AttemptKind::Replay { retrying_smaller } => {
+                            tracing::warn!(target: crate::DIAGNOSTICS,
+                            signal, outcome = %outcome, retrying_smaller, kept_on_disk, not_reported,
+                            "Collector replay did not complete cleanly")
+                        }
+                    }
+                }
             }
         }
         if let Some(disk) = &mut self.disk {
@@ -338,12 +402,15 @@ impl Worker {
         }
     }
 
-    fn warn_if_full(&mut self) {
-        if !self.warned_full && self.shared.full.load(Ordering::Relaxed) {
-            self.warned_full = true;
-            tracing::warn!(target: crate::DIAGNOSTICS,
-                "Export buffer full; dropping the oldest queued telemetry (counted by telemetry_dropped_total)"
-            );
+    /// Warn once about each reason producers have dropped telemetry for.
+    /// Producers only set a bit: writing a warning could block them.
+    fn warn_about_drops(&mut self) {
+        let new = self.shared.drops.load(Ordering::Relaxed) & !self.warned;
+        self.warned |= new;
+        for (bit, message) in super::Drops::MESSAGES {
+            if new & bit != 0 {
+                tracing::warn!(target: crate::DIAGNOSTICS, "{message} (counted by telemetry_dropped_total)");
+            }
         }
     }
 
@@ -428,20 +495,20 @@ impl Worker {
                 }
                 _ => false,
             };
-            if outcome != Outcome::Delivered {
-                // Outcome's Display omits request URLs and untrusted collector text.
-                tracing::warn!(target: crate::DIAGNOSTICS,
-                    signal = SIGNALS[endpoint].directory_name(), outcome = %outcome,
-                    kept_on_disk = kept, "Collector export did not complete cleanly"
-                );
-            }
             let collector = match verdict {
                 Verdict::Taken | Verdict::Refused => Collector::Answered,
                 Verdict::Unanswered | Verdict::Down => Collector::Down(retry_at),
                 // Not retried and not spooled, per the delivery rules.
                 Verdict::Failed => Collector::Unknown,
             };
-            Report::new(endpoint, collector)
+            Report {
+                attempt: Some(Attempt {
+                    outcome,
+                    kept_on_disk: kept,
+                    kind: AttemptKind::Export,
+                }),
+                ..Report::new(endpoint, collector)
+            }
         });
         true
     }
@@ -506,7 +573,7 @@ impl Disk {
         for (signal, endpoint) in self.endpoints.iter_mut().enumerate() {
             if !self.spool.has_data(signal) {
                 endpoint.probe = None;
-                endpoint.replay_limit = REPLAY_BYTES;
+                endpoint.replay_limit = self.max_replay;
             }
         }
     }
@@ -531,12 +598,6 @@ async fn replay(
     let verdict = outcome.verdict();
     let split = chunk.records > 1 && matches!(verdict, Verdict::Refused | Verdict::Unanswered);
     let settled = !split && matches!(verdict, Verdict::Taken | Verdict::Refused);
-    if outcome != Outcome::Delivered {
-        tracing::warn!(target: crate::DIAGNOSTICS,
-            signal = SIGNALS[signal].directory_name(), outcome = %outcome,
-            retrying_smaller = split, kept_on_disk = !settled, "Collector replay did not complete cleanly"
-        );
-    }
     if settled {
         spool.consume(chunk).await;
     }
@@ -549,6 +610,13 @@ async fn replay(
         signal,
         collector,
         replay_limit: split.then_some(len / 2),
+        attempt: Some(Attempt {
+            outcome,
+            kept_on_disk: !settled,
+            kind: AttemptKind::Replay {
+                retrying_smaller: split,
+            },
+        }),
     }
 }
 

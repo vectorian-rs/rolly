@@ -29,7 +29,7 @@ pub(crate) const DIAGNOSTICS: &str = rolly::constants::EXPORTER_DIAGNOSTICS_TARG
 // Re-export the public API from the exporter module
 pub use exporter::Exporter as TokioExporter;
 pub use exporter::ExporterConfig;
-pub use exporter::{HttpClientError, StartError};
+pub use exporter::{EndpointStats, ExporterStats, HttpClientError, StartError};
 pub use guard::TelemetryGuard;
 #[cfg(feature = "tracing")]
 pub use init::{init, InitError};

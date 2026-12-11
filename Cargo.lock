@@ -1541,6 +1541,7 @@ dependencies = [
  "opentelemetry-proto",
  "prost",
  "rolly",
+ "stats_alloc",
  "tracing",
  "tracing-log",
  "tracing-subscriber",

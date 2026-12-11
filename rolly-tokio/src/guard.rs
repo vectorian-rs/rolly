@@ -39,6 +39,12 @@ impl TelemetryGuard {
         }
     }
 
+    /// Health statistics of the exporter, or `None` when no signal is
+    /// exported. See [`crate::TokioExporter::stats`].
+    pub fn exporter_stats(&self) -> Option<crate::ExporterStats> {
+        self.exporter.as_ref().map(TokioExporter::stats)
+    }
+
     #[cfg(test)]
     pub(super) fn metrics_flush(&self) -> Option<&Arc<MetricsFlushState>> {
         self.metrics_flush.as_ref()

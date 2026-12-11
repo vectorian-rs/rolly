@@ -86,3 +86,13 @@ async fn excessive_export_timeout_is_rejected_before_startup() {
         Err(rolly_tokio::StartError::InvalidConfig(message)) if message.contains("export_timeout")
     ));
 }
+
+#[tokio::test]
+async fn a_zero_request_limit_is_rejected_before_startup() {
+    let mut limits = ExporterLimits::default();
+    limits.max_request_bytes = 0;
+    assert!(matches!(
+        rolly_tokio::TokioExporter::start_with_limits(ExporterConfig::default(), limits).await,
+        Err(rolly_tokio::StartError::InvalidConfig(message)) if message.contains("max_request_bytes")
+    ));
+}
