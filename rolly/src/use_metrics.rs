@@ -132,7 +132,7 @@ fn read_rss_pages() -> Option<u64> {
 /// Poll USE metrics once.
 ///
 /// Reads `/proc/self/stat` and `/proc/self/statm` synchronously, updates
-/// `state`, and emits metric-shaped `tracing::info!` events. The caller
+/// `state`, and records CPU and memory gauges in the global registry. The caller
 /// owns scheduling. Only meaningful on Linux; returns immediately on
 /// other platforms.
 pub fn collect_use_metrics(state: &mut UseMetricsState) {
