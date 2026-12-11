@@ -36,8 +36,20 @@ pub use init::{init, InitError};
 pub use metrics_export::{spawn_metrics_loop, start_metrics, MetricsConfig};
 pub use probe::{EndpointCheck, EndpointError};
 
-// Re-export everything from rolly core, and the tracing layer.
-pub use rolly::*;
+// Application-facing core APIs. Keep crate-to-crate internals out of this facade.
+pub use rolly::{
+    collect_and_encode_metrics, collect_and_encode_registry, collect_use_metrics, counter, gauge,
+    histogram, telemetry_dropped_total, BackpressureStrategy, Compression, Counter, ExporterLimits,
+    Gauge, Histogram, InstrumentOptions, InvalidOtlpEndpoint, LogLevel, MetricsExportConfig,
+    MetricsRegistry, NullSink, OtlpEndpoint, OtlpHeaders, TelemetryConfig, TelemetrySink,
+    UseMetricsState,
+};
+
+/// Disk spool settings for the Tokio exporter.
+pub mod spool {
+    pub use rolly::spool::SpoolConfig;
+}
+
 #[cfg(feature = "tracing")]
 pub use rolly_tracing::{build_layer, LayerConfig};
 
