@@ -466,7 +466,7 @@ impl Worker {
         let endpoint = signal.min(METRICS);
         let disk = self.disk.as_ref().filter(|_| signal != SNAPSHOT);
 
-        let mut pending = crate::spooler::PendingLoss(payloads as u64);
+        let mut pending = crate::loss::PendingLoss(payloads as u64);
         if let Some(disk) = disk.filter(|disk| {
             let probe = disk.endpoints[endpoint].probe;
             probe.is_some_and(|probe| probe.hold_back)

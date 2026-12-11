@@ -18,6 +18,7 @@ use tokio::task::spawn_blocking;
 use tokio::time::timeout;
 
 use crate::exporter::SIGNALS;
+use crate::loss::PendingLoss;
 use crate::sync::lock;
 
 /// Why a batch goes to the spool.
@@ -28,23 +29,6 @@ pub(crate) enum Spill {
     /// Held back from an unavailable endpoint and never sent. Losing it is a
     /// drop.
     HeldBack,
-}
-
-/// Counts payloads if their job is cancelled before ownership is transferred.
-pub(crate) struct PendingLoss(pub(crate) u64);
-
-impl PendingLoss {
-    pub(crate) fn disarm(&mut self) {
-        self.0 = 0;
-    }
-}
-
-impl Drop for PendingLoss {
-    fn drop(&mut self) {
-        if self.0 != 0 {
-            rolly::__private::add_dropped_total(self.0);
-        }
-    }
 }
 
 pub(crate) struct Spooler {

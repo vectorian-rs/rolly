@@ -17,6 +17,7 @@ mod exporter;
 mod guard;
 #[cfg(feature = "tracing")]
 mod init;
+mod loss;
 mod metrics_export;
 mod probe;
 mod spooler;
