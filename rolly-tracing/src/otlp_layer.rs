@@ -67,13 +67,21 @@ fn level_to_severity(level: &tracing::Level) -> SeverityNumber {
 
 /// Configuration for constructing an `OtlpLayer`.
 pub struct OtlpLayerConfig<'a> {
+    /// Destination for encoded log and trace requests.
     pub sink: Arc<dyn rolly::TelemetrySink>,
+    /// Service name exported as `service.name`.
     pub service_name: &'a str,
+    /// Service version exported as `service.version`.
     pub service_version: &'a str,
+    /// Deployment reported as `deployment.environment.name`.
     pub environment: &'a str,
+    /// Additional resource attributes; later values override earlier ones.
     pub resource_attributes: &'a [(String, String)],
+    /// Whether to export sampled spans.
     pub export_traces: bool,
+    /// Whether to export log records.
     pub export_logs: bool,
+    /// Fraction of root traces selected for export.
     pub sampling_rate: f64,
     /// Instrumentation scope name in exported OTLP data. Defaults to `"rolly"`.
     pub scope_name: &'a str,
@@ -99,6 +107,7 @@ pub struct OtlpLayer {
 }
 
 impl OtlpLayer {
+    /// Build the capture layer and register its metric exemplar context source.
     pub fn new(config: OtlpLayerConfig<'_>) -> Self {
         // Metric exemplars read the spans this layer records. The first layer
         // built in a process registers the source; later ones share it.

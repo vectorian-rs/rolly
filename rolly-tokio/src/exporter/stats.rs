@@ -18,8 +18,11 @@ use crate::sync::lock;
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct ExporterStats {
+    /// State and counters for trace uploads.
     pub traces: EndpointStats,
+    /// State and counters for log uploads.
     pub logs: EndpointStats,
+    /// State and counters for metric uploads.
     pub metrics: EndpointStats,
     /// Bytes in uploads in flight, for all signals, charged as in
     /// [`ExporterLimits::max_buffered_bytes`](rolly::ExporterLimits::max_buffered_bytes).

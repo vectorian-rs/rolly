@@ -80,8 +80,11 @@ pub const DEFAULT_MAX_ATTRIBUTE_VALUE_BYTES: usize = 32 * 1024;
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct TelemetryConfig {
+    /// Service name exported as `service.name`.
     pub service_name: String,
+    /// Service version exported as `service.version`.
     pub service_version: String,
+    /// Deployment reported as `deployment.environment.name`.
     pub environment: String,
     /// OTLP/HTTP endpoint for traces. `None` disables trace export.
     pub otlp_traces_endpoint: Option<OtlpEndpoint>,

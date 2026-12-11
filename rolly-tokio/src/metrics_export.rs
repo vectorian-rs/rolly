@@ -69,9 +69,13 @@ impl MetricsFlushState {
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct MetricsConfig {
+    /// Service name exported as `service.name`.
     pub service_name: String,
+    /// Service version exported as `service.version`.
     pub service_version: String,
+    /// Deployment reported as `deployment.environment.name`.
     pub environment: String,
+    /// Additional OTLP resource attributes; later values override earlier ones.
     pub resource_attributes: Vec<(String, String)>,
     /// Defaults to 60 seconds. The first collection waits one full interval.
     pub interval: Duration,

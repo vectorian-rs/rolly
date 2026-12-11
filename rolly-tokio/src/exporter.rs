@@ -44,10 +44,15 @@ const _: () = assert!(
 #[cfg(any(test, feature = "_bench"))]
 #[derive(Debug)]
 pub enum ExportMessage {
+    /// Encoded trace request.
     Traces(Bytes),
+    /// Encoded log request.
     Logs(Bytes),
+    /// Encoded metrics request.
     Metrics(Bytes),
+    /// Flush barrier with acknowledgment channel.
     Flush(oneshot::Sender<()>),
+    /// Shutdown request with acknowledgment channel.
     Shutdown(oneshot::Sender<()>),
 }
 
@@ -65,14 +70,19 @@ pub enum ExportMessage {
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct ExporterConfig {
+    /// Full trace request URL. `None` disables traces.
     pub traces_url: Option<String>,
+    /// Full log request URL. `None` disables logs.
     pub logs_url: Option<String>,
+    /// Full metrics request URL. `None` disables metrics.
     pub metrics_url: Option<String>,
     /// Maximum number of payloads per HTTP batch. Batches are also limited so
     /// uploads in flight stay within half of
     /// [`ExporterLimits::max_buffered_bytes`].
     pub batch_size: usize,
+    /// How often to send a partial batch; must be nonzero.
     pub flush_interval: Duration,
+    /// Maximum concurrent live exports; zero is treated as one.
     pub max_concurrent_exports: usize,
     /// HTTP headers sent with every request, to every endpoint, such as an
     /// API key. Checked by [`OtlpHeaders::validate`] when the exporter

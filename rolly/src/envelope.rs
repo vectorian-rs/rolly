@@ -29,6 +29,7 @@ pub struct Envelope {
 }
 
 impl Envelope {
+    /// Pre-encode the resource and instrumentation scope shared by a stream of requests.
     pub fn new(resource_attrs: &[KeyValue], scope_name: &str, scope_version: &str) -> Self {
         let mut resource = Vec::new();
         encode_message_field_in_place(&mut resource, 1, |buf| {

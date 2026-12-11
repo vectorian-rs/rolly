@@ -9,6 +9,7 @@ const IDENTITY_KEYS: [&str; 3] = [
     DEPLOYMENT_ENVIRONMENT_NAME,
 ];
 
+/// Return the effective service name, version and environment after applying overrides.
 pub fn identity<'a>(defaults: [&'a str; 3], custom: &'a [(String, String)]) -> [&'a str; 3] {
     std::array::from_fn(|i| {
         custom
@@ -19,6 +20,7 @@ pub fn identity<'a>(defaults: [&'a str; 3], custom: &'a [(String, String)]) -> [
     })
 }
 
+/// Build a resource with one value per key, keeping the last configured value.
 pub fn resource_attributes(
     service_name: &str,
     service_version: &str,
