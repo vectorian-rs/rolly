@@ -2,7 +2,7 @@
 
 Follow-up to [readiness #65](https://github.com/vectorian-rs/rolly/issues/65). Passing ordinary workspace CI is not evidence that the benchmark, optional Vector test, or all formal tools have run. Check the dedicated Exporter Models workflow separately for the current TLC profiles; Kani, fuzzing, and registry-model checking remain separate activities. These checks do not replace the remaining release checklist.
 
-## Unsorted-attribute allocation failure: open
+## Unsorted-attribute allocation regression check
 
 Tracked separately in [#72](https://github.com/vectorian-rs/rolly/issues/72). From the workspace root:
 
@@ -12,7 +12,7 @@ cargo bench -p rolly --features _bench --bench allocation_scaling
 
 On `631c4e8`, Rust 1.99.1 (`58cf8f9c3`), Darwin arm64, the optimized `_bench` run reports **1 allocation and 96 bytes per operation** for each warmed-up rolly counter, gauge, and histogram scenario at N = 100, 1,000, and 10,000. All three zero-allocation assertions fail. The inputs are ordered `method, status, region`; the collision-safe attribute comparison copies and sorts unsorted inputs even when the series already exists. This is not first-insert allocation, and stable allocations/op does not mean zero allocations.
 
-The run subsequently exits 101 on a separate SVG output-path panic: Cargo runs the bench relative to `rolly/`, but the renderer writes `docs/illustration/allocation-scaling.svg` as if it were at the workspace root. The earlier allocation failures remain valid. Track both problems in #72; do not hide them by sorting only the benchmark inputs, relaxing the assertions, or regenerating the historical SVG as if the check passed. A blanket zero-allocation hot-path claim is not supported.
+The integrated release candidate instead records **zero allocations and zero bytes** for all nine warmed cases with the original unsorted inputs. First insertions still allocate; the small-attribute fast path is bounded to 16 attributes. SVG output is opt-in (`ROLLY_BENCH_SVG=/absolute/path/to/output.svg`), so the check runs independently of Cargo’s working directory and preserves the historical chart.
 
 ## Vector: optional three-signal smoke check
 
