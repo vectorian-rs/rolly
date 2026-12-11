@@ -40,6 +40,10 @@ serde_json = "1"
 stats_alloc = "0.1"
 toml = "0.8"
 
+[[test]]
+name = "wire_compat"
+required-features = ["_bench"]
+
 [[bench]]
 name = "proto_encoding"
 harness = false

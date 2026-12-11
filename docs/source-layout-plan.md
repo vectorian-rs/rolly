@@ -4,6 +4,13 @@
 - `rolly-tracing/src/subscriber.rs` composes layers. `otlp_layer.rs` tracks spans and events; `otlp_layer/fields.rs` translates their fields.
 - `rolly-tokio/src/init.rs` installs the subscriber, `guard.rs` coordinates shutdown, and `metrics_export.rs` schedules collection. `exporter.rs` defines the handle, configuration and startup errors. See `exporter/shared.rs` for admission state, `exporter/worker.rs` for scheduling and replay, and `delivery.rs` for HTTP outcomes.
 
+## Core encoding and tests
+
+- `rolly/src/otlp_common.rs` owns OTLP attribute values, resource encoding and instrumentation scope encoding. `otlp_trace.rs`, `otlp_log.rs` and `otlp_metrics.rs` encode their respective signals; `envelope.rs` wraps and merges requests.
+- `rolly/src/metrics/test_*.rs` groups unit tests by behavior: registration, instrument updates, cardinality, series identity and exemplars. Run them with `cargo test -p rolly --lib metrics::`.
+- `rolly/tests/wire_compat/` is one integration target with trace, log and metric suites. Run the independent prost decoder checks with `cargo test -p rolly --features _bench --test wire_compat`.
+- For Kani harnesses and property-test source paths and commands, see the [verification guide](../rolly/verification/README.md).
+
 ## Conventions
 
 Start at `src/feature.rs`; put its private submodules in `src/feature/`. Unit tests that need private access live in `feature/tests.rs` or in focused `feature/test_*.rs` files. Keep crate-level `tests/` for public-API and integration coverage, and timing workloads in `benches/`. Avoid `mod.rs` under `src/`.
