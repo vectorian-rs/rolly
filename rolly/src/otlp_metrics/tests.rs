@@ -19,7 +19,7 @@ fn encode_counter_metric_is_nonempty() {
 
     let bytes = encode_export_metrics_request(
         &[KeyValue {
-            key: "service.name".to_string(),
+            key: "service.name".into(),
             value: crate::otlp_trace::AnyValue::String("test-svc".to_string()),
         }],
         "rolly",
@@ -55,7 +55,7 @@ fn encode_gauge_metric_is_nonempty() {
 
     let bytes = encode_export_metrics_request(
         &[KeyValue {
-            key: "service.name".to_string(),
+            key: "service.name".into(),
             value: crate::otlp_trace::AnyValue::String("test-svc".to_string()),
         }],
         "rolly",
@@ -182,7 +182,7 @@ fn encode_histogram_metric_is_nonempty() {
         description: "Request duration histogram".to_string(),
         unit: String::new(),
         boundaries: vec![10.0, 50.0, 100.0],
-        data_points: vec![crate::metrics::HistogramDataPoint {
+        data_points: vec![HistogramDataPoint {
             attrs: Arc::new(vec![("method".to_string(), "GET".to_string())]),
             bucket_counts: vec![5, 10, 3, 2],
             sum: 1234.5,
@@ -195,7 +195,7 @@ fn encode_histogram_metric_is_nonempty() {
 
     let bytes = encode_export_metrics_request(
         &[KeyValue {
-            key: "service.name".to_string(),
+            key: "service.name".into(),
             value: crate::otlp_trace::AnyValue::String("test-svc".to_string()),
         }],
         "rolly",
@@ -220,7 +220,7 @@ fn encode_histogram_has_cumulative_temporality() {
         description: String::new(),
         unit: String::new(),
         boundaries: vec![10.0],
-        data_points: vec![crate::metrics::HistogramDataPoint {
+        data_points: vec![HistogramDataPoint {
             attrs: Arc::new(vec![]),
             bucket_counts: vec![1, 0],
             sum: 5.0,
@@ -247,7 +247,7 @@ fn encode_histogram_bucket_counts_present() {
         description: String::new(),
         unit: String::new(),
         boundaries: vec![10.0],
-        data_points: vec![crate::metrics::HistogramDataPoint {
+        data_points: vec![HistogramDataPoint {
             attrs: Arc::new(vec![]),
             bucket_counts: vec![3, 7],
             sum: 100.0,
@@ -274,7 +274,7 @@ fn encode_histogram_attributes_present() {
         description: String::new(),
         unit: String::new(),
         boundaries: vec![10.0],
-        data_points: vec![crate::metrics::HistogramDataPoint {
+        data_points: vec![HistogramDataPoint {
             attrs: Arc::new(vec![("method".to_string(), "GET".to_string())]),
             bucket_counts: vec![1, 0],
             sum: 5.0,
@@ -311,7 +311,7 @@ fn encode_mixed_counter_gauge_histogram() {
             description: String::new(),
             unit: String::new(),
             boundaries: vec![10.0],
-            data_points: vec![crate::metrics::HistogramDataPoint {
+            data_points: vec![HistogramDataPoint {
                 attrs: Arc::new(vec![]),
                 bucket_counts: vec![1, 1],
                 sum: 15.0,
@@ -351,11 +351,11 @@ fn encode_attributes_in_data_point() {
 
 #[test]
 fn encode_counter_with_exemplar() {
-    let exemplar = Some(crate::metrics::Exemplar {
+    let exemplar = Some(Exemplar {
         trace_id: [0x01; 16],
         span_id: [0x02; 8],
         time_unix_nano: 5_000_000_000,
-        value: crate::metrics::ExemplarValue::Int(42),
+        value: ExemplarValue::Int(42),
     });
     let snapshots = vec![MetricSnapshot::Counter {
         name: "c".to_string(),
@@ -374,18 +374,18 @@ fn encode_counter_with_exemplar() {
 
 #[test]
 fn encode_histogram_with_exemplar() {
-    let exemplar = Some(crate::metrics::Exemplar {
+    let exemplar = Some(Exemplar {
         trace_id: [0xAA; 16],
         span_id: [0xBB; 8],
         time_unix_nano: 9_000_000_000,
-        value: crate::metrics::ExemplarValue::Double(42.5),
+        value: ExemplarValue::Double(42.5),
     });
     let snapshots = vec![MetricSnapshot::Histogram {
         name: "h".to_string(),
         description: String::new(),
         unit: String::new(),
         boundaries: vec![10.0],
-        data_points: vec![crate::metrics::HistogramDataPoint {
+        data_points: vec![HistogramDataPoint {
             attrs: Arc::new(vec![]),
             bucket_counts: vec![1, 0],
             sum: 42.5,

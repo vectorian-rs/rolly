@@ -11,6 +11,7 @@ pub(super) fn test_config(traces_url: Option<String>, logs_url: Option<String>) 
         flush_interval: Duration::from_secs(60),
         max_concurrent_exports: 4,
         backpressure_strategy: BackpressureStrategy::Drop,
+        ..ExporterConfig::default()
     }
 }
 
@@ -19,9 +20,15 @@ pub(super) fn test_config(traces_url: Option<String>, logs_url: Option<String>) 
 /// the test body: it has the real stderr and the global drop counter to
 /// itself.
 pub(super) fn in_child_process(module: &str, test: &str) -> bool {
+    child_stderr(module, test).is_none()
+}
+
+/// Like [`in_child_process`], but returns `None` inside the child and the
+/// child's stderr in the parent, for tests that check what was printed.
+pub(super) fn child_stderr(module: &str, test: &str) -> Option<String> {
     const CHILD: &str = "ROLLY_TOKIO_TEST_CHILD";
     if std::env::var_os(CHILD).is_some() {
-        return true;
+        return None;
     }
     // libtest names omit the crate prefix returned by `module_path!()`.
     let (_, module) = module
@@ -33,12 +40,9 @@ pub(super) fn in_child_process(module: &str, test: &str) -> bool {
         .output()
         .unwrap();
     let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(
-        output.status.success(),
-        "{stdout}{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert!(output.status.success(), "{stdout}{stderr}");
     // `--exact` with a stale name runs nothing and still succeeds.
     assert!(stdout.contains("1 passed"), "no test named {test} ran");
-    false
+    Some(stderr)
 }

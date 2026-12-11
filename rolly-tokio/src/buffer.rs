@@ -25,6 +25,8 @@ pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 pub(crate) struct Buffer {
     limit: usize,
     batch_size: usize,
+    /// Largest request body a batch may form.
+    max_request: usize,
     state: Mutex<State>,
 }
 
@@ -43,7 +45,7 @@ struct Entry {
     data: Bytes,
 }
 
-/// Payloads taken for one upload, concatenated into one request body.
+/// Payloads taken for one upload, joined into one request body.
 pub(crate) struct Batch {
     pub(crate) body: Bytes,
     /// Payloads in `body`.
@@ -66,31 +68,55 @@ impl Drop for Reservation {
 }
 
 fn cost(data: &[u8]) -> usize {
-    data.len() + PAYLOAD_OVERHEAD
+    charge(data.len())
+}
+
+fn charge(len: usize) -> usize {
+    len + PAYLOAD_OVERHEAD
+}
+
+/// Why a payload was not queued.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Rejected {
+    /// Larger than a request may be.
+    OverRequestLimit,
+    /// Larger than uploads in flight may use: half the budget.
+    OverBudget,
+    /// The buffer no longer accepts payloads.
+    Closed,
 }
 
 impl Buffer {
-    pub(crate) fn new(limit: usize, batch_size: usize) -> Self {
+    pub(crate) fn new(limit: usize, batch_size: usize, max_request: usize) -> Self {
         Self {
             limit,
             batch_size,
+            max_request,
             state: Mutex::default(),
         }
     }
 
-    /// Queue a payload and return how many payloads were dropped to make room,
-    /// including this one if it can never fit. `wake` is notified when the
-    /// signal has a full batch.
-    pub(crate) fn push(&self, signal: usize, data: Vec<u8>, wake: &Notify) -> u64 {
-        if cost(&data) > self.limit / 2 {
-            return 1;
+    /// Queue a payload and return how many older payloads were dropped to
+    /// make room. `wake` is notified when the signal has a full batch.
+    pub(crate) fn push(
+        &self,
+        signal: usize,
+        data: Vec<u8>,
+        wake: &Notify,
+    ) -> Result<u64, Rejected> {
+        if data.len() > self.max_request {
+            return Err(Rejected::OverRequestLimit);
+        }
+        if charge(data.len()) > self.limit / 2 {
+            return Err(Rejected::OverBudget);
         }
         let data = Bytes::from(data.into_boxed_slice());
         let mut dropped = Vec::new();
         let mut state = lock(&self.state);
         if state.closed {
-            return 1;
+            return Err(Rejected::Closed);
         }
+        let was_full = self.full_batch(&state, signal);
         let seq = state.next_seq;
         state.next_seq += 1;
         state.queued[signal] += cost(&data);
@@ -107,17 +133,18 @@ impl Buffer {
             state.queued[largest] -= cost(&oldest.data);
             dropped.push(oldest.data);
         }
-        let full_batch = state.queues[signal].len() == self.batch_size;
+        let full_batch = !was_full && self.full_batch(&state, signal);
         drop(state);
         if full_batch {
             wake.notify_one();
         }
         // Evicted payloads are freed here, outside the lock.
-        dropped.len() as u64
+        Ok(dropped.len() as u64)
     }
 
-    /// Take the next batch for a signal, limited to `batch_size` payloads and
-    /// to what keeps uploads in flight within half the budget. Without
+    /// Take the next batch for a signal, limited to `batch_size` payloads, to
+    /// a body of at most `max_request` bytes, and to what keeps uploads in
+    /// flight within half the budget. Without
     /// `partial`, wait for a full batch. With a barrier, take only payloads
     /// queued before it.
     pub(crate) fn take(
@@ -128,8 +155,9 @@ impl Buffer {
     ) -> Option<Batch> {
         let mut payloads = Vec::new();
         let mut batch_cost = 0;
+        let mut body_len = 0;
         let mut state = lock(&self.state);
-        if !partial && state.queues[signal].len() < self.batch_size {
+        if !partial && !self.full_batch(&state, signal) {
             return None;
         }
         let room = (self.limit / 2).saturating_sub(state.in_flight);
@@ -137,13 +165,16 @@ impl Buffer {
             let Some(front) = state.queues[signal].front() else {
                 break;
             };
+            // `push` keeps every payload within `max_request` on its own.
             if barrier.is_some_and(|barrier| front.seq >= barrier)
                 || batch_cost + cost(&front.data) > room
+                || body_len + front.data.len() > self.max_request
             {
                 break;
             }
             let entry = state.queues[signal].pop_front().unwrap();
             batch_cost += cost(&entry.data);
+            body_len += entry.data.len();
             payloads.push(entry.data);
         }
         if payloads.is_empty() {
@@ -159,10 +190,11 @@ impl Buffer {
             cost: batch_cost,
         };
         let count = payloads.len();
-        // A single payload is sent as is; a batch is copied into one body.
+        // A single payload is sent as is; a batch is joined into one body
+        // that combines adjacent matching resources and scopes.
         let body = match <[Bytes; 1]>::try_from(payloads) {
             Ok([body]) => body,
-            Err(payloads) => Bytes::from(payloads.concat()),
+            Err(payloads) => Bytes::from(rolly::__private::merge_requests(&payloads)),
         };
         Some(Batch {
             body,
@@ -170,6 +202,15 @@ impl Buffer {
             remaining,
             reservation,
         })
+    }
+
+    /// Whether `signal` has a batch worth sending now: `batch_size`
+    /// payloads, or a request's worth of bytes.
+    fn full_batch(&self, state: &State, signal: usize) -> bool {
+        let payloads = state.queues[signal].len();
+        // Queued bytes are charged with a fixed overhead per payload.
+        let body = state.queued[signal] - payloads * PAYLOAD_OVERHEAD;
+        payloads >= self.batch_size || body >= self.max_request
     }
 
     pub(crate) fn queued_len(&self, signal: usize) -> usize {
@@ -181,11 +222,17 @@ impl Buffer {
         lock(&self.state).next_seq
     }
 
+    /// Charged bytes queued per signal, and in flight.
+    pub(crate) fn usage_by_signal(&self) -> ([usize; 3], usize) {
+        let state = lock(&self.state);
+        (state.queued, state.in_flight)
+    }
+
     /// Charged bytes queued and in flight.
     #[cfg(test)]
     pub(crate) fn usage(&self) -> (usize, usize) {
-        let state = lock(&self.state);
-        (state.queued.iter().sum(), state.in_flight)
+        let (queued, in_flight) = self.usage_by_signal();
+        (queued.iter().sum(), in_flight)
     }
 
     /// Reject new payloads. Returns a barrier past everything still queued.

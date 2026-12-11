@@ -86,7 +86,7 @@ fn bench_subscriber() -> (
 
 /// A fixed trace ID for deterministic benchmarks.
 fn trace_id_hex() -> String {
-    let tid = generate_trace_id(Some("bench-request-id-001"));
+    let tid = generate_trace_id(Some("bench-request-id-001")).unwrap();
     hex_encode(&tid)
 }
 
@@ -692,7 +692,7 @@ fn metric_recording_under_load(c: &mut Criterion) {
 
     group.bench_function("collect_100_series", |b| {
         b.iter(|| {
-            black_box(metrics.registry.collect());
+            black_box(collect_metrics(&metrics.registry));
         });
     });
 

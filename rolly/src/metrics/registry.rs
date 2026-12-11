@@ -4,7 +4,8 @@ use std::collections::HashMap;
 use std::sync::{OnceLock, RwLock};
 
 use super::instruments::InstrumentMeta;
-use super::{read_lock, write_lock, Counter, Gauge, Histogram, MetricSnapshot};
+use super::snapshot::MetricSnapshot;
+use super::{read_lock, write_lock, Counter, Gauge, Histogram, InstrumentOptions};
 
 const DEFAULT_MAX_CARDINALITY: usize = 2000;
 
@@ -78,7 +79,7 @@ impl MetricsRegistry {
             histograms: RwLock::new(HashMap::new()),
             default_max_cardinality: max_cardinality,
             capture_exemplars,
-            start_time_unix_nano: crate::otlp_layer::now_nanos(),
+            start_time_unix_nano: crate::trace_id::now_nanos(),
         }
     }
 
@@ -106,17 +107,16 @@ impl MetricsRegistry {
         };
 
         if conflict {
-            tracing::warn!(
-                metric = name,
-                requested = kind.as_str(),
-                "metric name already registered as a different instrument type"
+            eprintln!(
+                "rolly: metric {name:?}: already registered as a different instrument type than {}",
+                kind.as_str()
             );
         }
     }
 
     /// Get or create a counter by name.
     pub fn counter(&self, name: &str, description: &str) -> Counter {
-        self.counter_with_max_cardinality(name, description, self.default_max_cardinality)
+        self.counter_with_options(name, description, InstrumentOptions::default())
     }
 
     /// Get or create a counter by name with a per-metric cardinality limit.
@@ -126,21 +126,33 @@ impl MetricsRegistry {
         description: &str,
         max_cardinality: usize,
     ) -> Counter {
-        self.register_counter(name, description, "", max_cardinality)
+        self.counter_with_options(
+            name,
+            description,
+            InstrumentOptions::default().with_max_cardinality(max_cardinality),
+        )
     }
 
     /// Get or create a counter with an OTLP unit (for example `s` for seconds).
     pub fn counter_with_unit(&self, name: &str, description: &str, unit: &str) -> Counter {
-        self.register_counter(name, description, unit, self.default_max_cardinality)
+        self.counter_with_options(
+            name,
+            description,
+            InstrumentOptions::default().with_unit(unit),
+        )
     }
 
-    fn register_counter(
+    /// Get or create a counter with custom unit and cardinality options.
+    pub fn counter_with_options(
         &self,
         name: &str,
         description: &str,
-        unit: &str,
-        max_cardinality: usize,
+        options: InstrumentOptions<'_>,
     ) -> Counter {
+        let unit = options.unit;
+        let max_cardinality = options
+            .max_cardinality
+            .unwrap_or(self.default_max_cardinality);
         self.get_or_register(
             &self.counters,
             MetricKind::Counter,
@@ -152,7 +164,7 @@ impl MetricsRegistry {
 
     /// Get or create a gauge by name.
     pub fn gauge(&self, name: &str, description: &str) -> Gauge {
-        self.gauge_with_max_cardinality(name, description, self.default_max_cardinality)
+        self.gauge_with_options(name, description, InstrumentOptions::default())
     }
 
     /// Get or create a gauge by name with a per-metric cardinality limit.
@@ -162,21 +174,33 @@ impl MetricsRegistry {
         description: &str,
         max_cardinality: usize,
     ) -> Gauge {
-        self.register_gauge(name, description, "", max_cardinality)
+        self.gauge_with_options(
+            name,
+            description,
+            InstrumentOptions::default().with_max_cardinality(max_cardinality),
+        )
     }
 
     /// Get or create a gauge with an OTLP unit (for example `s` for seconds).
     pub fn gauge_with_unit(&self, name: &str, description: &str, unit: &str) -> Gauge {
-        self.register_gauge(name, description, unit, self.default_max_cardinality)
+        self.gauge_with_options(
+            name,
+            description,
+            InstrumentOptions::default().with_unit(unit),
+        )
     }
 
-    fn register_gauge(
+    /// Get or create a gauge with custom unit and cardinality options.
+    pub fn gauge_with_options(
         &self,
         name: &str,
         description: &str,
-        unit: &str,
-        max_cardinality: usize,
+        options: InstrumentOptions<'_>,
     ) -> Gauge {
+        let unit = options.unit;
+        let max_cardinality = options
+            .max_cardinality
+            .unwrap_or(self.default_max_cardinality);
         self.get_or_register(
             &self.gauges,
             MetricKind::Gauge,
@@ -189,12 +213,7 @@ impl MetricsRegistry {
     /// Get or create a histogram by name.
     /// Boundaries are sorted and deduplicated at creation time.
     pub fn histogram(&self, name: &str, description: &str, boundaries: &[f64]) -> Histogram {
-        self.histogram_with_max_cardinality(
-            name,
-            description,
-            boundaries,
-            self.default_max_cardinality,
-        )
+        self.histogram_with_options(name, description, boundaries, InstrumentOptions::default())
     }
 
     /// Get or create a histogram by name with a per-metric cardinality limit.
@@ -206,7 +225,12 @@ impl MetricsRegistry {
         boundaries: &[f64],
         max_cardinality: usize,
     ) -> Histogram {
-        self.register_histogram(name, description, "", boundaries, max_cardinality)
+        self.histogram_with_options(
+            name,
+            description,
+            boundaries,
+            InstrumentOptions::default().with_max_cardinality(max_cardinality),
+        )
     }
 
     /// Get or create a histogram with an OTLP unit (for example `s` for seconds).
@@ -217,23 +241,27 @@ impl MetricsRegistry {
         unit: &str,
         boundaries: &[f64],
     ) -> Histogram {
-        self.register_histogram(
+        self.histogram_with_options(
             name,
             description,
-            unit,
             boundaries,
-            self.default_max_cardinality,
+            InstrumentOptions::default().with_unit(unit),
         )
     }
 
-    fn register_histogram(
+    /// Get or create a histogram with custom unit and cardinality options.
+    /// Boundaries are sorted and deduplicated at creation time.
+    pub fn histogram_with_options(
         &self,
         name: &str,
         description: &str,
-        unit: &str,
         boundaries: &[f64],
-        max_cardinality: usize,
+        options: InstrumentOptions<'_>,
     ) -> Histogram {
+        let unit = options.unit;
+        let max_cardinality = options
+            .max_cardinality
+            .unwrap_or(self.default_max_cardinality);
         self.get_or_register(
             &self.histograms,
             MetricKind::Histogram,
@@ -271,12 +299,16 @@ impl MetricsRegistry {
     ) -> I {
         if let Some(existing) = read_lock(instruments).get(name) {
             if let Some(what) = mismatch(existing) {
-                tracing::warn!(
-                    metric = name,
-                    "{} re-registered with different {}; using original",
-                    kind.as_str(),
-                    what
-                );
+                // Lookups are frequent; report the first mismatch only.
+                static WARNED: std::sync::atomic::AtomicBool =
+                    std::sync::atomic::AtomicBool::new(false);
+                if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                    eprintln!(
+                        "rolly: metric {name:?}: {} re-registered with different {what}; \
+                         using the original (further mismatches are not reported)",
+                        kind.as_str()
+                    );
+                }
             }
             return existing.clone();
         }
@@ -306,7 +338,7 @@ impl MetricsRegistry {
 
     /// Snapshot all metrics for encoding. Does not reset counters (cumulative).
     /// Exemplars are consumed (reset to `None`) on each collect — fresh sample each interval.
-    pub fn collect(&self) -> Vec<MetricSnapshot> {
+    pub(crate) fn collect(&self) -> Vec<MetricSnapshot> {
         let mut snapshots = Vec::new();
 
         {

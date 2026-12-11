@@ -6,6 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 description = "Tokio-based transport for rolly observability. Exporter, init helpers, and TelemetryGuard."
+readme = "../README.md"
 keywords = ["observability", "tracing", "otlp", "telemetry", "tokio"]
 categories = ["development-tools::debugging", "development-tools::profiling"]
 
@@ -13,25 +14,36 @@ categories = ["development-tools::debugging", "development-tools::profiling"]
 workspace = true
 
 [features]
-default = []
-_bench = ["rolly/_bench"]
+default = ["tracing"]
+# `init` and the `rolly-tracing` layer re-exported as `build_layer`.
+# Transport diagnostics and HTTP suppression work even without this integration.
+tracing = ["dep:rolly-tracing", "dep:tracing-subscriber"]
+_bench = ["rolly/_bench", "rolly-tracing?/_bench"]
 
 [dependencies]
 rolly.workspace = true
 bytes = "1"
+# Gzip request bodies; the pure-Rust miniz_oxide backend.
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 httpdate = "1"
 # Already used by reqwest; named directly to recognise a clean disconnect.
 hyper = { version = "1", default-features = false }
 rand = "0.9"
 reqwest = { version = "0.12.28", default-features = false, features = ["rustls-tls"] }
-tokio = { version = "1.41", features = ["sync", "time", "rt", "rt-multi-thread", "macros"] }
+tokio = { version = "1.41", features = ["sync", "time", "rt", "rt-multi-thread", "macros", "net"] }
+rolly-tracing = { workspace = true, optional = true }
 tracing = "0.1"
-tracing-subscriber.workspace = true
+tracing-subscriber = { workspace = true, optional = true }
 
 [dev-dependencies]
 rolly = { workspace = true, features = ["_bench"] }
+# The README's CLI example uses the layer crate directly.
+rolly-tracing.workspace = true
+tracing-subscriber.workspace = true
 criterion = { version = "0.5", features = ["html_reports", "async_tokio"] }
 inferno = { version = "0.12", default-features = false, features = ["multithreaded"] }
+# Emits `log` records like the exporter's HTTP crates do.
+log = "0.4"
 opentelemetry.workspace = true
 opentelemetry_sdk.workspace = true
 serde_json = "1"
@@ -40,6 +52,11 @@ opentelemetry-proto = { workspace = true, features = ["metrics"] }
 prost = "0.14"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "io-util"] }
 toml = "0.8"
+
+# Public API only: runs without the `_bench` feature.
+[[bench]]
+name = "production_path"
+harness = false
 
 [[bench]]
 name = "exporter_throughput"

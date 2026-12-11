@@ -5,16 +5,52 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [1.0.0]
 
 ### Added
+- `rolly-tracing`, a new crate with `build_layer` and `LayerConfig`. The core is logging-independent; the Tokio transport still uses `tracing` for diagnostics and HTTP suppression.
+- `rolly::metrics::set_trace_context_source` tells metric exemplars how to find the current trace context. `rolly-tracing` sets it when it builds its layer.
+- `rolly-tokio` has a default `tracing` feature for `init` and the re-exported layer. Disabling it leaves the exporter, standalone metrics, and transport diagnostics available.
+- `rolly_tokio::init(config).await` is the one way to set up telemetry: it checks every configured endpoint, starts the exporter and installs the global subscriber, and returns `Result<TelemetryGuard, InitError>`. Each endpoint must accept a connection (directly or through a proxy), complete TLS for `https`, and answer an empty OTLP export with HTTP 200, as every export must, sent with the configured headers and compression. Connection failures, timeouts and HTTP 429, 502, 503 and 504 are retried until `ExporterLimits::startup_timeout` (default 10 seconds); TLS failures and other statuses fail at once. A collector endpoint whose path is `/` is reported with a warning once the subscriber is installed. `StartError::Unreachable` holds an `EndpointError` that names the signal and the failed `EndpointCheck`, never the URL.
+- The Tokio exporter emits one diagnostic when a signal's endpoint goes down (no connection, no answer, or HTTP 429, 502, 503 or 504) and one when it accepts an export again, with the outage length. Works with or without the disk spool.
+- `TelemetryConfig::limits` sets the startup timeout, memory budgets, export and shutdown deadlines, and disk spool for `init`.
+- `rolly-tokio/examples/config_from_env.rs` and a README section show how to build a `TelemetryConfig` from the standard `OTEL_*` variables in application code.
+- `InstrumentOptions` and the registry's `counter_with_options`, `gauge_with_options`, and `histogram_with_options` methods support setting the OTLP unit and cardinality limit together.
 - Tokio standalone metrics export from an app-owned registry, with a 60-second default interval, OTLP instrument units, and opt-in exemplars.
-- `try_init_global_with_limits` sets exporter memory budgets and the export deadline when installing the global subscriber.
 - Opt-in disk spool for the Tokio exporter (`ExporterLimits::disk`). Batches the collector could not take are kept on disk (default 64 MiB and 24 hours, oldest dropped first) and replayed oldest first once it answers. Each signal's endpoint is tracked on its own: while one is unavailable, new batches of that signal go to disk untried and the endpoint is probed with a 1–30 second backoff that honors `Retry-After`. Spooled data is deleted only once the collector takes it or refuses it as invalid; if it refuses a merged replay as invalid or too large, or does not answer it in time, the request size is halved until it fits, down to single batches. Other replay failures, such as authentication or server errors, keep the data and back off the replay without holding back new batches. Cumulative metric snapshots are never spooled, and the standalone metrics exporter ignores `disk`. Each dropped payload is counted once, except that a replayed batch the spool deletes to make room while its replay is in flight counts as dropped even if that replay delivers it. Disk operations run one at a time, each bounded by the export deadline from when it starts. Symlinked spool paths and ancestors are refused. On Unix, spool files are owner-only; a spool directory others can write to, or a signal directory or lock file others can access, is refused, and an unsafe segment file, or one whose sequence number is taken, is skipped with a warning.
-- `rolly::spool`: a size- and age-bounded on-disk segment store for the runtime crates.
+- `rolly::spool`: a size- and age-bounded on-disk segment store for the runtime crates. The low-level API uses `Signal::{Traces, Logs, Metrics}` instead of numeric indexes for `append`, `read`, `has_data`, and `Chunk::signal`. `SpoolConfig` and the disk format are unchanged.
 - `rolly::add_dropped_total` adds to the drop counter in one step.
+- OTLP request headers, for backends that authenticate with one: `rolly::OtlpHeaders`, set with `TelemetryConfig::otlp_headers`, `ExporterConfig::headers` and `MetricsConfig::headers`. `OtlpHeaders::validate` checks them when the exporter starts; they are marked sensitive in the HTTP client, and their values are left out of every log line and of `Debug` output.
+- Gzip request compression: `rolly::Compression`, set with `TelemetryConfig::otlp_compression`, `ExporterConfig::compression` or `MetricsConfig::compression`. Each request is compressed once, at the fastest gzip level, on Tokio's blocking pool and within its export deadline, and retries resend the same bytes. If compression uses up the deadline, nothing is sent, the batch is reported as failed, and the collector is not treated as unavailable. Spooled data is stored uncompressed. Off by default.
+
+- `TokioExporter::stats()` and `TelemetryGuard::exporter_stats()` return `ExporterStats`: per endpoint whether it is configured, queued bytes, requests accepted and failed (including replays and snapshots) and how long it has looked down; plus bytes in flight and the drop counter.
+- `ExporterLimits::max_request_bytes` (default 4 MiB, before compression) bounds every request body. Batches stop before it and are sent as soon as a request's worth is queued; disk replays merge at most that much (a single batch spooled under a larger limit is replayed whole); a payload or snapshot larger than it is dropped, counted and warned about once.
+- `max_attribute_value_bytes` on `TelemetryConfig` and `LayerConfig` (default 32 KiB) cuts string attribute values, log bodies, span event names and status messages at a character boundary.
+- `production_path` benchmark: one instrumented request through `build_layer`, the Tokio exporter and HTTP to a local collector, with no rolly, metrics only, 1% sampled tracing and full tracing.
 
 ### Changed
+- Stderr `RUST_LOG` filtering now uses target prefixes and levels instead of `EnvFilter`. Bracketed span and field directives are no longer supported and cause the filter to fall back to `info`, with a warning on stderr. OTLP export is unchanged.
+- Disk spool expiry and per-signal lookups no longer scan the entire backlog. Deduplication of wide resource attributes and updates on wide spans no longer scan a growing attribute list for every key. See the [scaling benchmarks](docs/benchmarks/quadratic-followups.md).
+- Spans whose trace is not exported (sampled out, or with trace export off) keep only their trace context: no attribute copies, timing or event storage. In the `production_path` benchmark a request costs 41% less with metrics only and 35% less with 1% sampling; exported spans move their data out at close instead of copying it (13% less with full tracing).
+- The tracing layer encodes its resource and scope once instead of for every span and log record, and the Tokio exporter joins a live batch's payloads so adjacent items sharing a resource and scope need only one wrapper, without changing item order. Payloads from other `TelemetrySink` users that are not shaped like rolly's are still sent as they are, and disk replays still join spooled batches as stored, so a replayed request repeats the resource once per spooled batch.
+- The tracing layer no longer copies strings `tracing` provides as `&'static str`: attribute keys, span names, event names and severity text.
+- The tracing layer encodes each payload into a reusable per-thread buffer and copies out exactly the bytes written (a thread keeps at most 16 KiB between payloads), sizes attribute lists from the callsite's field count, and moves an event's fields from its log record to its span event instead of cloning them. Metric exemplars read the current trace context without cloning the current span. In the `production_path` benchmark, together with the two entries above, a fully traced request costs 36% less (6.3 µs to 4.0 µs) with 62% fewer allocations (100 to 38) and 45% fewer request bytes; with metrics only it costs 6% less.
+- String values longer than 32 KiB are now cut; raise `max_attribute_value_bytes` to keep longer ones.
+- Failed exports and replays are warned about at once, then at most once a minute per endpoint, with `not_reported` counting the failures between; failures still held back when the endpoint recovers are counted in its recovery event (`failures_not_reported`), or in one warning at shutdown. Before, an outage without a disk spool printed one warning per batch. All exporter diagnostics, including the oversized-snapshot warning, are now emitted by the worker.
+- **Breaking:** The `tracing` layer moved from `rolly` to `rolly-tracing`. `rolly` no longer depends on `tracing` or `tracing-subscriber`. Use `rolly_tracing::{build_layer, LayerConfig}`; `rolly-tokio` still re-exports them, so `rolly_tokio::build_layer` is unchanged.
+- **Breaking:** Metric registry warnings (an instrument registered as another type, options that differ from the first registration, a cardinality limit reached) go to stderr instead of being emitted as `tracing::warn!` events. A differing-options warning is printed once per process.
+- **Breaking:** OTLP log records now default to `INFO`; set `otlp_log_level = LogLevel::Trace` to include application `DEBUG` and `TRACE` records again, or `LogLevel::Off` to disable log records. This does not change trace sampling, span events or stderr filtering.
+- **Breaking:** `init_global_once` and `try_init_global` are removed; use `init(config).await`. It returns an error instead of panicking, including when a global subscriber is already set.
+- **Breaking:** `TokioExporter::start`, `TokioExporter::start_with_limits` and `start_metrics` are `async` and check their endpoints the same way before starting. A collector that is down at startup is now an error.
+- **Breaking:** `ExporterLimits` moved to `rolly` (still available as `rolly_tokio::ExporterLimits`) and gained `startup_timeout`.
+- **Breaking:** `TelemetryConfig`, `LayerConfig`, `MetricsConfig`, `MetricsExportConfig`, `ExporterConfig`, `ExporterLimits`, and `SpoolConfig` can no longer be constructed with struct literals outside their defining crate (including literals using `..Default::default()`). Start with `Default`, or use `SpoolConfig::new(dir)` and `MetricsExportConfig::new(service_name)`, then assign public fields.
+- **Breaking:** `StartError::HttpClient` now contains rolly's opaque `HttpClientError`; use `Error::source()` for the underlying transport cause. Zero global metrics or USE intervals return `InitError::InvalidConfig` instead of `InitError::Exporter`.
+- **Breaking:** Traces, logs, and metrics emit `deployment.environment.name` instead of `deployment.environment`. Update dashboard and Collector queries or add the legacy key explicitly as a custom resource attribute. Added current HTTP method/status and URL field constants without changing the existing constants.
+- **Breaking:** Global metrics now export every 60 seconds by default, matching standalone metrics. Set `metrics_flush_interval` to 10 seconds to retain the previous cadence. USE polling and upload deadlines are unchanged.
+- **Breaking:** `TelemetryConfig`'s OTLP endpoint fields hold `OtlpEndpoint` values. Use `OtlpEndpoint::try_base(url)` for a base URL or `OtlpEndpoint::try_full(url)` for an exact signal URL. `OtlpEndpoint::url()` and `is_full()` read them back.
+- Resource and metric point attribute keys are unique on the wire; the last value for a repeated key wins. A `service.name`, `service.version` or `deployment.environment.name` in `resource_attributes` now replaces the configured value instead of being sent alongside it, and the startup log shows the value sent. Duplicate metric attribute keys are normalized before series lookup and cardinality accounting.
+- `InitError`, `StartError::HttpClient` and `HttpClientError` no longer repeat their cause in their messages; it is available through `Error::source()`, so error-chain reports print each cause once.
+- `OtlpEndpoint::resolve` puts exactly one `/` between a base URL and the signal path, whether or not the path starts with one.
 - Requires Rust 1.99.1 or newer, declared as the workspace `rust-version`. Development and CI use the pinned 1.99.1 toolchain.
 - `rolly-tokio` requires Tokio 1.41 or newer.
 - Tokio keeps traces, logs and caller-supplied metrics in one byte budget (default 8 MiB; each payload costs its size plus 64 bytes) covering queued payloads and uploads in flight. When full, the oldest queued payloads are dropped and the first drop prints a warning. Uploads in flight use at most half the budget. Built-in cumulative metrics keep one in-flight snapshot and only the newest pending snapshot.
@@ -23,21 +59,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Tokio reads an HTTP 200 as an OTLP acknowledgment: full success, success with a warning, partial rejection, or unconfirmed delivery (malformed, truncated or oversized). None of these are retried, and collector text is never logged.
 - `rolly-tokio` no longer depends on `prost` at runtime. A small private parser decodes the acknowledgment; prost remains a test-only reference.
 - App-owned registries no longer capture exemplars by default. Use `MetricsRegistry::with_exemplars()` to restore capture when a rolly tracing layer is present. The global registry is unchanged.
-- `MetricSnapshot` variants now carry a `unit` string (empty for instruments with no unit).
+- Exported metrics carry their instrument unit (empty for instruments with no unit).
 - **Breaking:** `MetricsExportConfig::start_time` is removed. Cumulative points use the registry's creation time as `start_time_unix_nano`.
+- **Breaking:** `MetricsRegistry::collect` and raw snapshot types are internal. Custom OTLP exporters can use `collect_and_encode_registry`; benchmarks can use `rolly::bench::collect_metrics` with `_bench`. There is no public API for reading individual metric values; tests that need them can decode the encoded request. Tokio's `ExportMessage` is now exposed only through `rolly_tokio::bench` with `_bench`.
 
 ### Fixed
+- Tokio exporter diagnostics now use structured, redacted `tracing` events under `rolly_tokio::diagnostics` instead of writing directly to stderr. The application subscriber controls the output; Rolly never sends these events through its own OTLP exporter.
+- Prevent HTTP transport diagnostics from feeding back into export. Suppress tracing while polling exporter HTTP work and exclude known transport targets from OTLP at every level, including bridged `log` records from detached HTTP tasks.
+- Trace ID and span ID generation returns `Option`; if randomness is unavailable, the tracing layer skips the affected spans rather than panicking. Random IDs now come from a per-thread generator seeded once from the operating system instead of a system call per trace ID. A process that forks after creating spans, without `exec`, produces the same IDs in parent and child on the forking thread.
+- Tokio exporters reject invalid HTTP(S) endpoints at startup without exposing their URLs. Export timeouts above one hour are rejected rather than risking deadline overflow.
+- OTLP logs are exported independently of trace sampling, retaining correlation IDs even when their trace is not exported.
+- `init` no longer doubles the slash when a base endpoint ends in `/`.
 - Metric exemplars are attached only when the nearest rolly span was sampled. An unsampled span no longer gives metrics an exemplar pointing at a trace that is never exported.
 - Two distinct attribute sets whose hashes collide are now kept as separate series in counters, gauges and histograms. Previously the second set's updates were silently dropped. Both sets count against the cardinality limit.
-- A histogram sum that overflows to infinity from finite observations is now left out of the OTLP data point instead of being exported as `±Inf`; count, buckets, min and max are still sent. `HistogramDataPoint::sum` keeps its type and documents this.
+- A histogram sum that overflows to infinity from finite observations is now left out of the OTLP data point instead of being exported as `±Inf`; count, buckets, min and max are still sent.
 - The histogram bucket Kani proof now checks the bucket function production uses, including inclusive upper bounds.
 
 ### Removed
-- `rolly-monoio` is no longer part of the workspace and is not released. Its source is parked in `rnd/rolly-monoio`; the published 0.16 crate stays on crates.io.
+- `rolly-monoio` is no longer part of the workspace and is not released. Its source is removed from the repository; the 0.16 source remains at the `v0.16.0` tag, and the published 0.16 crate stays on crates.io.
 
 ### Fixed
 - A panicking metrics upload no longer stops metrics export for the rest of the process.
 - Metrics collection recovers from a poisoned lock instead of panicking, including in `TelemetryGuard::drop`.
+- Shutdown has a configurable overall deadline (5 seconds by default). At expiry, unfinished live work is discarded and counted; existing spool data stays on disk. Dropping a guard inside Tokio, including a `LocalSet`, schedules a best-effort drain without blocking the runtime. Outside Tokio, `Drop` waits up to the configured deadline.
 - Very large metrics or USE intervals (such as `Duration::MAX`) no longer panic.
 - Oversized metrics snapshots print a one-time warning with the size and the limit.
 - Restarting an exporter over the same registry no longer resets cumulative counters and histograms: their start time no longer moves with the exporter.
@@ -283,7 +327,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Async batch exporter with configurable endpoints
 - crates.io packaging and metadata
 
-[Unreleased]: https://github.com/vectorian-rs/rolly/compare/v0.16.0...HEAD
+[1.0.0]: https://github.com/vectorian-rs/rolly/compare/v0.16.0...v1.0.0
 [0.16.0]: https://github.com/vectorian-rs/rolly/compare/v0.15.0...v0.16.0
 [0.15.0]: https://github.com/vectorian-rs/rolly/compare/v0.14.0...v0.15.0
 [0.14.0]: https://github.com/vectorian-rs/rolly/compare/v0.13.0...v0.14.0

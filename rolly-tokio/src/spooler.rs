@@ -12,12 +12,13 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bytes::Bytes;
-use rolly::spool::{Chunk, Discards, Spool, SpoolConfig, SIGNALS};
+use rolly::spool::{Chunk, Discards, Spool, SpoolConfig};
 use tokio::sync::Semaphore;
 use tokio::task::spawn_blocking;
 use tokio::time::timeout;
 
 use crate::buffer::lock;
+use crate::exporter::SIGNALS;
 
 /// Why a batch goes to the spool.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -27,6 +28,23 @@ pub(crate) enum Spill {
     /// Held back from an unavailable endpoint and never sent. Losing it is a
     /// drop.
     HeldBack,
+}
+
+/// Counts payloads if their job is cancelled before ownership is transferred.
+pub(crate) struct PendingLoss(pub(crate) u64);
+
+impl PendingLoss {
+    pub(crate) fn disarm(&mut self) {
+        self.0 = 0;
+    }
+}
+
+impl Drop for PendingLoss {
+    fn drop(&mut self) {
+        if self.0 != 0 {
+            rolly::add_dropped_total(self.0);
+        }
+    }
 }
 
 pub(crate) struct Spooler {
@@ -51,29 +69,30 @@ impl Spooler {
         let spool = match timeout(limit, spawn_blocking(move || Spool::open(config))).await {
             Ok(Ok(Ok(spool))) => spool,
             Ok(Ok(Err(error))) => {
-                eprintln!("rolly-tokio: disk buffer disabled: {error}");
+                tracing::warn!(target: crate::DIAGNOSTICS, error_kind = ?error.kind(),
+                    "Disk buffer disabled: could not open spool");
                 return None;
             }
             Ok(Err(error)) => {
-                eprintln!("rolly-tokio: disk buffer disabled: opening it failed: {error}");
+                tracing::warn!(target: crate::DIAGNOSTICS, cancelled = error.is_cancelled(),
+                    "Disk buffer disabled: spool open task failed");
                 return None;
             }
             Err(_) => {
-                eprintln!("rolly-tokio: disk buffer disabled: opening it timed out");
+                tracing::warn!(target: crate::DIAGNOSTICS, "Disk buffer disabled: spool open timed out");
                 return None;
             }
         };
         let skipped = spool.skipped_segments();
         if skipped > 0 {
-            eprintln!(
-                "rolly-tokio: disk buffer: ignoring {skipped} segment file(s) that are not \
-                 regular files owned by this user with mode 0600, or whose sequence number \
-                 another segment file already uses; fix or rename them and restart to \
-                 replay them"
+            tracing::warn!(target: crate::DIAGNOSTICS, skipped_segments = skipped,
+                "Ignoring unsafe or duplicate spool segments; fix or rename them and restart to replay them"
             );
         }
         Some(Arc::new(Self {
-            has_data: std::array::from_fn(|signal| AtomicBool::new(spool.has_data(signal))),
+            has_data: std::array::from_fn(|signal| {
+                AtomicBool::new(spool.has_data(SIGNALS[signal]))
+            }),
             spool: Mutex::new(Some(spool)),
             on: AtomicBool::new(true),
             turn: Arc::new(Semaphore::new(1)),
@@ -101,6 +120,8 @@ impl Spooler {
         payloads: usize,
         spill: Spill,
     ) -> bool {
+        // Resolve the slot here, not under the spool lock on the blocking pool.
+        let signal = SIGNALS[signal];
         let items = u32::try_from(payloads).unwrap_or(u32::MAX);
         let lost = match spill {
             Spill::HeldBack => payloads as u64,
@@ -117,6 +138,7 @@ impl Spooler {
     /// The oldest spooled batches of `signal` within the age limit, merged
     /// up to `max_bytes` (zero: exactly one), if any.
     pub(crate) async fn read(self: &Arc<Self>, signal: usize, max_bytes: usize) -> Option<Chunk> {
+        let signal = SIGNALS[signal];
         self.blocking(0, move |spool| spool.read(signal, max_bytes))
             .await
             .flatten()
@@ -139,28 +161,26 @@ impl Spooler {
         lost: u64,
         op: impl FnOnce(&mut Spool) -> io::Result<(T, Discards)> + Send + 'static,
     ) -> Option<T> {
+        let mut pending = PendingLoss(lost);
         let Ok(permit) = self.turn.clone().acquire_owned().await else {
-            rolly::add_dropped_total(lost);
             return None;
         };
+        // Move the loss guard with the I/O: a timed-out caller no longer
+        // owns it, and an operation cancelled before it starts still counts.
         let spooler = self.clone();
         let task = spawn_blocking(move || {
             let _permit = permit;
             let value = spooler.run(op);
-            if value.is_none() {
-                rolly::add_dropped_total(lost);
+            if value.is_some() {
+                pending.disarm();
             }
             value
         });
         match timeout(self.timeout, task).await {
             Ok(Ok(value)) => value,
-            Ok(Err(_)) => {
-                // The operation panicked; nothing was stored.
-                rolly::add_dropped_total(lost);
-                None
-            }
+            Ok(Err(_)) => None,
             Err(_) => {
-                self.turn_off("a disk operation timed out");
+                self.turn_off("disk operation timed out", None);
                 None
             }
         }
@@ -174,7 +194,7 @@ impl Spooler {
         match op(spool) {
             Ok((value, discards)) => {
                 for (signal, flag) in self.has_data.iter().enumerate() {
-                    flag.store(spool.has_data(signal), Ordering::Relaxed);
+                    flag.store(spool.has_data(SIGNALS[signal]), Ordering::Relaxed);
                 }
                 drop(guard);
                 self.report(discards);
@@ -184,16 +204,16 @@ impl Spooler {
                 // Release the directory; the next start recovers the files.
                 *guard = None;
                 drop(guard);
-                self.turn_off(&format!("an I/O error: {}", error.kind()));
+                self.turn_off("disk I/O error", Some(error.kind()));
                 None
             }
         }
     }
 
-    fn turn_off(&self, reason: &str) {
+    fn turn_off(&self, reason: &'static str, error_kind: Option<io::ErrorKind>) {
         self.turn.close();
         if self.on.swap(false, Ordering::Relaxed) {
-            eprintln!("rolly-tokio: disk buffer disabled after {reason}");
+            tracing::warn!(target: crate::DIAGNOSTICS, reason, ?error_kind, "Disk buffer disabled");
         }
     }
 
@@ -221,7 +241,8 @@ impl Spooler {
                 continue;
             }
             if !warned.swap(true, Ordering::Relaxed) {
-                eprintln!("rolly-tokio: {message} (counted by telemetry_dropped_total)");
+                tracing::warn!(target: crate::DIAGNOSTICS, dropped_payloads = count,
+                    "{message} (counted by telemetry_dropped_total)");
             }
             rolly::add_dropped_total(count);
         }

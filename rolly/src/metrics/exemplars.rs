@@ -1,46 +1,42 @@
 //! Trace context capture for metric exemplars.
+//!
+//! The metrics code does not know where trace context lives. An
+//! instrumentation crate, such as `rolly-tracing`, registers a
+//! [`TraceContextSource`] that reads it from the code running now.
 
-use super::{Exemplar, ExemplarValue};
+use std::sync::OnceLock;
 
-/// Read the trace context of the nearest span (current span first, then its
-/// ancestors) that carries rolly `SpanFields`.
+use super::snapshot::{Exemplar, ExemplarValue};
+
+/// Returns the trace ID and span ID of the code running now, or `None` when
+/// there is no trace context or its trace is not sampled, so an exemplar
+/// would link to a trace that is never exported.
+pub type TraceContextSource = fn() -> Option<([u8; 16], [u8; 8])>;
+
+static SOURCE: OnceLock<TraceContextSource> = OnceLock::new();
+
+/// Tell metric exemplars how to find the current trace context.
 ///
-/// Returns `None` when there is no such span, or when that span was not
-/// sampled: its trace is never exported, so an exemplar would link nowhere.
-/// An unsampled span does not fall back to a further ancestor; sampling is
-/// inherited, so the ancestors share its decision anyway.
-fn current_trace_context() -> Option<([u8; 16], [u8; 8])> {
-    let mut result = None;
-    tracing::Span::current().with_subscriber(|(id, dispatch)| {
-        use tracing_subscriber::registry::LookupSpan;
-        let Some(registry) = dispatch.downcast_ref::<tracing_subscriber::Registry>() else {
-            return;
-        };
-        let Some(span_ref) = registry.span(id) else {
-            return;
-        };
-        for span in span_ref.scope() {
-            if let Some(fields) = span.extensions().get::<crate::otlp_layer::SpanFields>() {
-                result = fields.sampled.then_some((fields.trace_id, fields.span_id));
-                return;
-            }
-        }
-    });
-    result
+/// The first source set is kept for the life of the process; returns whether
+/// `source` was set. `rolly-tracing` sets one when it builds its layer, so
+/// applications using it do not call this. Until a source is set, registries
+/// created with exemplars capture none.
+pub fn set_trace_context_source(source: TraceContextSource) -> bool {
+    SOURCE.set(source).is_ok()
 }
 
 /// Capture an exemplar from the current trace context if enabled and available.
-/// Skips unsampled spans and all-zero trace_ids (no active trace).
+/// Skips all-zero trace IDs (no active trace).
 pub(super) fn capture_exemplar(enabled: bool, value: ExemplarValue) -> Option<Exemplar> {
-    // Fast bail: single Relaxed atomic load (~1ns) when no tracing subscriber is installed.
-    if !enabled || !tracing::dispatcher::has_been_set() {
+    // Fast bail: one atomic load when no source is registered.
+    if !enabled {
         return None;
     }
-    let (trace_id, span_id) = current_trace_context()?;
+    let (trace_id, span_id) = SOURCE.get()?()?;
     if trace_id == [0u8; 16] {
         return None;
     }
-    let time_unix_nano = crate::otlp_layer::now_nanos();
+    let time_unix_nano = crate::trace_id::now_nanos();
     Some(Exemplar {
         trace_id,
         span_id,

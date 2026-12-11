@@ -1,36 +1,89 @@
-//! Public configuration for the telemetry stack and tracing layers.
+//! Public configuration for the telemetry stack.
+
+mod endpoint;
+
+pub use endpoint::{InvalidOtlpEndpoint, OtlpEndpoint};
 
 use std::time::Duration;
 
-use crate::{constants, BackpressureStrategy};
+use crate::spool::SpoolConfig;
+use crate::{constants, BackpressureStrategy, OtlpHeaders};
+
+/// Compression applied to OTLP/HTTP request bodies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub enum Compression {
+    /// Send bodies uncompressed.
+    #[default]
+    None,
+    /// Gzip bodies and send `Content-Encoding: gzip`.
+    Gzip,
+}
+
+/// Minimum severity for OTLP log records, independent of the logging frontend.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub enum LogLevel {
+    /// Disable OTLP log records.
+    Off,
+    /// Export only errors.
+    Error,
+    /// Export warnings and errors.
+    Warn,
+    /// Export informational records, warnings and errors.
+    #[default]
+    Info,
+    /// Export debug records and above.
+    Debug,
+    /// Export all severities.
+    Trace,
+}
+
+/// Default for `max_attribute_value_bytes`.
+pub const DEFAULT_MAX_ATTRIBUTE_VALUE_BYTES: usize = 32 * 1024;
 
 /// Configuration for the telemetry stack.
 ///
-/// Construct with struct literal + `..Default::default()` to be forward-compatible
-/// when new fields are added:
+/// Start from [`Self::default`], then assign any fields you want to
+/// override. rolly never reads environment variables or config files, except
+/// that `RUST_LOG` filters the JSON output on stderr (`log_to_stderr`): load
+/// settings from wherever your application keeps them and assign them here.
+/// The README shows how to read the standard `OTEL_*` variables.
 ///
-/// ```ignore
+/// ```
+/// use rolly::{OtlpEndpoint, TelemetryConfig};
+///
+/// let mut config = TelemetryConfig::default();
+/// config.service_name = "my-service".into();
+/// config.service_version = "0.1.0".into();
+/// config.otlp_traces_endpoint = Some(OtlpEndpoint::base("http://collector:4318"));
+/// ```
+///
+/// Even struct update syntax requires the full struct definition, so it
+/// cannot be used from another crate:
+///
+/// ```compile_fail,E0639
+/// use rolly::TelemetryConfig;
+///
 /// let config = TelemetryConfig {
 ///     service_name: "my-service".into(),
-///     service_version: "0.1.0".into(),
-///     otlp_traces_endpoint: Some("http://collector:4318".into()),
-///     ..Default::default()
+///     ..TelemetryConfig::default()
 /// };
 /// ```
+///
+/// The `Debug` output shows header names but not their values.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct TelemetryConfig {
     pub service_name: String,
     pub service_version: String,
     pub environment: String,
-    /// OTLP HTTP endpoint for traces (e.g. "http://jaeger:4318").
-    /// If None, trace export is disabled.
-    pub otlp_traces_endpoint: Option<String>,
-    /// OTLP HTTP endpoint for logs (e.g. "http://vector:4318").
-    /// If None, log export is disabled. Can differ from traces endpoint.
-    pub otlp_logs_endpoint: Option<String>,
-    /// OTLP HTTP endpoint for metrics (e.g. "http://vector:4318").
-    /// If None, metrics export is disabled.
-    pub otlp_metrics_endpoint: Option<String>,
+    /// OTLP/HTTP endpoint for traces. `None` disables trace export.
+    pub otlp_traces_endpoint: Option<OtlpEndpoint>,
+    /// OTLP/HTTP endpoint for logs. `None` disables log export.
+    pub otlp_logs_endpoint: Option<OtlpEndpoint>,
+    /// OTLP/HTTP endpoint for metrics. `None` disables metrics export.
+    pub otlp_metrics_endpoint: Option<OtlpEndpoint>,
     /// Whether to emit JSON-formatted logs to stderr.
     pub log_to_stderr: bool,
     /// Polling interval for USE metrics (cpu, memory) from `/proc/self/stat`.
@@ -38,19 +91,34 @@ pub struct TelemetryConfig {
     /// Only active on Linux; no-op on other platforms.
     pub use_metrics_interval: Option<Duration>,
     /// How often to flush aggregated metrics to the OTLP endpoint.
-    /// Defaults to 10 seconds if None.
+    /// Defaults to 60 seconds if None.
     pub metrics_flush_interval: Option<Duration>,
     /// Probabilistic trace sampling rate: 1.0 = export all traces, 0.01 = export 1%.
     /// Sampling is deterministic based on trace_id, so the same trace always gets the
-    /// same decision across services. Metrics are never sampled.
+    /// same decision across services. Log and metric export are independent of this setting.
     /// Defaults to 1.0 (no sampling) if None.
     pub sampling_rate: Option<f64>,
     /// What to do when the export channel is full.
     /// Defaults to `BackpressureStrategy::Drop`.
     pub backpressure_strategy: BackpressureStrategy,
-    /// Custom OTel resource attributes appended after the standard three
-    /// (service.name, service.version, deployment.environment).
+    /// Custom OTel resource attributes. The last value for a key wins;
+    /// custom values can override generated resource attributes.
     pub resource_attributes: Vec<(String, String)>,
+    /// HTTP headers sent with every OTLP request, for all three signals, such
+    /// as an API key for a hosted backend. Header values are never logged.
+    pub otlp_headers: OtlpHeaders,
+    /// Compression for OTLP request bodies. Defaults to none.
+    pub otlp_compression: Compression,
+    /// Minimum severity for OTLP log records. Defaults to [`LogLevel::Info`].
+    /// Does not affect stderr, traces, or events attached to spans.
+    pub otlp_log_level: LogLevel,
+    /// Longest string value exported from application fields, in bytes:
+    /// attribute values, log bodies, span event names and status messages.
+    /// Longer values are cut at a character boundary. Defaults to 32 KiB.
+    pub max_attribute_value_bytes: usize,
+    /// Startup checks, memory budgets, export deadline and the opt-in disk
+    /// spool.
+    pub limits: ExporterLimits,
 }
 
 impl Default for TelemetryConfig {
@@ -68,48 +136,75 @@ impl Default for TelemetryConfig {
             sampling_rate: None,
             backpressure_strategy: BackpressureStrategy::Drop,
             resource_attributes: Vec::new(),
+            otlp_headers: OtlpHeaders::new(),
+            otlp_compression: Compression::None,
+            otlp_log_level: LogLevel::Info,
+            max_attribute_value_bytes: DEFAULT_MAX_ATTRIBUTE_VALUE_BYTES,
+            limits: ExporterLimits::default(),
         }
     }
 }
 
-/// Configuration for building telemetry layers.
+/// Startup checks, memory budgets and delivery deadline for the exporter.
+///
+/// Start from [`Self::default`] and assign the limits you want to override.
+///
+/// Struct literals, even with struct update syntax, do not compile
+/// outside this crate:
+///
+/// ```compile_fail,E0639
+/// let limits = rolly::ExporterLimits { disk: None, ..rolly::ExporterLimits::default() };
+/// ```
 #[derive(Debug, Clone)]
-pub struct LayerConfig {
-    /// Whether to emit JSON-formatted logs to stderr.
-    pub log_to_stderr: bool,
-    /// Whether to export traces via the sink.
-    pub export_traces: bool,
-    /// Whether to export logs via the sink.
-    pub export_logs: bool,
-    /// Service name for OTLP resource attributes.
-    pub service_name: String,
-    /// Service version for OTLP resource attributes.
-    pub service_version: String,
-    /// Deployment environment for OTLP resource attributes.
-    pub environment: String,
-    /// Custom resource attributes.
-    pub resource_attributes: Vec<(String, String)>,
-    /// Probabilistic trace sampling rate (0.0–1.0). Defaults to 1.0.
-    pub sampling_rate: f64,
-    /// Instrumentation scope name in exported OTLP data.
-    pub scope_name: String,
-    /// Instrumentation scope version.
-    pub scope_version: String,
+#[non_exhaustive]
+pub struct ExporterLimits {
+    /// Longest time starting the exporter waits for every configured
+    /// endpoint to pass its checks (a connection, TLS for `https`, and an
+    /// empty OTLP export answered with HTTP 200), retrying transient
+    /// failures. Defaults to 10
+    /// seconds.
+    pub startup_timeout: Duration,
+    /// Memory for traces, logs and caller-supplied metrics, covering queued
+    /// payloads and uploads in flight. Each payload is charged its size plus
+    /// 64 bytes. When full, the oldest queued payloads are dropped; uploads in
+    /// flight use at most half. Batch assembly may briefly use one extra copy
+    /// of a batch. Replays from the disk spool are not covered: each signal
+    /// replays one request at a time, of up to 1 MiB or one spooled batch.
+    pub max_buffered_bytes: usize,
+    /// Maximum size of each full cumulative snapshot. At most one is pending
+    /// and one is in flight, with a separate budget from ordinary payloads.
+    pub max_metrics_snapshot_bytes: usize,
+    /// Largest request body sent to a collector, before compression.
+    /// Batches and disk replays are cut to fit, except that a single batch
+    /// spooled under a larger limit is replayed whole; a single payload or
+    /// snapshot larger than this is dropped and counted, with one warning. Defaults
+    /// to 4 MiB, the default gRPC limit of the OpenTelemetry Collector; set
+    /// it to your collector's or vendor's limit. Must be nonzero.
+    pub max_request_bytes: usize,
+    /// Maximum time spent on one export, including compression, all attempts
+    /// and delays. Must be nonzero and at most one hour.
+    pub export_timeout: Duration,
+    /// Total time for shutdown, including queued and in-flight work. Defaults
+    /// to 5 seconds. Must be nonzero and at most one hour.
+    pub shutdown_timeout: Duration,
+    /// Opt-in disk spool. Batches that fail because the collector looks
+    /// unavailable or does not answer are kept on disk, within a size and age
+    /// limit that drops the oldest data first, and are replayed once the
+    /// collector answers. Cumulative metric snapshots are never spooled, and
+    /// the standalone metrics exporter ignores this.
+    pub disk: Option<SpoolConfig>,
 }
 
-impl Default for LayerConfig {
+impl Default for ExporterLimits {
     fn default() -> Self {
         Self {
-            log_to_stderr: false,
-            export_traces: true,
-            export_logs: true,
-            service_name: constants::defaults::SERVICE_NAME.to_string(),
-            service_version: constants::defaults::SERVICE_VERSION.to_string(),
-            environment: constants::defaults::ENVIRONMENT.to_string(),
-            resource_attributes: Vec::new(),
-            sampling_rate: 1.0,
-            scope_name: constants::scope::DEFAULT_NAME.to_string(),
-            scope_version: constants::scope::DEFAULT_VERSION.to_string(),
+            startup_timeout: Duration::from_secs(10),
+            max_buffered_bytes: 8 * 1024 * 1024,
+            max_metrics_snapshot_bytes: 4 * 1024 * 1024,
+            max_request_bytes: 4 * 1024 * 1024,
+            export_timeout: Duration::from_secs(10),
+            shutdown_timeout: Duration::from_secs(5),
+            disk: None,
         }
     }
 }

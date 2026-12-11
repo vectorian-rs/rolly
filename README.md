@@ -1,109 +1,251 @@
 # rolly
 
-Lightweight Rust observability. Hand-rolled OTLP protobuf over HTTP, built on [tracing](https://docs.rs/tracing).
+Lightweight Rust observability. Hand-rolled OTLP protobuf over HTTP, with spans and events captured from [tracing](https://docs.rs/tracing).
 
-7 direct dependencies. No `opentelemetry`, `tonic`, or `prost`.
+No `opentelemetry`, `tonic`, or `prost`. The core has 5 direct dependencies and none on a logging or tracing library.
 
 ## Crates
 
 | Crate | Description |
 |-------|-------------|
-| [`rolly`](https://crates.io/crates/rolly) | Runtime-agnostic core. Encoding, metrics, tracing layer. Zero runtime deps. |
-| [`rolly-tokio`](https://crates.io/crates/rolly-tokio) | Tokio transport. Batching HTTP exporter via reqwest. |
+| [`rolly`](https://crates.io/crates/rolly) | Core. OTLP encoding, metrics, disk spool, configuration. No runtime, and no logging or tracing library. |
+| [`rolly-tracing`](https://crates.io/crates/rolly-tracing) | The `tracing` layer: spans and events become OTLP traces and logs. |
+| [`rolly-tokio`](https://crates.io/crates/rolly-tokio) | Tokio transport: batching HTTP exporter via reqwest, and `init`. |
 
-Both share a workspace version. Add the runtime crate that matches your async runtime — it re-exports everything from `rolly` core.
+All three share a workspace version. Most applications add only `rolly-tokio`: it re-exports everything from `rolly` and, with its default `tracing` feature, the `rolly-tracing` layer (`build_layer`, `LayerConfig`) and `init`. See [Transport only](#transport-only) for the exporter alone.
+
+Upgrading? See the [0.16 → 1.0 migration guide](docs/migration-1.0.md).
 
 ## Quick Start (tokio)
 
 ```toml
 [dependencies]
 rolly-tokio = "1"
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+tracing = "0.1"
 ```
 
 ```rust
-use rolly_tokio::{init_global_once, TelemetryConfig, BackpressureStrategy};
+use rolly_tokio::{init, OtlpEndpoint, TelemetryConfig};
 use std::time::Duration;
 
-let _guard = init_global_once(TelemetryConfig {
-    service_name: "my-service".into(),
-    service_version: env!("CARGO_PKG_VERSION").into(),
-    environment: "prod".into(),
-    otlp_traces_endpoint: Some("http://collector:4318".into()),
-    otlp_logs_endpoint: Some("http://collector:4318".into()),
-    otlp_metrics_endpoint: Some("http://collector:4318".into()),
-    log_to_stderr: true,
-    use_metrics_interval: Some(Duration::from_secs(30)),
-    metrics_flush_interval: None, // default 10s
-    sampling_rate: Some(0.1),     // export 10% of traces
-    backpressure_strategy: BackpressureStrategy::Drop,
-    resource_attributes: vec![],
-});
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut config = TelemetryConfig::default();
+    config.service_name = "my-service".into();
+    config.service_version = env!("CARGO_PKG_VERSION").into();
+    config.environment = "prod".into();
+    // A base URL: rolly appends /v1/traces, /v1/logs and /v1/metrics.
+    let collector = OtlpEndpoint::try_base("http://collector:4318")?;
+    config.otlp_traces_endpoint = Some(collector.clone());
+    config.otlp_logs_endpoint = Some(collector.clone());
+    config.otlp_metrics_endpoint = Some(collector);
+    config.use_metrics_interval = Some(Duration::from_secs(30));
 
-// All tracing spans and events are now exported as OTLP protobuf
-tracing::info_span!("process_job", job_id = 42).in_scope(|| {
-    tracing::info!("job completed");
-});
+    // Checks every endpoint before installing anything; see below.
+    let guard = init(config).await?;
+
+    // Enabled signals are exported as OTLP/HTTP Protobuf.
+    tracing::info_span!("process_job", job_id = 42).in_scope(|| {
+        tracing::info!("job completed");
+    });
+
+    // Wait for pending export attempts before the Tokio runtime exits.
+    guard.shutdown().await;
+    Ok(())
+}
 ```
 
-Set any endpoint to `None` to disable that signal. Hold the guard until shutdown — it flushes pending telemetry on drop. For deterministic drain, call `guard.shutdown().await` instead.
+Call `guard.shutdown().await` while the Tokio runtime is still running. Inside Tokio, dropping the guard only schedules a best-effort drain; runtime teardown can cancel it. Outside Tokio, dropping the guard waits up to the configured shutdown deadline.
+
+### How configuration works
+
+Configuring rolly is two steps:
+
+1. Build a `TelemetryConfig`. Start from `TelemetryConfig::default()` and assign the fields you need.
+2. Pass it to `init(config).await`.
+
+`TelemetryConfig` is the only input. rolly never reads environment variables or config files, except that `RUST_LOG` filters the optional JSON output on stderr (`log_to_stderr`); load settings from wherever your application keeps them and assign them to the config (see [Loading settings from environment variables](#loading-settings-from-environment-variables)).
+
+For example, `RUST_LOG=warn,my_app=debug` shows warnings and errors by default and debug output for targets starting with `my_app`. Span and field selectors are not supported; an unset or empty filter falls back to `info`, and an invalid one falls back to `info` with a warning on stderr. This only affects stderr, not OTLP export.
+
+The config says where each signal goes:
+
+| Field | Value |
+|---|---|
+| `otlp_traces_endpoint`, `otlp_logs_endpoint`, `otlp_metrics_endpoint` | `Some(OtlpEndpoint::base(url))`: rolly appends `/v1/traces`, `/v1/logs` or `/v1/metrics` to the URL's path, before any query. `Some(OtlpEndpoint::full(url))`: the complete URL, used as-is. `None`: the signal is not exported. |
+| `otlp_headers` | HTTP headers sent with every request, such as an API key. |
+| `otlp_compression` | `Compression::Gzip` or `Compression::None` (default). |
+| `otlp_log_level` | Minimum severity for OTLP log records (`LogLevel::Info` by default). Set `LogLevel::Trace` for every application log level or `LogLevel::Off` to disable log records. Does not affect stderr, traces or span events. |
+| `max_attribute_value_bytes` | Longest exported string from application fields: attribute values, log bodies, span event names and status messages (32 KiB by default). Longer values are cut at a character boundary. |
+| `limits` | Startup timeout, memory budgets, export deadline and the opt-in disk spool. |
+
+`init` returns an error, and installs nothing, if the configuration is invalid (including an endpoint that is not an absolute `http://` or `https://` URL), a global tracing subscriber is already set, or a configured endpoint fails its startup checks:
+
+1. A connection opens, directly or through a proxy, and for `https`, the TLS handshake completes.
+2. An empty OTLP export, sent with your headers and compression, is answered with HTTP 200, as every export must be. This proves that the path, the credentials and the protocol are right; an empty export adds no data.
+
+Connection failures (including a host name that does not resolve), timeouts and HTTP 429, 502, 503 and 504 are retried with backoff until `config.limits.startup_timeout` (default 10 seconds), so a collector that starts a moment after your service is still found. TLS failures and other statuses, such as 401, 404 or 204, fail at once. The error names the signal and the failed check, never the URL:
+
+```rust
+# #[tokio::main]
+# async fn main() -> Result<(), Box<dyn std::error::Error>> {
+# let config = rolly_tokio::TelemetryConfig::default();
+use rolly_tokio::{init, InitError, StartError};
+
+match init(config).await {
+    Ok(guard) => {
+        // Run your application, then drain before stopping Tokio.
+        guard.shutdown().await;
+    }
+    Err(InitError::Exporter(StartError::Unreachable(error))) => {
+        // e.g. "logs endpoint: answered an empty OTLP export with HTTP 401"
+        eprintln!("telemetry disabled: {error}");
+    }
+    Err(error) => eprintln!("telemetry disabled: {error}"),
+}
+# Ok(())
+# }
+```
+
+Config structs are `#[non_exhaustive]`. When migrating from a struct literal (even one with `..Default::default()`), start with the config's default or constructor, then set the public fields you need. Use `SpoolConfig::new(dir)` for a disk spool or `MetricsExportConfig::new(service_name)` if you encode metrics in a custom transport.
+
+### Hosted backends and compression
+
+Backends that authenticate with a header, such as an API key, take it in `otlp_headers`, an `OtlpHeaders` built from `(name, value)` pairs; it is sent with every request for all three signals, including the startup checks. Header values never appear in logs or in the configs' `Debug` output. `Compression::Gzip` gzips request bodies:
+
+```rust
+# #[tokio::main]
+# async fn main() -> Result<(), Box<dyn std::error::Error>> {
+# let api_key = "my-test-key";
+use rolly_tokio::{init, Compression, OtlpEndpoint, TelemetryConfig};
+
+let mut config = TelemetryConfig::default();
+config.service_name = "my-service".into();
+config.otlp_traces_endpoint = Some(OtlpEndpoint::try_base("https://api.honeycomb.io")?);
+config.otlp_headers = [("x-honeycomb-team", api_key)].into();
+config.otlp_compression = Compression::Gzip;
+let guard = init(config).await?;
+// Run your service, then drain before stopping Tokio.
+guard.shutdown().await;
+# Ok(())
+# }
+```
+
+`TokioExporter` and standalone metrics take the same settings as `ExporterConfig::headers`/`compression` and `MetricsConfig::headers`/`compression`.
+
+### Loading settings from environment variables
+
+rolly has no environment-variable support of its own: your application reads the variables it wants and assigns them. This reads the standard OpenTelemetry variables:
+
+```rust,ignore
+use rolly_tokio::{Compression, OtlpEndpoint, TelemetryConfig};
+
+fn config_from_env() -> TelemetryConfig {
+    let var = |name: &str| std::env::var(name).ok().filter(|v| !v.trim().is_empty());
+    let mut config = TelemetryConfig::default();
+    if let Some(name) = var("OTEL_SERVICE_NAME") {
+        config.service_name = name;
+    }
+    // A base URL for every signal.
+    if let Some(url) = var("OTEL_EXPORTER_OTLP_ENDPOINT") {
+        let endpoint = OtlpEndpoint::base(url);
+        config.otlp_traces_endpoint = Some(endpoint.clone());
+        config.otlp_logs_endpoint = Some(endpoint.clone());
+        config.otlp_metrics_endpoint = Some(endpoint);
+    }
+    // A complete URL for one signal, used as-is.
+    if let Some(url) = var("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT") {
+        config.otlp_traces_endpoint = Some(OtlpEndpoint::full(url));
+    }
+    // `key=value` pairs separated by commas.
+    if let Some(list) = var("OTEL_EXPORTER_OTLP_HEADERS") {
+        config.otlp_headers = list
+            .split(',')
+            .filter_map(|pair| pair.split_once('='))
+            .map(|(key, value)| (key.trim(), value.trim()))
+            .collect();
+    }
+    if var("OTEL_EXPORTER_OTLP_COMPRESSION").as_deref() == Some("gzip") {
+        config.otlp_compression = Compression::Gzip;
+    }
+    config
+}
+
+let mut config = config_from_env();
+config.service_version = env!("CARGO_PKG_VERSION").into(); // code can still override
+let guard = rolly_tokio::init(config).await?;
+```
+
+[`rolly-tokio/examples/config_from_env.rs`](rolly-tokio/examples/config_from_env.rs) is a complete version that also handles `OTEL_RESOURCE_ATTRIBUTES` and the logs and metrics endpoints. The OpenTelemetry spec percent-encodes list values; decode them if yours use it. The same pattern works for a config file or command-line flags: read your settings, assign the fields, call `init`.
 
 ## Composable Setup (no global subscriber)
 
 For frameworks that manage their own tracing subscriber:
 
 ```rust
-use rolly_tokio::{TokioExporter, ExporterConfig, TelemetrySink};
-use rolly::{build_layer, LayerConfig};
+# #[tokio::main]
+# async fn main() -> Result<(), Box<dyn std::error::Error>> {
+use rolly_tokio::{build_layer, ExporterConfig, LayerConfig, TelemetryGuard, TelemetrySink, TokioExporter};
 use std::sync::Arc;
+use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
-let exporter = TokioExporter::start(ExporterConfig {
-    traces_url: Some("http://collector:4318/v1/traces".into()),
-    logs_url: None,
-    metrics_url: None,
-    ..ExporterConfig::default()
-})?;
+let mut exporter_config = ExporterConfig::default();
+exporter_config.traces_url = Some("http://collector:4318/v1/traces".into());
+// Checks the endpoint first, as `init` does.
+let exporter = TokioExporter::start(exporter_config).await?;
 
+let guard = TelemetryGuard::from(exporter.clone());
 let sink: Arc<dyn TelemetrySink> = Arc::new(exporter.clone());
-let layer = build_layer(&LayerConfig {
-    log_to_stderr: false,
-    export_traces: true,
-    export_logs: false,
-    service_name: "my-service".into(),
-    service_version: "0.1.0".into(),
-    environment: "prod".into(),
-    resource_attributes: vec![],
-    sampling_rate: 1.0,
-    scope_name: "rolly".into(),
-    scope_version: env!("CARGO_PKG_VERSION").into(),
-}, sink);
+let mut config = LayerConfig::default();
+config.export_logs = false;
+config.service_name = "my-service".into();
+config.service_version = "0.1.0".into();
+config.environment = "prod".into();
+let layer = build_layer(&config, sink);
 
 tracing_subscriber::registry()
     .with(layer)
-    .with(my_custom_layer)  // compose with your own layers
+    // .with(my_custom_layer) // compose with your own layers
     .init();
+
+guard.shutdown().await;
+# Ok(())
+# }
 ```
 
 ## CLI / No Runtime
 
-```rust
-use rolly::{build_layer, LayerConfig, NullSink};
-use std::sync::Arc;
+Add `rolly` and `rolly-tracing`; no async runtime is needed.
 
-let layer = build_layer(&LayerConfig {
-    log_to_stderr: true,
-    export_traces: false,
-    export_logs: false,
-    service_name: "my-cli".into(),
-    service_version: "0.1.0".into(),
-    environment: "dev".into(),
-    resource_attributes: vec![],
-    sampling_rate: 1.0,
-    scope_name: "rolly".into(),
-    scope_version: "0.1.0".into(),
-}, Arc::new(NullSink));
+```rust
+use rolly::NullSink;
+use rolly_tracing::{build_layer, LayerConfig};
+use std::sync::Arc;
+use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
+
+let mut config = LayerConfig::default();
+config.log_to_stderr = true;
+config.export_traces = false;
+config.export_logs = false;
+config.service_name = "my-cli".into();
+config.service_version = "0.1.0".into();
+config.environment = "dev".into();
+let layer = build_layer(&config, Arc::new(NullSink));
 
 tracing_subscriber::registry().with(layer).init();
 ```
+
+## Transport only
+
+Turn off `rolly-tokio`'s default `tracing` feature to omit `rolly-tracing`, `tracing-subscriber`, and the `init` and `build_layer` APIs. The exporter and standalone metrics still work. The transport uses `tracing` to emit diagnostics and suppress instrumentation around its own HTTP work; it does not install a subscriber. The `rolly` core itself has no logging or tracing dependencies.
+
+```toml
+[dependencies]
+rolly-tokio = { version = "1", default-features = false }
+```
+
+`TokioExporter` accepts encoded OTLP requests through `TelemetrySink`, and `start_metrics` exports an app-owned `MetricsRegistry`. Metric exemplars read the current trace context through `rolly::metrics::set_trace_context_source`; `rolly-tracing` registers its source when it builds its layer.
 
 ## Signals
 
@@ -113,7 +255,7 @@ tracing_subscriber::registry().with(layer).init();
 | Logs    | OTLP `ExportLogsServiceRequest` protobuf  | Yes |
 | Metrics | OTLP `ExportMetricsServiceRequest` protobuf | Yes |
 
-All three follow the [OTLP specification](https://opentelemetry.io/docs/specs/otlp/) and work with any OTLP-compatible backend (Vector, Grafana Alloy, Jaeger, OTEL Collector).
+Rolly exports all three signals using [OTLP/HTTP Protobuf](https://opentelemetry.io/docs/specs/otlp/). Use a receiver that supports OTLP/HTTP Protobuf for the signals you enable. OTLP/gRPC and OTLP/HTTP JSON are not supported.
 
 ## Metrics
 
@@ -136,13 +278,33 @@ let latency = histogram(
 latency.observe(0.042, &[("method", "GET"), ("route", "/api/users")]);
 ```
 
-Attribute order does not matter. Instruments in the global registry can capture an **exemplar** with `trace_id` + `span_id` from an active sampled rolly span.
+Attribute order does not matter for unique keys. If a key occurs more than once in a metric observation, its last value is used before series lookup and export. Instruments in the global registry can capture an **exemplar** with `trace_id` + `span_id` from an active sampled rolly span.
+
+To set both an OTLP unit and a limit on distinct attribute sets, use an app-owned registry's `*_with_options` methods:
+
+```rust
+use rolly::{InstrumentOptions, MetricsRegistry};
+
+let registry = MetricsRegistry::new();
+let latency = registry.histogram_with_options(
+    "http.server.request.duration",
+    "Request latency",
+    &[0.005, 0.05, 0.5],
+    InstrumentOptions::default().with_unit("s").with_max_cardinality(200),
+);
+latency.observe(0.042, &[("http.route", "/api/users")]);
+```
+
+If no limit is set, the instrument uses the registry's default. Re-registering a name with different options keeps the original instrument and its settings.
 
 ### Standalone metrics with Tokio
 
 Use an app-owned registry to export metrics without touching your tracing subscriber:
 
 ```rust
+# #[tokio::main]
+# async fn main() -> Result<(), Box<dyn std::error::Error>> {
+# let instance_id = String::from("instance-42");
 use std::sync::Arc;
 use rolly_tokio::{start_metrics, MetricsConfig, MetricsRegistry};
 
@@ -153,42 +315,84 @@ let latency = registry.histogram_with_unit(
     "s",
     &[0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0],
 );
-let guard = start_metrics(
-    "http://localhost:4318/v1/metrics",
-    registry,
-    MetricsConfig {
-        service_name: "my-service".into(),
-        resource_attributes: vec![("service.instance.id".into(), instance_id)],
-        ..MetricsConfig::default() // exports every 60s
-    },
-)?;
+let mut config = MetricsConfig::default(); // exports every 60s
+config.service_name = "my-service".into();
+config.resource_attributes = vec![("service.instance.id".into(), instance_id)];
+// Checks the endpoint first, as `init` does.
+let guard = start_metrics("http://localhost:4318/v1/metrics", registry, config).await?;
 latency.observe(0.042, &[("method", "GET")]);
 // On shutdown, collect once more and wait for pending export attempts:
 guard.shutdown().await;
+# Ok(())
+# }
 ```
 
 Units are OTLP instrument metadata, not point attributes; rolly does not convert values or bucket boundaries. App-owned registries disable exemplars by default; use `MetricsRegistry::with_exemplars()` to opt in when a rolly layer provides the trace context.
 
+Both global-init and standalone metrics export every **60 seconds** by default. To retain the former 10-second global cadence, set `config.metrics_flush_interval = Some(Duration::from_secs(10))` on your `TelemetryConfig`. This does not change USE polling or the per-upload timeout.
+
 ### Tokio export limits and delivery
 
-Traces, logs, and caller-supplied metrics share one 8 MiB memory budget covering queued payloads and uploads in flight; each payload is charged its size plus 64 bytes. When the budget is full, the oldest queued payloads are dropped, starting with whichever signal holds the most, and producers never block. The first drop prints one warning, and every drop is counted by `telemetry_dropped_total()`. Uploads in flight use at most half the budget, so new data always has room (batch assembly may briefly use one extra batch copy).
+Traces, logs, and caller-supplied metrics share one 8 MiB memory budget covering queued payloads and uploads in flight; each payload is charged its size plus 64 bytes. When the budget is full, the oldest queued payloads are dropped, starting with whichever signal holds the most, and producers never block. The first drop emits one warning, and every drop is counted by `telemetry_dropped_total()`. Uploads in flight use at most half the budget, so new data always has room (batch assembly may briefly use one extra batch copy).
+
+`max_request_bytes` caps live request bodies before compression (4 MiB by default; set it to match your receiver). The exporter sends a full batch without waiting for the flush interval and drops and counts a single live payload or snapshot that exceeds the limit, with one warning. Disk replay merges only up to the limit, but replays an individual batch spooled under a larger limit whole. `max_attribute_value_bytes` (32 KiB by default) cuts application attribute values, log bodies, span event names and status messages at a character boundary.
 
 Built-in periodic metrics use a separate budget: at most one snapshot in flight and the newest pending snapshot, up to 4 MiB each. Replaced snapshots can lose intermediate gauge values and exemplars, but later cumulative counts include earlier observations. An oversized snapshot is dropped with a one-time warning, without replacing a valid pending snapshot.
 
-Each upload has a 10-second deadline covering retries, server-directed delays, and the response. Only HTTP 429, 502, 503 and 504, refused connections, and connections closed before a response are retried, with jittered backoff and `Retry-After` honored; a retry that would not fit the deadline is not attempted. Other statuses (including 204, 401 and 500), redirects, TLS failures and invalid URLs are not retried. A retry after a dropped connection can duplicate data, so delivery is at-least-once at best.
+Each upload has a 10-second deadline covering compression, retries, server-directed delays, and the response. Only HTTP 429, 502, 503 and 504, refused connections, and connections closed before a response are retried, with jittered backoff and `Retry-After` honored; a retry that would not fit the deadline is not attempted. Other statuses (including 204, 401 and 500), redirects, TLS failures and invalid URLs are not retried. A retry after a dropped connection can duplicate data, so delivery is at-least-once at best.
 
-An HTTP 200 is read as an OTLP acknowledgment. Partial rejections and warnings are reported but not retried, and a malformed, truncated or oversized acknowledgment is reported as unconfirmed delivery rather than success. Reports go to stderr without URLs, credentials or collector-provided text. Set custom budgets or deadline via `TokioExporter::start_with_limits`, `try_init_global_with_limits`, or `MetricsConfig::limits`.
+An HTTP 200 is read as an OTLP acknowledgment. Partial rejections and warnings are reported but not retried, and a malformed, truncated or oversized acknowledgment is reported as unconfirmed delivery rather than success. Reports are structured `tracing` events without URLs, credentials or collector-provided text. Set custom budgets or deadline via `TelemetryConfig::limits`, `TokioExporter::start_with_limits`, or `MetricsConfig::limits`.
+
+**Exporter diagnostics:** the `rolly_tokio::diagnostics` target follows the app's tracing subscriber. With built-in JSON stderr output, for example, `RUST_LOG=info,rolly_tokio::diagnostics=warn` shows exporter warnings and errors. Rolly never exports that target as OTLP logs or span events. Diagnostics are emitted when a subscriber is installed; startup failures returned by `init` can be reported by the caller.
+
+The policy: diagnostics never repeat per batch, carry no URLs, credentials or collector-provided text, and are emitted by the exporter's worker, never on the thread that records telemetry.
+
+| Event | Level | How often |
+|---|---|---|
+| Collector endpoint is down | `WARN` | Once per outage, per endpoint |
+| Collector endpoint is back (`outage_seconds`, `failures_not_reported`) | `INFO` | Once per outage, per endpoint |
+| Collector export or replay did not complete cleanly (`outcome`, `kept_on_disk`, `not_reported`) | `WARN` | First failure at once, then at most once a minute per endpoint; `not_reported` counts the failures in between. Reset when the endpoint answers again; failures still held back then are counted in the recovery event, or in one warning at shutdown |
+| Export buffer full; payload larger than `max_request_bytes`; payload larger than half of `max_buffered_bytes`; oversized metrics snapshot | `WARN` | Once per cause, per exporter; every drop is counted by `telemetry_dropped_total()` |
+| Disk buffer disabled, or spool segments skipped or dropped | `WARN` | Once per cause |
+| Endpoint path is `/`; shutdown deadline expired | `WARN` | Once |
+| Export task failed (a panic) | `ERROR` | Each time |
+
+Each Collector endpoint (traces, logs, metrics) is tracked separately. It counts as down after no connection, no answer in time, or HTTP 429, 502, 503 or 504, and back once it takes or refuses a request. Other failures, such as HTTP 401 or 500, neither start nor end an outage.
+
+**Exporter health:** `TokioExporter::stats()`, or `TelemetryGuard::exporter_stats()` after `init`, returns an `ExporterStats`: per endpoint whether it is configured, its queued bytes, requests accepted and failed (including replays and metric snapshots) and how long it has looked down; plus bytes in flight and `telemetry_dropped_total()`. An unconfirmed HTTP 200 counts as failed for these stats even though it is not retried or spooled. Reading stats takes two short locks:
+
+```rust
+# #[tokio::main]
+# async fn main() -> Result<(), Box<dyn std::error::Error>> {
+# let guard = rolly_tokio::init(rolly_tokio::TelemetryConfig::default()).await?;
+if let Some(stats) = guard.exporter_stats() {
+    if let Some(down_for) = stats.traces.down_for {
+        eprintln!("traces collector down for {down_for:?}, {} bytes queued", stats.traces.queued_bytes);
+    }
+}
+# Ok(())
+# }
+```
+
+Rolly suppresses instrumentation while polling its own HTTP operations. To catch events from detached HTTP tasks as well, OTLP excludes the targets `h2`, `hyper`, `hyper_rustls`, `hyper_util`, `reqwest`, `rustls`, `tokio_rustls`, `want` and their module targets at every level, including when those libraries are used by the app. This backstop does not filter other subscriber outputs.
+
+**Shutdown:** `ExporterLimits::shutdown_timeout` defaults to **5 seconds** for the whole shutdown, independent of upload queue depth. Inside Tokio, `Drop` only schedules a best-effort drain. Call and await `shutdown()` before stopping the runtime. Under Kubernetes’ default 30-second termination grace period, a 5-second drain leaves 25 seconds for the rest of the application’s shutdown if started promptly. At expiry the exporter cancels unfinished network work and counts abandoned live payloads as drops. Previously spooled data stays available for replay; blocking disk operations already in progress may still finish, and until they do they keep the spool directory locked. An exporter started again in the same process on the same directory right after such a shutdown may therefore not acquire it, and then runs without the disk buffer. A timed-out upload may already have reached the receiver.
 
 ### Tokio disk buffer (opt-in)
 
 ```rust
-use rolly_tokio::{spool::SpoolConfig, try_init_global_with_limits, ExporterLimits};
+# #[tokio::main]
+# async fn main() -> Result<(), Box<dyn std::error::Error>> {
+# let mut config = rolly_tokio::TelemetryConfig::default();
+use rolly_tokio::{init, spool::SpoolConfig};
 
-let _guard = try_init_global_with_limits(config, ExporterLimits {
-    // Defaults: 64 MiB, 24 hours.
-    disk: Some(SpoolConfig::new("/var/lib/my-service/telemetry")),
-    ..ExporterLimits::default()
-})?;
+// Defaults: 64 MiB, 24 hours.
+config.limits.disk = Some(SpoolConfig::new("/var/lib/my-service/telemetry"));
+let guard = init(config).await?;
+// Run your service, then drain before stopping Tokio.
+guard.shutdown().await;
+# Ok(())
+# }
 ```
 
 When an upload fails because the collector looks unavailable (HTTP 429, 502, 503 or 504, a refused or dropped connection, a failed DNS lookup, or the export deadline), the batch is written to disk instead of being dropped. Each signal's endpoint is tracked on its own. While one looks unavailable, new batches of that signal go straight to disk, and the exporter probes the endpoint by replaying its oldest spooled data, with a backoff from 1 to 30 seconds that also honors `Retry-After`. Once it answers, spooled batches are replayed oldest first, merged into requests of up to 1 MiB (a single original batch can be larger), alongside live traffic and without using its concurrency slots. Rejected batches, partial rejections and unconfirmed deliveries are never spooled, and neither are cumulative metric snapshots: the next snapshot supersedes them.
@@ -226,6 +430,19 @@ On platforms without Unix modes, configure equivalent permissions yourself.
 
 ## OTel Semantic Fields
 
+All three signals now emit the resource attribute `deployment.environment.name` instead of `deployment.environment`. Update dashboards, alerts, and Collector rules that query the legacy key. If you need both temporarily, add `deployment.environment` explicitly to `resource_attributes`; custom resource attributes override generated values, and the last value for a repeated key wins.
+
+For programmatic config, resource identity resolves as follows:
+
+| Application settings | Exported value |
+|---|---|
+| `service_name`, `service_version`, or `environment` field | Supplies its corresponding canonical resource key. |
+| A custom canonical key (`service.name`, `service.version`, `deployment.environment.name`) | Overrides the corresponding field; the last value for that key wins. |
+| Custom `deployment.environment` | Exported as a separate legacy key. Does not override the `environment` field. |
+| Both deployment keys | Both are exported with their own values. |
+
+For new instrumentation, `constants::fields` provides `HTTP_REQUEST_METHOD`, `HTTP_RESPONSE_STATUS_CODE`, `URL_PATH`, and `URL_FULL`. Legacy constants retain their values and are not rewritten on export. Choose a URL field based on what you actually record; a path is not a full URL.
+
 The tracing layer recognizes standard OTel control fields:
 
 ```rust
@@ -256,7 +473,9 @@ Trace sampling is **deterministic based on trace_id** — the same trace always 
 - `Some(0.1)` — export 10% of traces
 - `Some(0.0)` — export no traces
 
-Child spans and log events within a sampled-out trace are suppressed. Metrics are never sampled.
+Child spans and span events within a sampled-out trace are suppressed. OTLP logs are exported independently of trace sampling and keep their correlation IDs, even if the corresponding trace was not exported. Metrics are never sampled.
+
+Random trace and span IDs come from a per-thread generator seeded once from the operating system. A process that forks after creating spans, without `exec`, continues that generator in both parent and child, so both produce the same IDs on the forking thread. Fork before creating spans, or `exec` after forking.
 
 ## Why not OpenTelemetry SDK?
 
@@ -270,7 +489,7 @@ rolly hand-rolls the protobuf wire format. 7 direct dependencies. The wire forma
 ## Verification
 
 - 20 Kani proof harnesses for protobuf encoding correctness
-- 2 TLA+ specifications (exporter protocol, metrics registry concurrency)
+- 3 TLA+ specifications (byte-budgeted exporter/control, spool/replay, metrics registry concurrency); [bounded scopes and repeatable checks](rolly/verification/README.md)
 - 3 cargo-fuzz targets for crash/panic freedom
 - 9 proptests for roundtrip encoding
 - Wire-compatibility tests: rolly encodes, prost/opentelemetry-proto decodes

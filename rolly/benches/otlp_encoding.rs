@@ -6,12 +6,12 @@ fn test_span() -> SpanData {
         trace_id: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16],
         span_id: [1, 2, 3, 4, 5, 6, 7, 8],
         parent_span_id: [0; 8],
-        name: "GET /api/v1/users".to_string(),
+        name: "GET /api/v1/users".into(),
         kind: SpanKind::Server,
         start_time_unix_nano: 1_700_000_000_000_000_000,
         end_time_unix_nano: 1_700_000_000_050_000_000,
         attributes: vec![KeyValue {
-            key: "http.method".to_string(),
+            key: "http.method".into(),
             value: AnyValue::String("GET".to_string()),
         }],
         events: vec![],
@@ -27,7 +27,7 @@ fn test_span_with_attrs(n: usize) -> SpanData {
     let mut span = test_span();
     span.attributes = (0..n)
         .map(|i| KeyValue {
-            key: format!("attr.key.{}", i),
+            key: format!("attr.key.{}", i).into(),
             value: AnyValue::String(format!("value-{}", i)),
         })
         .collect();
@@ -38,10 +38,10 @@ fn test_log() -> LogData {
     LogData {
         time_unix_nano: 1_700_000_000_000_000_000,
         severity_number: SeverityNumber::Info,
-        severity_text: "INFO".to_string(),
+        severity_text: "INFO",
         body: AnyValue::String("request completed successfully".to_string()),
         attributes: vec![KeyValue {
-            key: "service.name".to_string(),
+            key: "service.name".into(),
             value: AnyValue::String("test-svc".to_string()),
         }],
         trace_id: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16],
@@ -52,15 +52,15 @@ fn test_log() -> LogData {
 fn resource_attrs() -> Vec<KeyValue> {
     vec![
         KeyValue {
-            key: "service.name".to_string(),
+            key: "service.name".into(),
             value: AnyValue::String("bench-svc".to_string()),
         },
         KeyValue {
-            key: "service.version".to_string(),
+            key: "service.version".into(),
             value: AnyValue::String("0.1.0".to_string()),
         },
         KeyValue {
-            key: "deployment.environment".to_string(),
+            key: rolly::constants::resource::DEPLOYMENT_ENVIRONMENT_NAME.into(),
             value: AnyValue::String("production".to_string()),
         },
     ]

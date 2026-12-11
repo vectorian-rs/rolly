@@ -5,8 +5,8 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Lightweight Rust observability. Hand-rolled OTLP protobuf over HTTP, built on tracing."
-keywords = ["observability", "tracing", "otlp", "telemetry", "protobuf"]
+description = "Lightweight Rust observability core: hand-rolled OTLP protobuf encoding, metrics and a disk spool, independent of any logging library."
+keywords = ["observability", "otlp", "telemetry", "metrics", "protobuf"]
 categories = ["development-tools::debugging", "development-tools::profiling"]
 readme = "../README.md"
 exclude = [".agent-prompts/", ".claude/", "docs/prds/", "docker-compose.e2e.yaml", "mise.toml"]
@@ -22,8 +22,7 @@ _bench = []   # expose internals for benchmarks; not part of public API
 blake3 = "1"
 crc32c = "0.6.9"
 rand = "0.9"
-tracing = "0.1"
-tracing-subscriber.workspace = true
+url = "2.5"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
@@ -54,6 +53,10 @@ required-features = ["_bench"]
 name = "metrics_encoding"
 harness = false
 required-features = ["_bench"]
+
+[[bench]]
+name = "merge_requests"
+harness = false
 
 [[bench]]
 name = "comparison_otel"

@@ -7,7 +7,7 @@ async fn exporter_queues_and_flushes_without_panic() {
         Some("http://127.0.0.1:1/v1/traces".to_string()),
         Some("http://127.0.0.1:1/v1/logs".to_string()),
     );
-    let exporter = Exporter::start(config).unwrap();
+    let exporter = Exporter::start_unchecked(config, ExporterLimits::default()).unwrap();
 
     exporter.send_traces(vec![0x0A, 0x00]);
     exporter.send_logs(vec![0x0A, 0x00]);
@@ -21,13 +21,39 @@ async fn exporter_flush_completes() {
         Some("http://127.0.0.1:1/v1/traces".to_string()),
         Some("http://127.0.0.1:1/v1/logs".to_string()),
     );
-    let exporter = Exporter::start(config).unwrap();
+    let exporter = Exporter::start_unchecked(config, ExporterLimits::default()).unwrap();
 
     tokio::time::timeout(Duration::from_secs(5), exporter.flush())
         .await
         .expect("flush should complete within timeout");
 
     exporter.shutdown().await;
+}
+
+#[tokio::test]
+async fn an_earlier_shutdown_deadline_shortens_an_existing_drain() {
+    use tokio::{net::TcpListener, time::timeout};
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/v1/traces", listener.local_addr().unwrap());
+    let exporter =
+        Exporter::start_unchecked(test_config(Some(url), None), ExporterLimits::default()).unwrap();
+    let Transport::Http(_, shared) = &exporter.transport else {
+        unreachable!()
+    };
+    exporter.send_traces(vec![0x0a, 0x00]);
+    shared.request_shutdown(Instant::now() + Duration::from_secs(2));
+    // The first drain must be in progress before we tighten its deadline.
+    let (_stalled, _) = timeout(Duration::from_secs(1), listener.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    shared.request_shutdown(Instant::now() + Duration::from_millis(50));
+    let mut stopped = shared.stopped.clone();
+    assert!(timeout(Duration::from_millis(400), stopped.changed())
+        .await
+        .unwrap()
+        .is_err());
 }
 
 #[test]
@@ -37,10 +63,10 @@ fn sends_after_the_worker_is_gone_are_refused_and_counted() {
         .build()
         .unwrap();
     let exporter = runtime.block_on(async {
-        Exporter::start(test_config(
-            Some("http://127.0.0.1:1/v1/traces".to_string()),
-            None,
-        ))
+        Exporter::start_unchecked(
+            test_config(Some("http://127.0.0.1:1/v1/traces".to_string()), None),
+            ExporterLimits::default(),
+        )
         .unwrap()
     });
     let Transport::Http(_, shared) = &exporter.transport else {
@@ -64,7 +90,8 @@ async fn flushes_whose_callers_gave_up_are_skipped() {
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}/v1/traces", listener.local_addr().unwrap());
-    let exporter = Exporter::start(test_config(Some(url), None)).unwrap();
+    let exporter =
+        Exporter::start_unchecked(test_config(Some(url), None), ExporterLimits::default()).unwrap();
 
     // A flush gives up while its upload stalls.
     exporter.send_traces(vec![1; 4]);
@@ -153,8 +180,9 @@ async fn exporter_explicit_flush_drains_batch() {
         flush_interval: Duration::from_secs(60), // long — won't trigger on time
         max_concurrent_exports: 4,
         backpressure_strategy: BackpressureStrategy::Drop,
+        ..ExporterConfig::default()
     };
-    let exporter = Exporter::start(config).unwrap();
+    let exporter = Exporter::start_unchecked(config, ExporterLimits::default()).unwrap();
 
     exporter.send_traces(vec![0x0A, 0x00]);
     exporter.flush().await;
@@ -200,8 +228,9 @@ async fn exporter_shutdown_drains_remaining_batch() {
         flush_interval: Duration::from_secs(60),
         max_concurrent_exports: 4,
         backpressure_strategy: BackpressureStrategy::Drop,
+        ..ExporterConfig::default()
     };
-    let exporter = Exporter::start(config).unwrap();
+    let exporter = Exporter::start_unchecked(config, ExporterLimits::default()).unwrap();
 
     exporter.send_traces(vec![0x0A, 0x00]);
     exporter.shutdown().await;

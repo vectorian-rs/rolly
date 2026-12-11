@@ -4,9 +4,12 @@ use std::collections::{hash_map, HashMap};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use super::attributes::{attrs_hash_unordered, attrs_match, owned_attrs, IdentityBuildHasher};
+use super::attributes::{
+    attrs_hash_unordered, attrs_match, owned_attrs, unique_attrs, IdentityBuildHasher, STACK_ATTRS,
+};
 use super::exemplars::capture_exemplar;
-use super::{lock, Attrs, Exemplar, ExemplarValue, HistogramDataPoint, MetricSnapshot};
+use super::lock;
+use super::snapshot::{Attrs, Exemplar, ExemplarValue, HistogramDataPoint, MetricSnapshot};
 
 // --- Shared metadata and storage ---
 
@@ -136,6 +139,9 @@ impl<P> Series<P> {
         update: impl FnOnce(&mut P),
         init: impl FnOnce() -> P,
     ) {
+        let mut stack = [("", ""); STACK_ATTRS];
+        let attrs = unique_attrs(attrs, &mut stack);
+        let attrs = attrs.as_ref();
         let key = attrs_hash_unordered(attrs); // 0 for no attributes
         let mut data = lock(&self.data);
         if let Some(existing) = data.get_mut(key, attrs) {
@@ -147,10 +153,9 @@ impl<P> Series<P> {
         }
         if data.len() >= self.meta.max_cardinality {
             if !self.overflow_warned.swap(true, Ordering::Relaxed) {
-                tracing::warn!(
-                    metric = self.meta.name,
-                    limit = self.meta.max_cardinality,
-                    "metric cardinality limit reached, dropping new attribute sets"
+                eprintln!(
+                    "rolly: metric {:?}: cardinality limit {} reached; dropping new attribute sets",
+                    self.meta.name, self.meta.max_cardinality
                 );
             }
             return;

@@ -1,0 +1,41 @@
+[package]
+name = "rolly-tracing"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "tracing layer for rolly: spans and events as OTLP traces and logs."
+keywords = ["observability", "tracing", "otlp", "telemetry"]
+categories = ["development-tools::debugging", "development-tools::profiling"]
+readme = "../README.md"
+
+[lints]
+workspace = true
+
+[features]
+default = []
+_bench = ["rolly/_bench"]   # expose internals for benchmarks; not part of public API
+
+[dependencies]
+rolly.workspace = true
+tracing = "0.1"
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+log = "0.4"
+tracing-log = "0.2"
+rolly = { workspace = true, features = ["_bench"] }
+opentelemetry-proto = { workspace = true, features = ["logs", "metrics", "trace"] }
+prost = "0.14"
+stats_alloc = "0.1"
+smallvec = "1"
+tempfile = "3"
+
+[[bench]]
+name = "event_attributes"
+harness = false
+
+[[bench]]
+name = "scaling"
+harness = false

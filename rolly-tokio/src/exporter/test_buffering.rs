@@ -39,7 +39,7 @@ async fn stalled_collector_keeps_the_newest_payloads_within_budget() {
     const COST: usize = 4 + PAYLOAD_OVERHEAD;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
-    let exporter = Exporter::start_with_limits(
+    let exporter = Exporter::start_unchecked(
         ExporterConfig {
             metrics_url: Some(format!("{base}/v1/metrics")),
             traces_url: Some(format!("{base}/v1/traces")),
@@ -49,11 +49,13 @@ async fn stalled_collector_keeps_the_newest_payloads_within_budget() {
             max_concurrent_exports: 2,
             ..ExporterConfig::default()
         },
-        ExporterLimits {
-            max_buffered_bytes: 6 * COST,
-            max_metrics_snapshot_bytes: 4,
-            export_timeout: Duration::from_secs(10),
-            disk: None,
+        {
+            let mut limits = ExporterLimits::default();
+            limits.max_buffered_bytes = 6 * COST;
+            limits.max_metrics_snapshot_bytes = 4;
+            limits.export_timeout = Duration::from_secs(10);
+            limits.disk = None;
+            limits
         },
     )
     .unwrap();
@@ -105,14 +107,17 @@ async fn stalled_collector_keeps_the_newest_payloads_within_budget() {
 async fn a_panicking_snapshot_upload_releases_the_slot() {
     let shared = Arc::new(Shared {
         enabled: [true; 3],
-        buffer: Arc::new(Buffer::new(1024, 1)),
+        buffer: Arc::new(Buffer::new(1024, 1, usize::MAX)),
         snapshots: SnapshotSlot {
             limit: 16,
             state: Mutex::default(),
-            warned_oversized: AtomicBool::new(false),
         },
         wake: Notify::new(),
-        full: AtomicBool::new(false),
+        drops: std::sync::atomic::AtomicU8::new(0),
+        stats: super::stats::Stats::default(),
+        shutdown_timeout: Duration::from_secs(1),
+        shutdown: tokio::sync::watch::channel(None).0,
+        stopped: tokio::sync::watch::channel(()).1,
     });
     shared.snapshots.replace(vec![1], &shared.wake);
     let (_, hold) = shared.take_snapshot().unwrap();
@@ -147,11 +152,12 @@ fn a_full_buffer_never_blocks_producers_on_stderr() {
         .build()
         .unwrap();
     let _context = runtime.enter();
-    let exporter = Exporter::start_with_limits(
+    let exporter = Exporter::start_unchecked(
         test_config(Some("http://127.0.0.1:1/v1/traces".to_string()), None),
-        ExporterLimits {
-            max_buffered_bytes: 2 * (4 + PAYLOAD_OVERHEAD),
-            ..ExporterLimits::default()
+        {
+            let mut limits = ExporterLimits::default();
+            limits.max_buffered_bytes = 2 * (4 + PAYLOAD_OVERHEAD);
+            limits
         },
     )
     .unwrap();
@@ -169,4 +175,43 @@ fn a_full_buffer_never_blocks_producers_on_stderr() {
     let finished = producer.is_finished();
     drop(stderr);
     assert!(finished, "a producer blocked on stderr");
+}
+
+#[tokio::test]
+async fn requests_stay_within_the_request_limit() {
+    use crate::test_http::{accept_request, OK};
+    use tokio::io::AsyncWriteExt;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/v1/traces", listener.local_addr().unwrap());
+    let mut config = test_config(Some(url), None);
+    config.batch_size = 3;
+    let mut limits = ExporterLimits::default();
+    limits.max_request_bytes = 8;
+    let exporter = Exporter::start_unchecked(config, limits).unwrap();
+
+    let before = rolly::telemetry_dropped_total();
+    exporter.send_traces(vec![9; 9]); // larger than any request may be
+    assert!(
+        rolly::telemetry_dropped_total() > before,
+        "counted as dropped"
+    );
+    for byte in 1..=3 {
+        exporter.send_traces(vec![byte; 4]);
+    }
+    // A full batch of three would be 12 bytes: two go together, one waits.
+    let mut bodies = Vec::new();
+    let flush = tokio::spawn({
+        let exporter = exporter.clone();
+        async move { exporter.flush().await }
+    });
+    for _ in 0..2 {
+        let (mut stream, (_, body)) = accept_request(&listener).await;
+        stream.write_all(OK).await.unwrap();
+        bodies.push(body);
+    }
+    flush.await.unwrap();
+    bodies.sort();
+    assert_eq!(bodies, [[[1; 4], [2; 4]].concat(), vec![3; 4]]);
+    exporter.shutdown().await;
 }

@@ -1,10 +1,14 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use rolly::{constants, MetricsExportConfig, MetricsRegistry, TelemetrySink};
+use rolly::{
+    constants, Compression, MetricsExportConfig, MetricsRegistry, OtlpHeaders, TelemetrySink,
+};
 
 use crate::buffer::lock;
 use crate::{ExporterConfig, ExporterLimits, StartError, TelemetryGuard, TokioExporter};
+
+pub(super) const DEFAULT_METRICS_INTERVAL: Duration = Duration::from_secs(60);
 
 pub(super) struct MetricsFlushState {
     config: MetricsExportConfig,
@@ -50,7 +54,18 @@ impl MetricsFlushState {
 }
 
 /// Configuration for standalone metrics export.
+///
+/// Start from [`Self::default`] and assign the fields you want to override.
+/// The `Debug` output shows header names but not their values.
+///
+/// Struct literals, even with struct update syntax, do not compile
+/// outside this crate:
+///
+/// ```compile_fail,E0639
+/// let config = rolly_tokio::MetricsConfig { interval: std::time::Duration::from_secs(1), ..rolly_tokio::MetricsConfig::default() };
+/// ```
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct MetricsConfig {
     pub service_name: String,
     pub service_version: String,
@@ -61,6 +76,10 @@ pub struct MetricsConfig {
     /// `disk` is ignored: this exporter only sends cumulative snapshots,
     /// which are never spooled, and leaves the spool directory to others.
     pub limits: ExporterLimits,
+    /// HTTP headers sent with every request, as in [`ExporterConfig::headers`].
+    pub headers: OtlpHeaders,
+    /// Compression for request bodies. Defaults to none.
+    pub compression: Compression,
 }
 
 impl Default for MetricsConfig {
@@ -70,8 +89,10 @@ impl Default for MetricsConfig {
             service_version: constants::defaults::SERVICE_VERSION.to_string(),
             environment: constants::defaults::ENVIRONMENT.to_string(),
             resource_attributes: Vec::new(),
-            interval: Duration::from_secs(60),
+            interval: DEFAULT_METRICS_INTERVAL,
             limits: ExporterLimits::default(),
+            headers: OtlpHeaders::new(),
+            compression: Compression::None,
         }
     }
 }
@@ -81,28 +102,60 @@ impl Default for MetricsConfig {
 /// [`MetricsRegistry::new()`] for no exemplars, or opt in using
 /// [`MetricsRegistry::with_exemplars()`] with a compatible tracing layer.
 ///
-/// Pass the full metrics URL (including `/v1/metrics`), and call
+/// Pass the full metrics URL (normally ending in `/v1/metrics`). No path is
+/// appended. To build it from a base URL, resolve an [`rolly::OtlpEndpoint`]
+/// with `/v1/metrics` before calling this function. Call
 /// [`TelemetryGuard::shutdown`] to collect once more and drain the exporter.
-pub fn start_metrics(
+/// The endpoint is checked first, as in [`TokioExporter::start_with_limits`].
+pub async fn start_metrics(
     metrics_url: impl Into<String>,
     registry: Arc<MetricsRegistry>,
     config: MetricsConfig,
 ) -> Result<TelemetryGuard, StartError> {
+    let (exporter_config, limits) = metrics_exporter_config(metrics_url.into(), &config)?;
+    let exporter = TokioExporter::start_with_limits(exporter_config, limits).await?;
+    Ok(spawn_metrics(exporter, registry, config))
+}
+
+/// [`start_metrics`] without the endpoint check, for tests whose collector
+/// is deliberately down.
+#[cfg(test)]
+pub(crate) fn start_metrics_unchecked(
+    metrics_url: impl Into<String>,
+    registry: Arc<MetricsRegistry>,
+    config: MetricsConfig,
+) -> Result<TelemetryGuard, StartError> {
+    let (exporter_config, limits) = metrics_exporter_config(metrics_url.into(), &config)?;
+    let exporter = TokioExporter::start_unchecked(exporter_config, limits)?;
+    Ok(spawn_metrics(exporter, registry, config))
+}
+
+fn metrics_exporter_config(
+    metrics_url: String,
+    config: &MetricsConfig,
+) -> Result<(ExporterConfig, ExporterLimits), StartError> {
     if config.interval.is_zero() {
         return Err(StartError::InvalidConfig("metrics interval must be > 0"));
     }
-    let exporter = TokioExporter::start_with_limits(
-        ExporterConfig {
-            metrics_url: Some(metrics_url.into()),
-            // Snapshots wake the worker directly; the batch timer has no work here.
-            flush_interval: config.interval,
-            ..ExporterConfig::default()
-        },
-        ExporterLimits {
-            disk: None,
-            ..config.limits
-        },
-    )?;
+    // Cumulative snapshots are never spooled.
+    let mut limits = config.limits.clone();
+    limits.disk = None;
+    let exporter_config = ExporterConfig {
+        metrics_url: Some(metrics_url),
+        // Snapshots wake the worker directly; the batch timer has no work here.
+        flush_interval: config.interval,
+        headers: config.headers.clone(),
+        compression: config.compression,
+        ..ExporterConfig::default()
+    };
+    Ok((exporter_config, limits))
+}
+
+fn spawn_metrics(
+    exporter: TokioExporter,
+    registry: Arc<MetricsRegistry>,
+    config: MetricsConfig,
+) -> TelemetryGuard {
     let (state, task) = MetricsFlushState::spawn(
         exporter.clone(),
         Some(registry),
@@ -114,7 +167,7 @@ pub fn start_metrics(
         ),
         config.interval,
     );
-    Ok(TelemetryGuard::new(Some(exporter), vec![task], Some(state)))
+    TelemetryGuard::new(Some(exporter), vec![task], Some(state))
 }
 
 pub(super) fn metrics_encoding_config(
@@ -123,14 +176,11 @@ pub(super) fn metrics_encoding_config(
     environment: String,
     resource_attributes: Vec<(String, String)>,
 ) -> MetricsExportConfig {
-    MetricsExportConfig {
-        service_name,
-        service_version,
-        environment,
-        resource_attributes,
-        scope_name: constants::scope::DEFAULT_NAME.to_string(),
-        scope_version: constants::scope::DEFAULT_VERSION.to_string(),
-    }
+    let mut config = MetricsExportConfig::new(service_name);
+    config.service_version = service_version;
+    config.environment = environment;
+    config.resource_attributes = resource_attributes;
+    config
 }
 
 /// Start the metrics aggregation loop as a background tokio task.

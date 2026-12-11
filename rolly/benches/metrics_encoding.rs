@@ -6,15 +6,15 @@ use rolly::bench::*;
 fn resource_attrs() -> Vec<KeyValue> {
     vec![
         KeyValue {
-            key: "service.name".to_string(),
+            key: "service.name".into(),
             value: AnyValue::String("bench-svc".to_string()),
         },
         KeyValue {
-            key: "service.version".to_string(),
+            key: "service.version".into(),
             value: AnyValue::String("0.3.0".to_string()),
         },
         KeyValue {
-            key: "deployment.environment".to_string(),
+            key: rolly::constants::resource::DEPLOYMENT_ENVIRONMENT_NAME.into(),
             value: AnyValue::String("production".to_string()),
         },
     ]
@@ -347,21 +347,50 @@ fn bench_collect(c: &mut Criterion) {
 
     group.bench_function("5_counters_3_labels", |b| {
         b.iter(|| {
-            black_box(registry_small.collect());
+            black_box(collect_metrics(&registry_small));
         });
     });
 
     group.bench_function("50_counters_20_gauges_10_histograms_10_labels", |b| {
         b.iter(|| {
-            black_box(registry_large.collect());
+            black_box(collect_metrics(&registry_large));
         });
     });
 
     group.finish();
 }
 
+fn bench_attribute_order(c: &mut Criterion) {
+    let mut group = c.benchmark_group("attribute_order");
+    for size in [4, 8, 16] {
+        let registry = MetricsRegistry::new();
+        let counter = registry.counter("requests", "requests");
+        let keys: Vec<_> = (0..size).map(|key| format!("k{key:02}")).collect();
+        let sorted: Vec<_> = keys.iter().map(|key| (key.as_str(), "current")).collect();
+        let unsorted: Vec<_> = sorted.iter().rev().copied().collect();
+        let mut duplicate = unsorted.clone();
+        duplicate[0] = (duplicate[size - 1].0, "old");
+        for (case, attrs) in [
+            ("sorted", sorted),
+            ("unsorted", unsorted),
+            ("duplicate", duplicate),
+        ] {
+            counter.add(1, &attrs);
+            group.bench_with_input(
+                criterion::BenchmarkId::new(case, size),
+                &attrs,
+                |b, attrs| {
+                    b.iter(|| counter.add(1, black_box(attrs)));
+                },
+            );
+        }
+    }
+    group.finish();
+}
+
 criterion_group!(
     benches,
+    bench_attribute_order,
     bench_encode_metrics_request,
     bench_encode_gauge_request,
     bench_encode_histogram_request,

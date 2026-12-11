@@ -1,5 +1,8 @@
-use crate::metrics::{CounterDataPoint, Exemplar, ExemplarValue, GaugeDataPoint, MetricSnapshot};
-use crate::otlp_trace::{encode_resource, encode_scope, KeyValue};
+use crate::envelope::Envelope;
+use crate::metrics::snapshot::{
+    CounterDataPoint, Exemplar, ExemplarValue, GaugeDataPoint, HistogramDataPoint, MetricSnapshot,
+};
+use crate::otlp_trace::KeyValue;
 use crate::proto::*;
 
 /// Encode a KeyValue from (String, String) attribute pairs.
@@ -120,7 +123,7 @@ fn encode_gauge_msg(buf: &mut Vec<u8>, data_points: &[GaugeDataPoint], start_tim
 ///   bucket_counts(6), explicit_bounds(7), attributes(9), min(11), max(12)
 fn encode_histogram_data_point(
     buf: &mut Vec<u8>,
-    dp: &crate::metrics::HistogramDataPoint,
+    dp: &HistogramDataPoint,
     boundaries: &[f64],
     start_time_unix_nano: u64,
     time_unix_nano: u64,
@@ -162,7 +165,7 @@ fn encode_histogram_data_point(
 ///   data_points(1), aggregation_temporality(2)
 fn encode_histogram_msg(
     buf: &mut Vec<u8>,
-    data_points: &[crate::metrics::HistogramDataPoint],
+    data_points: &[HistogramDataPoint],
     boundaries: &[f64],
     start_time: u64,
     time: u64,
@@ -180,7 +183,12 @@ fn encode_histogram_msg(
 ///
 /// Metric fields:
 ///   name(1), description(2), unit(3), gauge(5), sum(7), histogram(9)
-fn encode_metric(buf: &mut Vec<u8>, snapshot: &MetricSnapshot, start_time: u64, time: u64) {
+pub(crate) fn encode_metric(
+    buf: &mut Vec<u8>,
+    snapshot: &MetricSnapshot,
+    start_time: u64,
+    time: u64,
+) {
     match snapshot {
         MetricSnapshot::Counter {
             name,
@@ -231,7 +239,7 @@ fn encode_metric(buf: &mut Vec<u8>, snapshot: &MetricSnapshot, start_time: u64, 
 /// Encode a full ExportMetricsServiceRequest.
 ///
 /// Structure:
-///   ExportMetricsServiceRequest { resource_metrics: [ResourceMetrics] }
+///   ExportMetricsServiceRequest { resource_metrics: \[ResourceMetrics\] }
 ///     ResourceMetrics { resource(1), scope_metrics(2) }
 ///       ScopeMetrics { scope(1), metrics(2) }
 pub fn encode_export_metrics_request(
@@ -242,28 +250,11 @@ pub fn encode_export_metrics_request(
     start_time_unix_nano: u64,
     time_unix_nano: u64,
 ) -> Vec<u8> {
-    let mut request_buf = Vec::new();
-    // ResourceMetrics (field 1 of ExportMetricsServiceRequest)
-    encode_message_field_in_place(&mut request_buf, 1, |buf| {
-        // Resource (field 1 of ResourceMetrics)
-        encode_message_field_in_place(buf, 1, |buf| {
-            encode_resource(buf, resource_attrs);
-        });
-        // ScopeMetrics (field 2 of ResourceMetrics)
-        encode_message_field_in_place(buf, 2, |buf| {
-            // InstrumentationScope (field 1 of ScopeMetrics)
-            encode_message_field_in_place(buf, 1, |buf| {
-                encode_scope(buf, scope_name, scope_version);
-            });
-            // Metrics (field 2 of ScopeMetrics, repeated)
-            for snapshot in snapshots {
-                encode_message_field_in_place(buf, 2, |buf| {
-                    encode_metric(buf, snapshot, start_time_unix_nano, time_unix_nano);
-                });
-            }
-        });
-    });
-    request_buf
+    Envelope::new(resource_attrs, scope_name, scope_version).metrics(
+        snapshots,
+        start_time_unix_nano,
+        time_unix_nano,
+    )
 }
 
 #[cfg(test)]

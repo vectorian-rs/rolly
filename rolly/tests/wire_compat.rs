@@ -21,64 +21,6 @@ use rolly::bench::{
 // Helpers
 // ---------------------------------------------------------------------------
 
-#[test]
-fn app_registry_encodes_instrument_units_and_only_captures_opt_in_exemplars() {
-    use opentelemetry_proto::tonic::metrics::v1::metric::Data;
-    use rolly::{
-        collect_and_encode_registry, LayerConfig, MetricsExportConfig, MetricsRegistry, NullSink,
-    };
-    use tracing_subscriber::layer::SubscriberExt;
-
-    let no_exemplars = MetricsRegistry::new();
-    let with_exemplars = MetricsRegistry::with_exemplars();
-    let no_exemplar_counter = no_exemplars.counter_with_unit("requests", "requests", "{request}");
-    let exemplar_counter = with_exemplars.counter_with_unit("requests", "requests", "{request}");
-    let gauge = no_exemplars.gauge_with_unit("buffer.size", "Buffer size", "By");
-    let histogram = no_exemplars.histogram_with_unit("request.time", "Request time", "s", &[0.5]);
-    let layer = rolly::build_layer(&LayerConfig::default(), Arc::new(NullSink));
-    tracing::subscriber::with_default(tracing_subscriber::registry().with(layer), || {
-        let span = tracing::info_span!("request");
-        let _entered = span.enter();
-        no_exemplar_counter.add(1, &[]);
-        exemplar_counter.add(2, &[]);
-        gauge.set(3.0, &[]);
-        histogram.observe(0.25, &[]);
-    });
-    let config = MetricsExportConfig {
-        service_name: "app".into(),
-        service_version: "test".into(),
-        environment: "test".into(),
-        resource_attributes: vec![],
-        scope_name: "test".into(),
-        scope_version: "test".into(),
-    };
-    for (registry, expected_exemplars, expected_metrics) in
-        [(&no_exemplars, 0, 3), (&with_exemplars, 1, 1)]
-    {
-        let payload = collect_and_encode_registry(registry, &config).unwrap();
-        let request = ExportMetricsServiceRequest::decode(payload.as_slice()).unwrap();
-        let metrics = &request.resource_metrics[0].scope_metrics[0].metrics;
-        assert_eq!(metrics.len(), expected_metrics);
-        for metric in metrics {
-            match metric.data.as_ref().unwrap() {
-                Data::Sum(sum) => {
-                    assert_eq!(metric.unit, "{request}");
-                    assert_eq!(sum.data_points[0].exemplars.len(), expected_exemplars);
-                }
-                Data::Gauge(gauge) => {
-                    assert_eq!(metric.unit, "By");
-                    assert!(gauge.data_points[0].exemplars.is_empty());
-                }
-                Data::Histogram(histogram) => {
-                    assert_eq!(metric.unit, "s");
-                    assert!(histogram.data_points[0].exemplars.is_empty());
-                }
-                _ => panic!("unexpected metric data"),
-            }
-        }
-    }
-}
-
 fn resource_attrs() -> Vec<KeyValue> {
     vec![
         KeyValue {
@@ -258,7 +200,7 @@ fn trace_multiple_spans_decode() {
             trace_id: [i as u8; 16],
             span_id: [i as u8 + 10; 8],
             parent_span_id: [0; 8],
-            name: format!("span-{}", i),
+            name: format!("span-{}", i).into(),
             kind: SpanKind::Client,
             start_time_unix_nano: 1000 * (i as u64 + 1),
             end_time_unix_nano: 2000 * (i as u64 + 1),
@@ -288,7 +230,7 @@ fn log_request_decodes_via_prost() {
     let log = LogData {
         time_unix_nano: 5_000_000_000,
         severity_number: SeverityNumber::Warn,
-        severity_text: "WARN".into(),
+        severity_text: "WARN",
         body: AnyValue::String("something happened".into()),
         attributes: vec![KeyValue {
             key: "module".into(),
@@ -346,7 +288,14 @@ fn log_all_severity_levels() {
         let log = LogData {
             time_unix_nano: 1_000_000,
             severity_number: sev,
-            severity_text: format!("{:?}", sev),
+            severity_text: match sev {
+                SeverityNumber::Trace => "TRACE",
+                SeverityNumber::Debug => "DEBUG",
+                SeverityNumber::Info => "INFO",
+                SeverityNumber::Warn => "WARN",
+                SeverityNumber::Error => "ERROR",
+                SeverityNumber::Fatal => "FATAL",
+            },
             body: AnyValue::String("msg".into()),
             attributes: vec![],
             trace_id: [0; 16],
@@ -751,14 +700,11 @@ fn decode_histogram_point(
     for &value in values {
         histogram.observe(value, &[]);
     }
-    let config = MetricsExportConfig {
-        service_name: "app".into(),
-        service_version: "test".into(),
-        environment: "test".into(),
-        resource_attributes: vec![],
-        scope_name: "test".into(),
-        scope_version: "test".into(),
-    };
+    let mut config = MetricsExportConfig::new("app");
+    config.service_version = "test".into();
+    config.environment = "test".into();
+    config.scope_name = "test".into();
+    config.scope_version = "test".into();
     let payload = collect_and_encode_registry(&registry, &config).unwrap();
     let request = ExportMetricsServiceRequest::decode(payload.as_slice()).unwrap();
     match request.resource_metrics[0].scope_metrics[0].metrics[0]

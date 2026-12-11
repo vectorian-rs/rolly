@@ -1,29 +1,37 @@
-//! Runtime-independent telemetry capture, metrics, and OTLP encoding.
+//! Runtime-independent telemetry core: OTLP encoding, metrics, and the
+//! disk spool. Independent of any logging or tracing library: `rolly-tracing`
+//! captures spans and events from `tracing`, and `rolly-tokio` exports.
 
 mod config;
 pub mod constants;
+mod envelope;
+mod headers;
 pub mod metrics;
 mod metrics_export;
-pub(crate) mod otlp_layer;
 pub(crate) mod otlp_log;
 pub(crate) mod otlp_metrics;
 pub(crate) mod otlp_trace;
 pub(crate) mod proto;
+mod resource;
 /// On-disk spool that keeps telemetry while the OTLP collector is unreachable.
 ///
 /// A low-level building block for the runtime crates (`rolly-tokio`,
 /// `rolly-monoio`); applications do not use it directly.
 pub mod spool;
-mod subscriber;
 pub mod trace_id;
 pub(crate) mod use_metrics;
 
-pub use config::{LayerConfig, TelemetryConfig};
-pub use metrics::{counter, gauge, histogram, Counter, Gauge, Histogram, MetricsRegistry};
+pub use config::{
+    Compression, ExporterLimits, InvalidOtlpEndpoint, LogLevel, OtlpEndpoint, TelemetryConfig,
+};
+pub use headers::OtlpHeaders;
+pub use metrics::{
+    counter, gauge, histogram, Counter, Gauge, Histogram, InstrumentOptions, MetricsRegistry,
+};
 pub use metrics_export::{
     collect_and_encode_metrics, collect_and_encode_registry, MetricsExportConfig,
 };
-pub use subscriber::build_layer;
+
 pub use use_metrics::{collect_use_metrics, UseMetricsState};
 
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -74,8 +82,8 @@ pub enum BackpressureStrategy {
 /// Sink for encoded OTLP protobuf payloads.
 ///
 /// This is the single transport boundary for all three OTLP signals.
-/// `OtlpLayer` calls `send_traces()` / `send_logs()` from tracing layer
-/// callbacks on the application's hot path. The runtime-owned metrics
+/// Instrumentation such as `rolly-tracing`'s layer calls `send_traces()` /
+/// `send_logs()` on the application's hot path. The runtime-owned metrics
 /// aggregation loop calls `send_metrics()`.
 ///
 /// Implementations must be non-blocking. If the underlying channel is
@@ -102,20 +110,45 @@ impl TelemetrySink for NullSink {
     fn send_metrics(&self, _data: Vec<u8>) {}
 }
 
+// ── Internals shared by the rolly crates ────────────────────────────────
+
+/// Not public API and not covered by semver. The rolly crates pin each
+/// other's exact versions and use these to build OTLP data.
+#[doc(hidden)]
+pub mod __private {
+    pub use crate::config::DEFAULT_MAX_ATTRIBUTE_VALUE_BYTES;
+    pub use crate::envelope::{merge_requests, Envelope};
+    pub use crate::otlp_log::{LogData, SeverityNumber};
+    pub use crate::otlp_trace::{
+        AnyValue, KeyValue, SpanData, SpanEvent, SpanKind, SpanStatus, StatusCode,
+    };
+    pub use crate::resource::{identity, resource_attributes};
+    pub use crate::trace_id::{
+        hex_to_bytes_16, now_nanos, random_bytes, random_span_id, random_trace_id, should_sample,
+    };
+}
+
 // ── Bench internals ─────────────────────────────────────────────────────
 
 #[cfg(feature = "_bench")]
 #[doc(hidden)]
 pub mod bench {
-    pub use crate::metrics::{
-        counter, gauge, global_registry, histogram, Attrs, Counter, CounterDataPoint, Exemplar,
-        ExemplarValue, Gauge, GaugeDataPoint, Histogram, HistogramDataPoint, MetricSnapshot,
-        MetricsRegistry,
+    pub use crate::metrics::snapshot::{
+        Attrs, CounterDataPoint, Exemplar, ExemplarValue, GaugeDataPoint, HistogramDataPoint,
+        MetricSnapshot,
     };
-    pub fn should_sample(trace_id: [u8; 16], sampling_rate: f64) -> bool {
-        crate::otlp_layer::should_sample(trace_id, sampling_rate)
+    pub use crate::metrics::{
+        counter, gauge, global_registry, histogram, Counter, Gauge, Histogram, MetricsRegistry,
+    };
+
+    /// Collect raw snapshots for benchmarks and wire-format tests.
+    pub fn collect_metrics(registry: &MetricsRegistry) -> Vec<MetricSnapshot> {
+        registry.collect()
     }
-    pub use crate::otlp_layer::{OtlpLayer, OtlpLayerConfig};
+
+    pub fn should_sample(trace_id: [u8; 16], sampling_rate: f64) -> bool {
+        crate::trace_id::should_sample(trace_id, sampling_rate)
+    }
     pub use crate::otlp_log::{encode_export_logs_request, LogData, SeverityNumber};
     pub use crate::otlp_metrics::encode_export_metrics_request;
     pub use crate::otlp_trace::{
@@ -128,7 +161,7 @@ pub mod bench {
 
     #[allow(clippy::result_unit_err)]
     pub fn hex_to_bytes_16(s: &str) -> Result<[u8; 16], ()> {
-        crate::otlp_layer::hex_to_bytes_16(s)
+        crate::trace_id::hex_to_bytes_16(s)
     }
 
     // Thin wrappers for pub(crate) proto functions

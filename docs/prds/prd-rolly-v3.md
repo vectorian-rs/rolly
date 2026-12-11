@@ -13,7 +13,7 @@ rolly is lightweight Rust observability built on `tracing`, with hand-written OT
 | `rolly` | Synchronous, runtime-agnostic core: protobuf encoding, tracing layer, metrics registry, trace IDs, USE collection, and the disk segment store. No async runtime or HTTP-client dependency. |
 | `rolly-tokio` | Tokio HTTP exporter, batching and delivery policy, periodic metrics, opt-in disk replay, initialization helpers, and lifecycle guards. Re-exports the core API. |
 
-`rolly-monoio` is parked at 0.16 in [`rnd/rolly-monoio`](../../rnd/README.md). It is outside workspace builds, tests, dependency checks, and releases. Its existing crates.io publication remains available. Restoring it requires separate implementation and CI work; it does not block 1.0.
+`rolly-monoio` is no longer in the repository; its 0.16 source remains at the `v0.16.0` tag. It is outside workspace builds, tests, dependency checks, and releases. Its existing crates.io publication remains available. Restoring it requires separate implementation and CI work; it does not block 1.0.
 
 Runtime independence is a core boundary, not a promise to ship multiple runtime adapters. Framework middleware, request instrumentation, and trace-context propagation belong to applications/frameworks, not this workspace.
 

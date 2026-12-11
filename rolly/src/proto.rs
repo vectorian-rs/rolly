@@ -174,14 +174,28 @@ fn encode_varint_to_slice(out: &mut [u8; 5], mut val: u64) -> usize {
 
 /// Return the number of bytes a varint-encoded tag occupies.
 fn varint_tag_len(field: u32) -> usize {
-    let tag_val = (field as u64) << 3 | WIRE_TYPE_LENGTH_DELIMITED as u64;
-    let mut v = tag_val;
-    let mut n = 1;
-    while v >= 0x80 {
-        v >>= 7;
-        n += 1;
+    varint_len((field as u64) << 3 | WIRE_TYPE_LENGTH_DELIMITED as u64)
+}
+
+/// Number of bytes `val` takes as a varint.
+fn varint_len(val: u64) -> usize {
+    (64 - (val | 1).leading_zeros() as usize).div_ceil(7)
+}
+
+/// Encoded size of a length-delimited field with a body of `len` bytes, or
+/// 0 for an empty body, which is skipped.
+pub(crate) fn length_delimited_field_len(field: u32, len: usize) -> usize {
+    match len {
+        0 => 0,
+        len => varint_tag_len(field) + varint_len(len as u64) + len,
     }
-    n
+}
+
+/// Encode the tag and length of a length-delimited field whose `len`-byte
+/// body the caller writes next.
+pub(crate) fn encode_length_delimited_header(buf: &mut Vec<u8>, field: u32, len: usize) {
+    encode_tag(buf, field, WIRE_TYPE_LENGTH_DELIMITED);
+    encode_varint(buf, len as u64);
 }
 
 #[cfg(test)]
