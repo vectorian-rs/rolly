@@ -16,10 +16,10 @@ workspace = true
 
 [features]
 default = []
-_bench = []   # expose internals for benchmarks; not part of public API
+_bench = ["dep:blake3"]   # expose internals for benchmarks; not part of public API
 
 [dependencies]
-blake3 = "1"
+blake3 = { version = "1", optional = true }
 crc32c = "0.6.9"
 rand = "0.9"
 url = "2.5"
@@ -28,6 +28,7 @@ url = "2.5"
 libc = "0.2"
 
 [dev-dependencies]
+blake3 = "1"
 criterion = { version = "0.5", features = ["html_reports"] }
 opentelemetry.workspace = true
 opentelemetry_sdk.workspace = true
