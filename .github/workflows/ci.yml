@@ -101,7 +101,7 @@ jobs:
           mkdir -p target/collector-output
           docker run -d --name rolly-collector --user "$(id -u):$(id -g)" \
             -p 127.0.0.1:14318:4318 -p 127.0.0.1:13133:13133 \
-            -v "$PWD/rolly/tests/otel-config.yaml:/etc/otelcol-contrib/config.yaml:ro" \
+            -v "$PWD/rolly-tokio/tests/fixtures/otel-config.yaml:/etc/otelcol-contrib/config.yaml:ro" \
             -v "$PWD/target/collector-output:/out" \
             otel/opentelemetry-collector-contrib:0.147.0
       - run: cargo test -p rolly-tokio --test collector_roundtrip -- --ignored

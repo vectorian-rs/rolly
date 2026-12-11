@@ -53,6 +53,10 @@ prost = "0.14"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "io-util"] }
 toml = "0.8"
 
+[[bench]]
+name = "producer_admission"
+harness = false
+
 # Public API only: runs without the `_bench` feature.
 [[bench]]
 name = "production_path"

@@ -534,11 +534,19 @@ impl std::error::Error for HttpClientError {
 }
 
 #[cfg(test)]
+mod test_batching;
+#[cfg(test)]
 mod test_buffering;
+#[cfg(test)]
+mod test_concurrency;
 #[cfg(test)]
 mod test_control;
 #[cfg(test)]
 mod test_replay;
+#[cfg(test)]
+mod test_startup;
+#[cfg(test)]
+mod test_stats;
 #[cfg(test)]
 mod test_support;
 #[cfg(test)]

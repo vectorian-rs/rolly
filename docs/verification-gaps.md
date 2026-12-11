@@ -34,7 +34,7 @@ docker image inspect timberio/vector:latest-alpine --format '{{json .RepoDigests
 docker compose -f docker-compose.e2e.yaml down -v
 ```
 
-The config mount is `rolly/tests/vector-e2e.yaml`; both Compose and the test use the workspace-root `target/vector-output/`. The test rejects nonempty files from previous runs rather than unlinking files that Vector may already have open. Repeat the stop/clean/start sequence before rerunning.
+The config mount is `rolly-tokio/tests/fixtures/vector-e2e.yaml`; both Compose and the test use the workspace-root `target/vector-output/`. The test rejects nonempty files from previous runs rather than unlinking files that Vector may already have open. Repeat the stop/clean/start sequence before rerunning.
 
 Record the source commit, toolchain, image digest (the Compose tag floats), test exit status, and startup logs with release evidence. A successful run checks decoded traces, logs, and metrics; it does **not** establish bounded overload, drop accounting, outage/restart replay, soak stability, or a shutdown deadline. Those remain separate checks.
 

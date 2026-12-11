@@ -6,7 +6,6 @@ use opentelemetry_proto::tonic::collector::metrics::v1::ExportMetricsServiceRequ
 use opentelemetry_proto::tonic::collector::trace::v1::ExportTraceServiceRequest;
 use opentelemetry_proto::tonic::common::v1::any_value::Value;
 use opentelemetry_proto::tonic::common::v1::KeyValue;
-use opentelemetry_proto::tonic::metrics::v1::{metric::Data, number_data_point};
 use prost::Message;
 use rolly::{collect_and_encode_registry, MetricsExportConfig};
 use rolly::{MetricsRegistry, TelemetrySink};
@@ -137,61 +136,4 @@ fn unique_attributes(attrs: &[KeyValue]) -> BTreeMap<&str, &Value> {
         assert!(previous.is_none(), "duplicate attribute {}", attr.key);
     }
     unique
-}
-
-#[test]
-fn duplicate_metric_keys_are_resolved_before_series_lookup_and_export() {
-    let registry = MetricsRegistry::with_max_cardinality(1);
-    let counter = registry.counter("requests", "");
-    let gauge = registry.gauge("memory", "");
-    let histogram = registry.histogram("duration", "", &[1.0]);
-    let duplicate = [
-        ("route", "/old"),
-        ("method", "GET"),
-        ("route", "/older"),
-        ("route", "/new"),
-    ];
-    let canonical = [("method", "GET"), ("route", "/new")];
-    counter.add(1, &duplicate);
-    counter.add(2, &canonical);
-    gauge.set(1.0, &duplicate);
-    gauge.set(2.0, &canonical);
-    histogram.observe(0.5, &duplicate);
-    histogram.observe(0.5, &canonical);
-
-    let bytes =
-        collect_and_encode_registry(&registry, &MetricsExportConfig::new("example")).unwrap();
-    let request = ExportMetricsServiceRequest::decode(bytes.as_slice()).unwrap();
-    let metrics = &request.resource_metrics[0].scope_metrics[0].metrics;
-    assert_eq!(metrics.len(), 3);
-    for metric in metrics {
-        let attrs = match metric.data.as_ref().unwrap() {
-            Data::Sum(sum) => {
-                assert_eq!(sum.data_points.len(), 1);
-                assert_eq!(
-                    sum.data_points[0].value,
-                    Some(number_data_point::Value::AsInt(3))
-                );
-                &sum.data_points[0].attributes
-            }
-            Data::Gauge(gauge) => {
-                assert_eq!(gauge.data_points.len(), 1);
-                assert_eq!(
-                    gauge.data_points[0].value,
-                    Some(number_data_point::Value::AsDouble(2.0))
-                );
-                &gauge.data_points[0].attributes
-            }
-            Data::Histogram(histogram) => {
-                assert_eq!(histogram.data_points.len(), 1);
-                assert_eq!(histogram.data_points[0].count, 2);
-                &histogram.data_points[0].attributes
-            }
-            other => panic!("unexpected metric data: {other:?}"),
-        };
-        let attrs = unique_attributes(attrs);
-        assert_eq!(attrs.len(), 2);
-        assert_eq!(attrs["route"], &Value::StringValue("/new".into()));
-        assert_eq!(attrs["method"], &Value::StringValue("GET".into()));
-    }
 }

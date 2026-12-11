@@ -3,37 +3,28 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 mod fields;
-use self::fields::{FieldCollector, TraceIdField};
+mod trace_context;
+use self::fields::FieldCollector;
+pub(crate) use trace_context::{MissingTraceContext, SpanFields};
 
 use tracing::level_filters::LevelFilter;
 use tracing::span::{Attributes, Id, Record};
 use tracing::Subscriber;
 use tracing_subscriber::layer::Context;
-use tracing_subscriber::registry::{LookupSpan, SpanRef};
+use tracing_subscriber::registry::LookupSpan;
 use tracing_subscriber::Layer;
 
 use std::sync::Arc;
 
 use rolly::__private::{
-    now_nanos, random_bytes, random_span_id, random_trace_id, resource_attributes, should_sample,
-    AnyValue, Envelope, KeyValue, LogData, SeverityNumber, SpanData, SpanEvent, SpanKind,
-    SpanStatus, StatusCode,
+    now_nanos, random_bytes, resource_attributes, AnyValue, Envelope, KeyValue, LogData,
+    SeverityNumber, SpanData, SpanEvent, SpanKind, SpanStatus, StatusCode,
 };
 
 /// Maximum events stored per span to prevent unbounded memory growth.
 const MAX_SPAN_EVENTS: usize = 128;
 
 // --- Span extensions ---
-
-/// Trace context of a span, read by its children, its logs and metric
-/// exemplars. Every span with trace context has it.
-pub(crate) struct SpanFields {
-    pub(crate) trace_id: [u8; 16],
-    pub(crate) span_id: [u8; 8],
-    pub(crate) parent_span_id: [u8; 8],
-    /// Whether this span (and its descendants) should be exported.
-    pub(crate) sampled: bool,
-}
 
 /// What an exported span collects until it closes. Only spans whose trace is
 /// exported have it, so its presence is the one test for "exported".
@@ -88,8 +79,6 @@ pub struct OtlpLayerConfig<'a> {
     /// Instrumentation scope version. Defaults to the rolly crate version.
     pub scope_version: &'a str,
 }
-
-pub(crate) struct MissingTraceContext;
 
 /// Custom tracing Layer that encodes spans/events as OTLP protobuf and sends via TelemetrySink.
 pub struct OtlpLayer {
@@ -149,18 +138,6 @@ impl OtlpLayer {
         self.max_value = max_value;
         self
     }
-
-    /// Mark a span that has no trace context, so it and its children are
-    /// not exported, and count it as dropped.
-    fn untraced<S>(&self, span: &SpanRef<'_, S>)
-    where
-        S: for<'a> LookupSpan<'a>,
-    {
-        span.extensions_mut().insert(MissingTraceContext);
-        if self.export_traces {
-            rolly::__private::add_dropped_total(1);
-        }
-    }
 }
 
 impl<S> Layer<S> for OtlpLayer
@@ -170,59 +147,11 @@ where
     fn on_new_span(&self, attrs: &Attributes<'_>, id: &Id, ctx: Context<'_, S>) {
         let span = ctx.span(id).expect("span not found");
 
-        let parent_fields = match span.parent() {
-            Some(parent) => {
-                let extensions = parent.extensions();
-                if extensions.get::<MissingTraceContext>().is_some() {
-                    return self.untraced(&span);
-                }
-                extensions
-                    .get::<SpanFields>()
-                    .map(|f| (f.trace_id, f.span_id, f.sampled))
-            }
-            None => None,
-        };
-
-        // Trace ID resolution order:
-        // 1. Inherit from parent span (child spans always share the parent's trace)
-        // 2. Use explicit trace_id attribute from span fields
-        // 3. Generate a new random trace ID for root spans
-        let trace_id = match parent_fields {
-            Some((trace_id, _, _)) => Some(trace_id),
-            None => {
-                let mut explicit = TraceIdField::default();
-                attrs.record(&mut explicit);
-                explicit.0.or_else(|| random_trace_id(self.fill_id))
-            }
-        };
-        let (Some(trace_id), Some(span_id)) = (trace_id, random_span_id(self.fill_id)) else {
-            self.untraced(&span);
-            static WARNED: std::sync::atomic::AtomicBool =
-                std::sync::atomic::AtomicBool::new(false);
-            if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
-                eprintln!(
-                    "rolly: could not generate trace context; affected spans will not be exported"
-                );
-            }
+        let Some(fields) = self.resolve_context(&span, attrs) else {
             return;
         };
-
-        let parent_span_id = parent_fields.map(|(_, id, _)| id).unwrap_or([0u8; 8]);
-
-        // Inherit sampling decision from parent, or make a new one for root spans.
-        let sampled = match parent_fields {
-            Some((_, _, parent_sampled)) => parent_sampled,
-            None => should_sample(trace_id, self.sampling_rate),
-        };
-
-        let fields = SpanFields {
-            trace_id,
-            span_id,
-            parent_span_id,
-            sampled,
-        };
         // A span whose trace is not exported keeps only its trace context.
-        let exported = (self.export_traces && sampled).then(|| {
+        let exported = (self.export_traces && fields.sampled).then(|| {
             let mut visitor = FieldCollector::new(self.max_value, attrs.fields().len());
             attrs.record(&mut visitor);
             ExportedSpan {
@@ -423,7 +352,7 @@ where
 #[cfg(test)]
 mod test_exemplars;
 #[cfg(test)]
-mod test_fields;
+mod test_field_export;
 #[cfg(test)]
 mod test_logs;
 #[cfg(test)]
