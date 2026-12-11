@@ -72,27 +72,52 @@ Use a separate spool per app/process. Use a path without symlinks or `..`; on ma
 
 ## Send to Honeycomb
 
-Create an [Ingest Key](https://docs.honeycomb.io/configure/environments/manage-api-keys/) for a test environment, with permission to create datasets if needed. Use Honeycomb's [OTLP/HTTP endpoint](https://docs.honeycomb.io/send-data/opentelemetry/) for your region. For example, in Bash or Zsh, read the key without putting it into shell history:
+Create an [Ingest Key](https://docs.honeycomb.io/configure/environments/manage-api-keys/) for a test environment, with permission to create datasets if needed. Use Honeycomb's [OTLP/HTTP endpoint](https://docs.honeycomb.io/send-data/opentelemetry/) for your region.
+
+### CLI: send directly
+
+The CLI sends populated OTLP requests without a startup probe. In Bash or Zsh, read the key without putting it into shell history:
 
 ```sh
 unset OTEL_EXPORTER_OTLP_TRACES_ENDPOINT OTEL_EXPORTER_OTLP_LOGS_ENDPOINT OTEL_EXPORTER_OTLP_METRICS_ENDPOINT
-export OTEL_EXPORTER_OTLP_ENDPOINT=https://api.honeycomb.io   # EU: https://api.eu1.honeycomb.io
+HONEYCOMB_OTLP_ENDPOINT=https://api.honeycomb.io   # EU: https://api.eu1.honeycomb.io
 printf 'Honeycomb ingest key: '
 read -rs HONEYCOMB_INGEST_KEY
 printf '\n'
-export OTEL_EXPORTER_OTLP_HEADERS="x-honeycomb-team=${HONEYCOMB_INGEST_KEY}"
-unset HONEYCOMB_INGEST_KEY
-export OTEL_EXPORTER_OTLP_COMPRESSION=gzip
 
 mkdir -p target
 spool=$(mktemp -d "$PWD/target/rolly-cli.XXXXXX")
-ROLLY_DEMO_RUN_ID=honeycomb-cli cargo run --locked -p rolly-example-cli -- "$spool"
-ROLLY_DEMO_RUN_ID=honeycomb-tokio cargo run --locked -p rolly-example-tokio
-
-unset OTEL_EXPORTER_OTLP_HEADERS
+OTEL_EXPORTER_OTLP_ENDPOINT="$HONEYCOMB_OTLP_ENDPOINT" \
+  OTEL_EXPORTER_OTLP_HEADERS="x-honeycomb-team=${HONEYCOMB_INGEST_KEY}" \
+  OTEL_EXPORTER_OTLP_COMPRESSION=gzip ROLLY_DEMO_RUN_ID=honeycomb-cli \
+  cargo run --locked -p rolly-example-cli -- "$spool"
 ```
 
-The header is sent to **every configured endpoint**. Don't leave a Collector or proxy override set when sending a Honeycomb key. The examples accept literal comma-separated `name=value` pairs, not percent-encoded headers. With Honeycomb Classic, consult Honeycomb's instructions for the `x-honeycomb-dataset` header.
+The header is sent to **every configured endpoint**, so keep per-signal overrides unset when using it. The CLI accepts literal comma-separated `name=value` pairs, not percent-encoded headers. With Honeycomb Classic, consult Honeycomb's instructions for the `x-honeycomb-dataset` header.
+
+### Tokio: send through a Collector
+
+Honeycomb accepts populated requests but returns HTTP 400 to the empty OTLP export that the Tokio exporter uses as a startup check. Point the app at a local Collector, which accepts the probe and sends real data to Honeycomb. Stop the file-output demo Collector first if it's still using port 14318. Continue in the same shell:
+
+```sh
+export HONEYCOMB_OTLP_ENDPOINT HONEYCOMB_INGEST_KEY
+docker run --rm -d --name rolly-honeycomb-collector \
+  -p 127.0.0.1:14318:4318 -p 127.0.0.1:18888:8888 \
+  -e HONEYCOMB_OTLP_ENDPOINT -e HONEYCOMB_INGEST_KEY \
+  -v "$PWD/examples/honeycomb-collector.yaml:/etc/otelcol-contrib/config.yaml:ro" \
+  otel/opentelemetry-collector-contrib:0.147.0
+unset HONEYCOMB_INGEST_KEY
+
+# The key belongs on the Collector's outbound connection, not on this request.
+OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:14318 OTEL_EXPORTER_OTLP_HEADERS= \
+  ROLLY_DEMO_RUN_ID=honeycomb-tokio cargo run --locked -p rolly-example-tokio
+
+# Check upstream delivery separately from Rolly's Collector acknowledgments.
+curl -fsS http://127.0.0.1:18888/metrics | grep -E '^otelcol_exporter_(sent|send_failed)_'
+docker stop rolly-honeycomb-collector
+```
+
+If you only ran the CLI, unset `HONEYCOMB_INGEST_KEY` when done.
 
 In Honeycomb, find the `rolly-demo-cli` and `rolly-demo-tokio` services and filter by `demo.run_id`. Check for `process_job` spans with a `validate_job` child and an intentional error; compare a job log's trace ID with its parent job trace ID. Check the [Metrics dataset](https://docs.honeycomb.io/send-data/metrics/application/) for `demo.jobs.completed`, `demo.queue.depth`, and `demo.job.duration`. Process CPU and RSS metrics are Linux-only. The local Collector test checks exemplar IDs on the wire, independently of how a backend displays them.
 

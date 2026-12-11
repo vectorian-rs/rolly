@@ -124,8 +124,8 @@ use rolly_tokio::{init, Compression, OtlpEndpoint, TelemetryConfig};
 
 let mut config = TelemetryConfig::default();
 config.service_name = "my-service".into();
-config.otlp_traces_endpoint = Some(OtlpEndpoint::try_base("https://api.honeycomb.io")?);
-config.otlp_headers = [("x-honeycomb-team", api_key)].into();
+config.otlp_traces_endpoint = Some(OtlpEndpoint::try_base("https://collector.example.com")?);
+config.otlp_headers = [("x-api-key", api_key)].into();
 config.otlp_compression = Compression::Gzip;
 let guard = init(config).await?;
 // Run your service, then drain before stopping Tokio.
@@ -135,6 +135,8 @@ guard.shutdown().await;
 ```
 
 `TokioExporter` and standalone metrics take the same settings as `ExporterConfig::headers`/`compression` and `MetricsConfig::headers`/`compression`.
+
+Honeycomb rejects the Tokio exporter's empty startup probe. For Honeycomb, point the Tokio exporter at an OpenTelemetry Collector configured to forward to Honeycomb. See the [Honeycomb example setup](examples/README.md#send-to-honeycomb).
 
 ### Loading settings from environment variables
 
