@@ -48,10 +48,9 @@ fn child_span_allocations(config: &LayerConfig) -> (usize, usize) {
     })
 }
 
-/// One test: the allocator counts every thread, including the test
-/// harness reporting other tests.
-#[test]
-fn only_exported_spans_copy_their_attributes() {
+// Run without libtest: even with a single test, its reporting thread can
+// allocate while the measured thread is inside a Region.
+fn main() {
     let mut sampled_out = LayerConfig::default();
     sampled_out.sampling_rate = 0.0;
     let (bare, wide) = child_span_allocations(&sampled_out);

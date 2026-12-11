@@ -1,8 +1,7 @@
-#![cfg(feature = "_bench")]
 //! Measures Counter::add throughput under multi-threaded contention.
-//! Run with: cargo test --features _bench --release --test mutex_contention -- --nocapture
+//! Run with: cargo bench -p rolly --bench mutex_contention
 
-use rolly::bench::MetricsRegistry;
+use rolly::MetricsRegistry;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -51,8 +50,7 @@ fn measure_throughput(num_threads: usize, use_attrs: bool) -> (Duration, f64) {
     (*max_duration, throughput)
 }
 
-#[test]
-fn counter_contention_scaling() {
+fn main() {
     let thread_counts = [1, 2, 4, 8];
 
     println!("\n--- Counter::add contention (no attrs) ---");

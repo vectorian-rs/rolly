@@ -1,50 +1,71 @@
+//! Encode OTLP spans, events and the common attribute value types.
+
 use std::borrow::Cow;
 
 use crate::proto::*;
 
 // --- Data types ---
 
+/// Scalar OTLP attribute or log body.
 #[derive(Debug, Clone)]
-#[allow(dead_code)]
 pub enum AnyValue {
+    /// UTF-8 text.
     String(String),
+    /// Signed 64-bit integer.
     Int(i64),
+    /// Boolean flag.
     Bool(bool),
+    /// Double-precision floating-point number.
     Double(f64),
+    /// Opaque byte sequence.
     Bytes(Vec<u8>),
 }
 
+/// Named OTLP attribute.
 #[derive(Debug, Clone)]
 pub struct KeyValue {
     /// Usually a `tracing` field name, which is static.
     pub key: Cow<'static, str>,
+    /// Attribute value.
     pub value: AnyValue,
 }
 
+/// Role of a span in the traced operation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u64)]
-#[allow(dead_code)]
 pub enum SpanKind {
+    /// No role specified.
     Unspecified = 0,
+    /// In-process operation.
     Internal = 1,
+    /// Handling an inbound request.
     Server = 2,
+    /// Making an outbound request.
     Client = 3,
+    /// Producing a message for asynchronous processing.
     Producer = 4,
+    /// Consuming an asynchronous message.
     Consumer = 5,
 }
 
+/// Outcome of a traced operation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u64)]
-#[allow(dead_code)]
 pub enum StatusCode {
+    /// No explicit status.
     Unset = 0,
+    /// Successful operation.
     Ok = 1,
+    /// Failed operation.
     Error = 2,
 }
 
+/// Explicit outcome recorded for a span.
 #[derive(Debug, Clone)]
 pub struct SpanStatus {
+    /// Description of the outcome.
     pub message: String,
+    /// Machine-readable outcome.
     pub code: StatusCode,
 }
 
@@ -53,23 +74,38 @@ pub struct SpanStatus {
 /// OTLP Span.Event proto fields: time_unix_nano(1), name(2), attributes(3).
 #[derive(Debug, Clone)]
 pub struct SpanEvent {
+    /// Time of the event in nanoseconds since the Unix epoch.
     pub time_unix_nano: u64,
+    /// Event name or message.
     pub name: Cow<'static, str>,
+    /// Fields recorded with the event.
     pub attributes: Vec<KeyValue>,
 }
 
+/// Completed span ready for encoding.
 #[derive(Debug, Clone)]
 pub struct SpanData {
+    /// Trace containing this span.
     pub trace_id: [u8; 16],
+    /// Identifier of this span within the trace.
     pub span_id: [u8; 8],
+    /// Parent span identifier, or zero for a root.
     pub parent_span_id: [u8; 8],
+    /// Operation being traced.
     pub name: Cow<'static, str>,
+    /// Role of the operation.
     pub kind: SpanKind,
+    /// Start time in nanoseconds since the Unix epoch.
     pub start_time_unix_nano: u64,
+    /// End time in nanoseconds since the Unix epoch.
     pub end_time_unix_nano: u64,
+    /// Fields recorded on the span.
     pub attributes: Vec<KeyValue>,
+    /// Retained events in recording order.
     pub events: Vec<SpanEvent>,
+    /// Events omitted after reaching the per-span limit.
     pub dropped_events_count: u32,
+    /// Explicit outcome, if one was recorded.
     pub status: Option<SpanStatus>,
 }
 
@@ -84,7 +120,7 @@ pub(crate) fn encode_any_value(buf: &mut Vec<u8>, val: &AnyValue) {
     match val {
         AnyValue::String(s) => encode_string_field(buf, 1, s),
         AnyValue::Bool(b) => encode_varint_field_always(buf, 2, *b as u64),
-        AnyValue::Int(i) => encode_varint_field_always(buf, 3, *i as u64),
+        AnyValue::Int(i) => encode_varint_field_always(buf, 3, i.cast_unsigned()),
         AnyValue::Double(d) => encode_fixed64_field_always(buf, 4, d.to_bits()),
         AnyValue::Bytes(b) => encode_bytes_field(buf, 7, b),
     }

@@ -11,12 +11,13 @@ use tokio::sync::{mpsc, watch};
 use tokio::task::{Id, JoinError, JoinSet};
 use tokio::time::Instant;
 
-use crate::buffer::{lock, Reservation};
+use crate::buffer::Reservation;
 use crate::delivery::{self, Outcome, Verdict};
 use crate::spooler::{Spill, Spooler};
 
+use super::shared::{Drops, Shared, SnapshotHold};
 use super::stats::{Availability, HealthChange};
-use super::{Ack, Shared, SnapshotHold, METRICS, SIGNALS};
+use super::{Ack, METRICS, SIGNALS};
 
 /// Dispatch slot for cumulative snapshots, after the signals in [`SIGNALS`].
 /// Snapshots go to the metrics endpoint.
@@ -33,7 +34,7 @@ pub(super) struct Worker {
     /// The disk spool, if one is configured and open.
     disk: Option<Disk>,
     failures: FailureLog,
-    /// Drop reasons already warned about, as [`super::Drops`] bits.
+    /// Drop reasons already warned about, as [`Drops`] bits.
     warned: u8,
 }
 
@@ -132,12 +133,7 @@ impl Endpoint {
 /// freed and counted instead of waiting for a worker that is gone.
 impl Drop for Worker {
     fn drop(&mut self) {
-        let pending = {
-            let mut state = lock(&self.shared.snapshots.state);
-            state.closed = true;
-            state.pending.take()
-        };
-        rolly::add_dropped_total(self.shared.buffer.discard() + u64::from(pending.is_some()));
+        self.shared.discard_queued();
     }
 }
 
@@ -261,7 +257,42 @@ impl Worker {
         }
     }
 
-    pub(super) async fn run(
+    /// Keep the worker alive until it drains or the earliest requested deadline expires.
+    pub(super) fn spawn(
+        self,
+        rx: mpsc::Receiver<Ack>,
+        shutdown_rx: watch::Receiver<Option<Instant>>,
+        running: watch::Sender<()>,
+        flush_interval: Duration,
+        disk: Option<SpoolConfig>,
+        max_request_bytes: usize,
+    ) {
+        let mut deadline_rx = shutdown_rx.clone();
+        tokio::spawn(async move {
+            let _running = running;
+            let deadline = async move {
+                while let Some(at) = deadline_rx
+                    .wait_for(Option::is_some)
+                    .await
+                    .ok()
+                    .and_then(|value| *value)
+                {
+                    tokio::select! {
+                        biased;
+                        _ = tokio::time::sleep_until(at) => break,
+                        result = deadline_rx.changed() => { if result.is_err() { break; } }
+                    }
+                }
+            };
+            tokio::select! {
+                biased;
+                _ = deadline => tracing::warn!(target: crate::DIAGNOSTICS, "Shutdown deadline expired; discarding unfinished telemetry"),
+                _ = self.run(rx, shutdown_rx, flush_interval, disk, max_request_bytes) => {},
+            }
+        });
+    }
+
+    async fn run(
         mut self,
         mut rx: mpsc::Receiver<Ack>,
         mut shutdown: watch::Receiver<Option<Instant>>,
@@ -319,7 +350,7 @@ impl Worker {
     /// Spooled data is not replayed during a drain.
     async fn drain(&mut self, shutdown: bool) {
         let barrier = if shutdown {
-            lock(&self.shared.snapshots.state).closed = true;
+            self.shared.close_snapshots();
             self.shared.buffer.close()
         } else {
             self.shared.buffer.barrier()
@@ -379,8 +410,7 @@ impl Worker {
                 }
                 None => {}
             }
-            let failed = attempt.filter(|a| a.outcome != Outcome::Delivered);
-            if let Some(attempt) = failed {
+            if let Some(attempt) = attempt.filter(|a| a.outcome.needs_diagnostic()) {
                 if let Some(not_reported) = self.failures.allow(endpoint, now) {
                     // Outcome's Display omits request URLs and untrusted collector text.
                     let (outcome, kept_on_disk) = (&attempt.outcome, attempt.kept_on_disk);
@@ -407,7 +437,7 @@ impl Worker {
     fn warn_about_drops(&mut self) {
         let new = self.shared.drops.load(Ordering::Relaxed) & !self.warned;
         self.warned |= new;
-        for (bit, message) in super::Drops::MESSAGES {
+        for (bit, message) in Drops::MESSAGES {
             if new & bit != 0 {
                 tracing::warn!(target: crate::DIAGNOSTICS, "{message} (counted by telemetry_dropped_total)");
             }
@@ -463,7 +493,7 @@ impl Worker {
         let endpoint = signal.min(METRICS);
         let disk = self.disk.as_ref().filter(|_| signal != SNAPSHOT);
 
-        let mut pending = crate::spooler::PendingLoss(payloads as u64);
+        let mut pending = crate::loss::PendingLoss(payloads as u64);
         if let Some(disk) = disk.filter(|disk| {
             let probe = disk.endpoints[endpoint].probe;
             probe.is_some_and(|probe| probe.hold_back)

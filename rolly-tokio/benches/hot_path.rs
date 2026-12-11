@@ -13,7 +13,7 @@ fn make_dispatch(
     tracing::Dispatch,
     tokio::sync::mpsc::Receiver<ExportMessage>,
 ) {
-    let (exporter, rx) = Exporter::start_test_with_capacity(capacity, BackpressureStrategy::Drop);
+    let (exporter, rx) = Exporter::start_test_with_capacity(capacity);
     let layer = OtlpLayer::new(OtlpLayerConfig {
         sink: Arc::new(exporter),
         service_name: "bench-svc",

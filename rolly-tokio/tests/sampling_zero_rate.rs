@@ -13,10 +13,7 @@ fn sampled_out_produces_only_logs_under_concurrency() {
     const THREADS: usize = 8;
     const EVENTS_PER_THREAD: usize = 500;
     let before = rolly_tokio::telemetry_dropped_total();
-    let (exporter, mut rx) = Exporter::start_test_with_capacity(
-        THREADS * EVENTS_PER_THREAD,
-        rolly_tokio::bench::BackpressureStrategy::Drop,
-    );
+    let (exporter, mut rx) = Exporter::start_test_with_capacity(THREADS * EVENTS_PER_THREAD);
     let layer = OtlpLayer::new(OtlpLayerConfig {
         sink: std::sync::Arc::new(exporter),
         service_name: "sample-test",

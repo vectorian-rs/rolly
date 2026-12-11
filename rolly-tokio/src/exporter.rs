@@ -1,21 +1,25 @@
+//! Exporter configuration, checked startup, and the nonblocking producer handle.
+
+mod shared;
 mod stats;
+
+use self::shared::Shared;
 mod worker;
 
 pub use self::stats::{EndpointStats, ExporterStats};
 
 use std::fmt;
-use std::sync::atomic::{AtomicU8, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
+#[cfg(any(test, feature = "_bench"))]
 use bytes::Bytes;
 use rolly::spool::Signal;
-use tokio::sync::{mpsc, oneshot, watch, Notify};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::Instant;
 
-use crate::buffer::{lock, Buffer, Rejected, PAYLOAD_OVERHEAD};
+use crate::buffer::PAYLOAD_OVERHEAD;
 use crate::delivery;
-pub use rolly::BackpressureStrategy;
 use rolly::{Compression, ExporterLimits, OtlpEndpoint, OtlpHeaders};
 
 use self::worker::Worker;
@@ -40,10 +44,15 @@ const _: () = assert!(
 #[cfg(any(test, feature = "_bench"))]
 #[derive(Debug)]
 pub enum ExportMessage {
+    /// Encoded trace request.
     Traces(Bytes),
+    /// Encoded log request.
     Logs(Bytes),
+    /// Encoded metrics request.
     Metrics(Bytes),
+    /// Flush barrier with acknowledgment channel.
     Flush(oneshot::Sender<()>),
+    /// Shutdown request with acknowledgment channel.
     Shutdown(oneshot::Sender<()>),
 }
 
@@ -61,16 +70,20 @@ pub enum ExportMessage {
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct ExporterConfig {
+    /// Full trace request URL. `None` disables traces.
     pub traces_url: Option<String>,
+    /// Full log request URL. `None` disables logs.
     pub logs_url: Option<String>,
+    /// Full metrics request URL. `None` disables metrics.
     pub metrics_url: Option<String>,
     /// Maximum number of payloads per HTTP batch. Batches are also limited so
     /// uploads in flight stay within half of
     /// [`ExporterLimits::max_buffered_bytes`].
     pub batch_size: usize,
+    /// How often to send a partial batch; must be nonzero.
     pub flush_interval: Duration,
+    /// Maximum concurrent live exports; zero is treated as one.
     pub max_concurrent_exports: usize,
-    pub backpressure_strategy: BackpressureStrategy,
     /// HTTP headers sent with every request, to every endpoint, such as an
     /// API key. Checked by [`OtlpHeaders::validate`] when the exporter
     /// starts. Values are never logged.
@@ -89,7 +102,6 @@ impl Default for ExporterConfig {
             batch_size: 512,
             flush_interval: Duration::from_secs(1),
             max_concurrent_exports: 4,
-            backpressure_strategy: BackpressureStrategy::Drop,
             headers: OtlpHeaders::new(),
             compression: Compression::None,
         }
@@ -102,68 +114,19 @@ pub struct Exporter {
     transport: Transport,
 }
 
+impl fmt::Debug for Exporter {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Exporter")
+            .field("stats", &self.stats())
+            .finish_non_exhaustive()
+    }
+}
+
 #[derive(Clone)]
 enum Transport {
     Http(mpsc::Sender<Ack>, Arc<Shared>),
     #[cfg(any(test, feature = "_bench"))]
     Test(mpsc::Sender<ExportMessage>),
-}
-
-/// State shared by producers and the background worker.
-struct Shared {
-    enabled: [bool; 3],
-    buffer: Arc<Buffer>,
-    snapshots: SnapshotSlot,
-    /// Wakes the worker when a full batch or a snapshot is ready.
-    wake: Notify,
-    /// Why producers have dropped telemetry, as [`Drops`] bits. The worker
-    /// prints one warning per reason: writing to stderr could block the
-    /// producer.
-    drops: AtomicU8,
-    stats: stats::Stats,
-    shutdown_timeout: Duration,
-    shutdown: watch::Sender<Option<Instant>>,
-    stopped: watch::Receiver<()>,
-}
-
-/// Reasons producers drop telemetry, as bits of [`Shared::drops`].
-pub(super) struct Drops;
-
-impl Drops {
-    const FULL: u8 = 1;
-    const OVER_REQUEST_LIMIT: u8 = 2;
-    const OVER_BUDGET: u8 = 4;
-    const SNAPSHOT_TOO_LARGE: u8 = 8;
-    pub(super) const MESSAGES: [(u8, &str); 4] = [
-        (
-            Self::FULL,
-            "Export buffer full; dropping the oldest queued telemetry",
-        ),
-        (
-            Self::OVER_REQUEST_LIMIT,
-            "Dropping telemetry larger than ExporterLimits::max_request_bytes",
-        ),
-        (
-            Self::OVER_BUDGET,
-            "Dropping telemetry larger than half of ExporterLimits::max_buffered_bytes",
-        ),
-        (
-            Self::SNAPSHOT_TOO_LARGE,
-            "Dropping oversized metrics snapshot; raise ExporterLimits::max_metrics_snapshot_bytes or max_request_bytes",
-        ),
-    ];
-}
-
-struct SnapshotSlot {
-    limit: usize,
-    state: Mutex<SnapshotState>,
-}
-
-#[derive(Default)]
-struct SnapshotState {
-    pending: Option<Bytes>,
-    in_flight: bool,
-    closed: bool,
 }
 
 /// A validated exporter with its HTTP client, before the endpoint checks.
@@ -271,26 +234,13 @@ impl Prepared {
         } = self;
         let (shutdown, shutdown_rx) = watch::channel(None);
         let (running, stopped) = watch::channel(());
-        let shared = Arc::new(Shared {
-            enabled: std::array::from_fn(|i| urls[i].is_some()),
-            buffer: Arc::new(Buffer::new(
-                limits.max_buffered_bytes,
-                config.batch_size.max(1),
-                limits.max_request_bytes,
-            )),
-            snapshots: SnapshotSlot {
-                limit: limits
-                    .max_metrics_snapshot_bytes
-                    .min(limits.max_request_bytes),
-                state: Mutex::default(),
-            },
-            wake: Notify::new(),
-            drops: AtomicU8::new(0),
-            stats: stats::Stats::default(),
-            shutdown_timeout: limits.shutdown_timeout,
+        let shared = Arc::new(Shared::new(
+            std::array::from_fn(|i| urls[i].is_some()),
+            &config,
+            &limits,
             shutdown,
             stopped,
-        });
+        ));
         let (tx, rx) = mpsc::channel(CONTROL_CAPACITY);
         let worker = Worker::new(
             client,
@@ -300,41 +250,17 @@ impl Prepared {
             config.max_concurrent_exports.max(1),
             limits.export_timeout,
         );
-        let mut deadline_rx = shutdown_rx.clone();
-        tokio::spawn(async move {
-            let _running = running;
-            let deadline = async move {
-                while let Some(at) = deadline_rx
-                    .wait_for(Option::is_some)
-                    .await
-                    .ok()
-                    .and_then(|value| *value)
-                {
-                    tokio::select! {
-                        biased;
-                        _ = tokio::time::sleep_until(at) => break,
-                        result = deadline_rx.changed() => { if result.is_err() { break; } }
-                    }
-                }
-            };
-            tokio::select! {
-                biased;
-                _ = deadline => tracing::warn!(target: crate::DIAGNOSTICS, "Shutdown deadline expired; discarding unfinished telemetry"),
-                _ = worker.run(rx, shutdown_rx, config.flush_interval, limits.disk, limits.max_request_bytes) => {},
-            }
-        });
+        worker.spawn(
+            rx,
+            shutdown_rx,
+            running,
+            config.flush_interval,
+            limits.disk,
+            limits.max_request_bytes,
+        );
         Exporter {
             transport: Transport::Http(tx, shared),
         }
-    }
-}
-
-/// Marks the snapshot upload finished when dropped, even if the upload panics.
-struct SnapshotHold(Arc<Shared>);
-
-impl Drop for SnapshotHold {
-    fn drop(&mut self) {
-        lock(&self.0.snapshots.state).in_flight = false;
     }
 }
 
@@ -407,16 +333,13 @@ impl Exporter {
     #[cfg(any(test, feature = "_bench"))]
     #[doc(hidden)]
     pub fn start_test() -> (Self, mpsc::Receiver<ExportMessage>) {
-        Self::start_test_with_capacity(64, BackpressureStrategy::Drop)
+        Self::start_test_with_capacity(64)
     }
 
     /// Create a test exporter with a specific channel capacity.
     #[cfg(any(test, feature = "_bench"))]
     #[doc(hidden)]
-    pub fn start_test_with_capacity(
-        capacity: usize,
-        _strategy: BackpressureStrategy,
-    ) -> (Self, mpsc::Receiver<ExportMessage>) {
+    pub fn start_test_with_capacity(capacity: usize) -> (Self, mpsc::Receiver<ExportMessage>) {
         let (tx, rx) = mpsc::channel(capacity);
         (
             Self {
@@ -468,7 +391,7 @@ impl Exporter {
                 u64::from(tx.try_send(message).is_err())
             }
         };
-        rolly::add_dropped_total(dropped);
+        rolly::__private::add_dropped_total(dropped);
     }
 
     // Only the built-in collector can assert that every submission contains
@@ -485,8 +408,8 @@ impl Exporter {
     /// Wait until everything queued so far has been sent, or written to the
     /// disk spool, and those jobs have finished. While an endpoint looks
     /// unavailable its batches go to disk untried; a flush does not replay
-    /// spooled data. Failures and partial rejections are reported to
-    /// stderr. A flush whose caller stops waiting before the exporter gets
+    /// spooled data. Failures and partial rejections are reported through
+    /// tracing diagnostics. A flush whose caller stops waiting before the exporter gets
     /// to it is skipped. Waits for control queue capacity if other requests
     /// are pending.
     pub async fn flush(&self) {
@@ -607,84 +530,6 @@ impl fmt::Display for HttpClientError {
 impl std::error::Error for HttpClientError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         Some(&self.0)
-    }
-}
-
-impl Shared {
-    /// `shutdown_timeout` from now; `Prepared::new` caps it at an hour.
-    fn shutdown_deadline(&self) -> Instant {
-        Instant::now() + self.shutdown_timeout
-    }
-
-    fn request_shutdown(&self, deadline: Instant) -> Instant {
-        self.shutdown.send_if_modified(|current| {
-            if current.is_some_and(|at| at <= deadline) {
-                return false;
-            }
-            *current = Some(deadline);
-            true
-        });
-        self.shutdown.borrow().unwrap_or(deadline)
-    }
-
-    /// Queue a payload; returns how many payloads were dropped.
-    fn push(&self, signal: usize, data: Vec<u8>) -> u64 {
-        if !self.enabled[signal] {
-            return 0;
-        }
-        match self.buffer.push(signal, data, &self.wake) {
-            Ok(0) => 0,
-            Ok(evicted) => self.dropped(Drops::FULL, evicted),
-            Err(Rejected::OverRequestLimit) => self.dropped(Drops::OVER_REQUEST_LIMIT, 1),
-            Err(Rejected::OverBudget) => self.dropped(Drops::OVER_BUDGET, 1),
-            // Sent after shutdown: counted, with nothing to warn about.
-            Err(Rejected::Closed) => 1,
-        }
-    }
-
-    /// Note why `count` payloads were dropped. The first time for a reason,
-    /// wake the worker so its warning is not held back until the next tick.
-    fn dropped(&self, reason: u8, count: u64) -> u64 {
-        if self.drops.fetch_or(reason, Ordering::Relaxed) & reason == 0 {
-            self.wake.notify_one();
-        }
-        count
-    }
-
-    fn replace_snapshot(&self, data: Vec<u8>) {
-        if data.len() > self.snapshots.limit {
-            rolly::add_dropped_total(self.dropped(Drops::SNAPSHOT_TOO_LARGE, 1));
-            return;
-        }
-        self.snapshots.replace(data, &self.wake);
-    }
-
-    fn take_snapshot(self: &Arc<Self>) -> Option<(Bytes, SnapshotHold)> {
-        let mut state = lock(&self.snapshots.state);
-        if state.in_flight {
-            return None;
-        }
-        let body = state.pending.take()?;
-        state.in_flight = true;
-        Some((body, SnapshotHold(self.clone())))
-    }
-}
-
-impl SnapshotSlot {
-    fn replace(&self, data: Vec<u8>, wake: &Notify) {
-        // Convert outside the lock; the worker takes it on every loop pass.
-        let data = Bytes::from(data.into_boxed_slice());
-        let mut state = lock(&self.state);
-        if state.closed {
-            rolly::increment_dropped_total();
-            return;
-        }
-        // Coalescing is intentional: the newer snapshot carries the cumulative
-        // values. Older exemplars and intermediate gauge values may be lost.
-        let previous = state.pending.replace(data);
-        drop(state);
-        drop(previous);
-        wake.notify_one();
     }
 }
 

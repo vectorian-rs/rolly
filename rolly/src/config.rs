@@ -7,7 +7,7 @@ pub use endpoint::{InvalidOtlpEndpoint, OtlpEndpoint};
 use std::time::Duration;
 
 use crate::spool::SpoolConfig;
-use crate::{constants, BackpressureStrategy, OtlpHeaders};
+use crate::{constants, OtlpHeaders};
 
 /// Compression applied to OTLP/HTTP request bodies.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -42,7 +42,12 @@ pub enum LogLevel {
 /// Default for `max_attribute_value_bytes`.
 pub const DEFAULT_MAX_ATTRIBUTE_VALUE_BYTES: usize = 32 * 1024;
 
-/// Configuration for the telemetry stack.
+/// Configuration shared by the telemetry frontend and exporter.
+///
+/// This type lives in core so applications can build one configuration without
+/// depending on a particular subscriber. Core stores the capture settings as
+/// data; the tracing frontend implements stderr filtering, trace sampling and
+/// field truncation. Core itself installs no subscriber and reads no `RUST_LOG`.
 ///
 /// Start from [`Self::default`], then assign any fields you want to
 /// override. rolly never reads environment variables or config files, except
@@ -75,8 +80,11 @@ pub const DEFAULT_MAX_ATTRIBUTE_VALUE_BYTES: usize = 32 * 1024;
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct TelemetryConfig {
+    /// Service name exported as `service.name`.
     pub service_name: String,
+    /// Service version exported as `service.version`.
     pub service_version: String,
+    /// Deployment reported as `deployment.environment.name`.
     pub environment: String,
     /// OTLP/HTTP endpoint for traces. `None` disables trace export.
     pub otlp_traces_endpoint: Option<OtlpEndpoint>,
@@ -98,9 +106,6 @@ pub struct TelemetryConfig {
     /// same decision across services. Log and metric export are independent of this setting.
     /// Defaults to 1.0 (no sampling) if None.
     pub sampling_rate: Option<f64>,
-    /// What to do when the export channel is full.
-    /// Defaults to `BackpressureStrategy::Drop`.
-    pub backpressure_strategy: BackpressureStrategy,
     /// Custom OTel resource attributes. The last value for a key wins;
     /// custom values can override generated resource attributes.
     pub resource_attributes: Vec<(String, String)>,
@@ -134,7 +139,6 @@ impl Default for TelemetryConfig {
             use_metrics_interval: None,
             metrics_flush_interval: None,
             sampling_rate: None,
-            backpressure_strategy: BackpressureStrategy::Drop,
             resource_attributes: Vec::new(),
             otlp_headers: OtlpHeaders::new(),
             otlp_compression: Compression::None,

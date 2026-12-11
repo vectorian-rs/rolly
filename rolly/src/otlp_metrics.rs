@@ -1,3 +1,5 @@
+//! Encode cumulative instrument snapshots as OTLP metric data points.
+
 use crate::envelope::Envelope;
 use crate::metrics::snapshot::{
     CounterDataPoint, Exemplar, ExemplarValue, GaugeDataPoint, HistogramDataPoint, MetricSnapshot,
@@ -25,7 +27,7 @@ fn encode_exemplar(buf: &mut Vec<u8>, exemplar: &Exemplar) {
             encode_fixed64_field_always(buf, 3, v.to_bits());
         }
         ExemplarValue::Int(v) => {
-            encode_fixed64_field_always(buf, 6, v as u64);
+            encode_fixed64_field_always(buf, 6, v.cast_unsigned());
         }
     }
     encode_bytes_field(buf, 4, &exemplar.span_id);
@@ -52,7 +54,7 @@ fn encode_counter_data_point(
         });
     }
     // as_int: field 6, fixed64 (sfixed64 on the wire)
-    encode_fixed64_field_always(buf, 6, value as u64);
+    encode_fixed64_field_always(buf, 6, value.cast_unsigned());
     for (k, v) in attrs {
         encode_message_field_in_place(buf, 7, |buf| {
             encode_attr_key_value(buf, k, v);

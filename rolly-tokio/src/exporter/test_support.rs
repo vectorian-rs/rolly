@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use super::{BackpressureStrategy, ExporterConfig};
+use super::ExporterConfig;
 
 pub(super) fn test_config(traces_url: Option<String>, logs_url: Option<String>) -> ExporterConfig {
     ExporterConfig {
@@ -10,7 +10,6 @@ pub(super) fn test_config(traces_url: Option<String>, logs_url: Option<String>) 
         batch_size: 512,
         flush_interval: Duration::from_secs(60),
         max_concurrent_exports: 4,
-        backpressure_strategy: BackpressureStrategy::Drop,
         ..ExporterConfig::default()
     }
 }

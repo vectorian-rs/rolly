@@ -5,7 +5,7 @@
 use std::sync::{Arc, Barrier};
 use std::time::Instant;
 
-use rolly_tokio::bench::{BackpressureStrategy, Exporter, OtlpLayer, OtlpLayerConfig};
+use rolly_tokio::bench::{Exporter, OtlpLayer, OtlpLayerConfig};
 use tracing_subscriber::layer::SubscriberExt;
 
 /// Create a Dispatch backed by an OtlpLayer with a test exporter of the given capacity
@@ -16,12 +16,11 @@ fn make_dispatch(
     export_traces: bool,
     export_logs: bool,
     sampling_rate: f64,
-    strategy: BackpressureStrategy,
 ) -> (
     tracing::Dispatch,
     tokio::sync::mpsc::Receiver<rolly_tokio::bench::ExportMessage>,
 ) {
-    let (exporter, rx) = Exporter::start_test_with_capacity(capacity, strategy);
+    let (exporter, rx) = Exporter::start_test_with_capacity(capacity);
     let layer = OtlpLayer::new(OtlpLayerConfig {
         sink: std::sync::Arc::new(exporter),
         service_name: "bp-test",
@@ -41,7 +40,7 @@ fn make_dispatch(
 #[test]
 fn hot_path_does_not_block_when_channel_full() {
     let before = rolly_tokio::telemetry_dropped_total();
-    let (dispatch, _rx) = make_dispatch(4, true, false, 1.0, BackpressureStrategy::Drop);
+    let (dispatch, _rx) = make_dispatch(4, true, false, 1.0);
 
     let start = Instant::now();
     tracing::dispatcher::with_default(&dispatch, || {
@@ -68,7 +67,7 @@ fn hot_path_does_not_block_when_channel_full() {
 #[test]
 fn hot_path_nonblocking_under_concurrent_pressure() {
     let before = rolly_tokio::telemetry_dropped_total();
-    let (dispatch, _rx) = make_dispatch(4, true, false, 1.0, BackpressureStrategy::Drop);
+    let (dispatch, _rx) = make_dispatch(4, true, false, 1.0);
     let barrier = Arc::new(Barrier::new(8));
 
     let handles: Vec<_> = (0..8)
@@ -107,7 +106,7 @@ fn hot_path_nonblocking_under_concurrent_pressure() {
 
 #[test]
 fn dropped_total_increments_accurately() {
-    let (dispatch, _rx) = make_dispatch(1, true, false, 1.0, BackpressureStrategy::Drop);
+    let (dispatch, _rx) = make_dispatch(1, true, false, 1.0);
 
     // Fill the single-capacity channel with one span
     tracing::dispatcher::with_default(&dispatch, || {
@@ -131,7 +130,7 @@ fn dropped_total_increments_accurately() {
 
 #[test]
 fn per_span_p99_latency_stays_bounded_under_backpressure() {
-    let (dispatch, _rx) = make_dispatch(4, true, false, 1.0, BackpressureStrategy::Drop);
+    let (dispatch, _rx) = make_dispatch(4, true, false, 1.0);
 
     // Pre-fill the channel so all subsequent sends hit try_send failure path.
     tracing::dispatcher::with_default(&dispatch, || {
@@ -177,7 +176,7 @@ fn per_span_p99_latency_stays_bounded_under_backpressure() {
 
 #[test]
 fn no_thread_starves_under_sustained_backpressure() {
-    let (dispatch, _rx) = make_dispatch(4, true, true, 1.0, BackpressureStrategy::Drop);
+    let (dispatch, _rx) = make_dispatch(4, true, true, 1.0);
     let barrier = Arc::new(Barrier::new(8));
     let spans_per_thread = 2000;
 
@@ -233,7 +232,7 @@ fn no_thread_starves_under_sustained_backpressure() {
 #[test]
 fn events_also_nonblocking_under_backpressure() {
     let before = rolly_tokio::telemetry_dropped_total();
-    let (dispatch, _rx) = make_dispatch(2, false, true, 1.0, BackpressureStrategy::Drop);
+    let (dispatch, _rx) = make_dispatch(2, false, true, 1.0);
 
     let start = Instant::now();
     tracing::dispatcher::with_default(&dispatch, || {

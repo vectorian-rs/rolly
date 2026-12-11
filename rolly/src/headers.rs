@@ -30,6 +30,25 @@ const RESERVED: [&str; 6] = [
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct OtlpHeaders(Vec<(String, String)>);
 
+/// Invalid OTLP request headers. Neither names nor values are included in diagnostics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InvalidOtlpHeaders(&'static str);
+
+impl InvalidOtlpHeaders {
+    /// A diagnostic that is safe to log.
+    pub fn as_str(&self) -> &'static str {
+        self.0
+    }
+}
+
+impl fmt::Display for InvalidOtlpHeaders {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+impl std::error::Error for InvalidOtlpHeaders {}
+
 impl OtlpHeaders {
     /// No headers.
     pub fn new() -> Self {
@@ -58,23 +77,27 @@ impl OtlpHeaders {
     /// `Transfer-Encoding`, which the exporter sets itself, and that no value
     /// contains control characters other than tab. The error never includes
     /// a value.
-    pub fn validate(&self) -> Result<(), &'static str> {
+    pub fn validate(&self) -> Result<(), InvalidOtlpHeaders> {
         let token = |b: u8| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b);
         for (name, value) in &self.0 {
             if name.is_empty() || !name.bytes().all(token) {
-                return Err("OTLP header names must be HTTP tokens");
+                return Err(InvalidOtlpHeaders("OTLP header names must be HTTP tokens"));
             }
             if RESERVED
                 .iter()
                 .any(|reserved| name.eq_ignore_ascii_case(reserved))
             {
-                return Err("OTLP headers cannot set connection, content or host headers");
+                return Err(InvalidOtlpHeaders(
+                    "OTLP headers cannot set connection, content or host headers",
+                ));
             }
             if !value
                 .bytes()
                 .all(|b| b == b'\t' || (b >= 0x20 && b != 0x7f))
             {
-                return Err("OTLP header values must not contain control characters");
+                return Err(InvalidOtlpHeaders(
+                    "OTLP header values must not contain control characters",
+                ));
             }
         }
         Ok(())

@@ -32,7 +32,7 @@ pub(crate) fn parse(body: &[u8]) -> Ack {
         (1, Value::Bytes(partial_success)) => {
             fields(partial_success, |field, value| match (field, value) {
                 (1, Value::Varint(count)) => {
-                    rejected = count as i64;
+                    rejected = count.cast_signed();
                     Some(())
                 }
                 (2, Value::Bytes(message)) => {

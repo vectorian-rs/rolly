@@ -13,9 +13,10 @@ pub(super) const COUNT_BUFFER: usize = 64 * 1024;
 
 /// Write a header and payload; a failed write may leave a torn record.
 pub(super) fn write_record(file: &mut impl Write, record: &[u8], items: u32) -> io::Result<()> {
-    // `Spool::append` checked that the length fits in a u32.
+    let len = u32::try_from(record.len())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "record length exceeds u32"))?;
     let mut header = [0; HEADER_LEN];
-    header[..4].copy_from_slice(&(record.len() as u32).to_le_bytes());
+    header[..4].copy_from_slice(&len.to_le_bytes());
     header[4..8].copy_from_slice(&items.to_le_bytes());
     let crc = crc32c(&[&header[4..8], record]);
     header[8..].copy_from_slice(&crc.to_le_bytes());
@@ -84,14 +85,23 @@ pub(super) fn read_records(
             result => result?,
         }
         let (len, items, crc) = parse_header(&header);
-        if chunk.records != 0 && (max_bytes == 0 || chunk.body.len() + len as usize > max_bytes) {
+        if chunk.records != 0
+            && (max_bytes == 0
+                || chunk
+                    .body
+                    .len()
+                    .checked_add(len as usize)
+                    .is_none_or(|total| total > max_bytes))
+        {
             break;
         }
         let start = chunk.body.len();
         // Bounded by what the segment holds, so a corrupt length cannot make
         // this allocate more.
         let left = size.saturating_sub(chunk.end + HEADER_LEN as u64);
-        chunk.body.reserve(u64::from(len).min(left) as usize);
+        chunk
+            .body
+            .reserve((len as usize).min(usize::try_from(left).unwrap_or(usize::MAX)));
         reader
             .by_ref()
             .take(u64::from(len))
@@ -103,7 +113,7 @@ pub(super) fn read_records(
         }
         chunk.items += u64::from(items);
         chunk.records += 1;
-        chunk.end += (HEADER_LEN + len as usize) as u64;
+        chunk.end += HEADER_LEN as u64 + u64::from(len);
     }
     Ok(false)
 }

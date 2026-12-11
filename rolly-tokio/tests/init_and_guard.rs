@@ -7,8 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use rolly_tokio::{
-    BackpressureStrategy, ExporterConfig, LayerConfig, MetricsExportConfig, NullSink,
-    TelemetrySink, TokioExporter,
+    ExporterConfig, LayerConfig, MetricsExportConfig, NullSink, TelemetrySink, TokioExporter,
 };
 use tokio::net::TcpListener;
 use tracing_subscriber::layer::SubscriberExt;
@@ -33,7 +32,17 @@ async fn tokio_exporter_implements_telemetry_sink() {
     sink.send_metrics(vec![7, 8, 9]);
 
     exporter.flush().await;
-    exporter.shutdown().await;
+    let stats = exporter.stats();
+    assert!(stats.traces.configured);
+    assert_eq!(stats.traces.exports_accepted, 1);
+    assert_eq!(stats.traces.exports_failed, 0);
+    assert_eq!(stats.traces.queued_bytes, 0);
+    assert_eq!(stats.in_flight_bytes, 0);
+    assert!(!stats.logs.configured);
+    assert!(!stats.metrics.configured);
+    let guard = rolly_tokio::TelemetryGuard::from(exporter);
+    assert_eq!(guard.exporter_stats().unwrap().traces, stats.traces);
+    guard.shutdown().await;
 }
 
 // ─── ExporterConfig::default ───
@@ -47,7 +56,6 @@ fn exporter_config_default_has_correct_values() {
     assert_eq!(config.batch_size, 512);
     assert_eq!(config.flush_interval, Duration::from_secs(1));
     assert_eq!(config.max_concurrent_exports, 4);
-    assert_eq!(config.backpressure_strategy, BackpressureStrategy::Drop);
     let limits = rolly_tokio::ExporterLimits::default();
     assert_eq!(limits.max_buffered_bytes, 8 * 1024 * 1024);
     assert_eq!(limits.max_metrics_snapshot_bytes, 4 * 1024 * 1024);
@@ -177,7 +185,7 @@ async fn spawn_metrics_loop_sends_metrics_through_sink() {
 // ─── build_layer composability ───
 
 #[test]
-fn build_layer_with_null_sink_works() {
+fn build_layer_composes_after_an_application_layer() {
     let mut config = LayerConfig::default();
     config.export_traces = false;
     config.export_logs = false;
@@ -186,7 +194,9 @@ fn build_layer_with_null_sink_works() {
     config.environment = "test".into();
     config.scope_version = "test".to_string();
     let layer = rolly_tokio::build_layer(&config, Arc::new(NullSink));
-    let subscriber = tracing_subscriber::registry().with(layer);
+    let subscriber = tracing_subscriber::registry()
+        .with(tracing_subscriber::fmt::layer().with_writer(std::io::sink))
+        .with(layer);
     let _guard = tracing::subscriber::set_default(subscriber);
 
     tracing::info!("hello from null sink");

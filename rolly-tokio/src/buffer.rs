@@ -8,19 +8,15 @@
 //! flight are never dropped and may use at most half of the budget, so the
 //! application always has room for new data.
 
+use crate::sync::lock;
 use std::collections::VecDeque;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
 use tokio::sync::Notify;
 
 /// Bookkeeping cost charged for every payload on top of its length.
 pub(crate) const PAYLOAD_OVERHEAD: usize = 64;
-
-/// Recover from a poisoned lock: telemetry must never crash the application.
-pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
-}
 
 pub(crate) struct Buffer {
     limit: usize,
