@@ -24,7 +24,7 @@ pub(crate) mod use_metrics;
 pub use config::{
     Compression, ExporterLimits, InvalidOtlpEndpoint, LogLevel, OtlpEndpoint, TelemetryConfig,
 };
-pub use headers::OtlpHeaders;
+pub use headers::{InvalidOtlpHeaders, OtlpHeaders};
 pub use metrics::{
     counter, gauge, histogram, Counter, Gauge, Histogram, InstrumentOptions, MetricsRegistry,
 };

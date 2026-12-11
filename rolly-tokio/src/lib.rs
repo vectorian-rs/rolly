@@ -40,8 +40,9 @@ pub use probe::{EndpointCheck, EndpointError};
 pub use rolly::{
     collect_and_encode_metrics, collect_and_encode_registry, collect_use_metrics, counter, gauge,
     histogram, telemetry_dropped_total, Compression, Counter, ExporterLimits, Gauge, Histogram,
-    InstrumentOptions, InvalidOtlpEndpoint, LogLevel, MetricsExportConfig, MetricsRegistry,
-    NullSink, OtlpEndpoint, OtlpHeaders, TelemetryConfig, TelemetrySink, UseMetricsState,
+    InstrumentOptions, InvalidOtlpEndpoint, InvalidOtlpHeaders, LogLevel, MetricsExportConfig,
+    MetricsRegistry, NullSink, OtlpEndpoint, OtlpHeaders, TelemetryConfig, TelemetrySink,
+    UseMetricsState,
 };
 
 /// Disk spool settings for the Tokio exporter.

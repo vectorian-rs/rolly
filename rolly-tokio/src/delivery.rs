@@ -146,7 +146,7 @@ impl From<Ack> for Outcome {
 /// client's header map. Values are marked sensitive so the HTTP stack never
 /// indexes or prints them. Errors never include a value.
 pub(crate) fn headers(headers: &OtlpHeaders) -> Result<HeaderMap, &'static str> {
-    headers.validate()?;
+    headers.validate().map_err(|error| error.as_str())?;
     let mut map = HeaderMap::new();
     for (name, value) in headers.iter() {
         // Cannot fail after validation; the HTTP crate's rules are the same.
