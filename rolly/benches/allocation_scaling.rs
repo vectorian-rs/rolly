@@ -447,7 +447,7 @@ struct TableRow {
     otel_ns: Option<f64>,
 }
 
-fn render_svg(scenarios: &[ScenarioResults]) {
+fn render_svg(scenarios: &[ScenarioResults], path: &std::path::Path) {
     use std::fmt::Write;
 
     // Pair rolly scenarios with their OTel counterparts at N=10,000
@@ -693,8 +693,8 @@ fn render_svg(scenarios: &[ScenarioResults]) {
 
     writeln!(svg, "</svg>").unwrap();
 
-    std::fs::write("docs/illustration/allocation-scaling.svg", &svg).unwrap();
-    println!("Rendered docs/illustration/allocation-scaling.svg");
+    std::fs::write(path, &svg).unwrap();
+    println!("Rendered {}", path.display());
 }
 
 // ---------------------------------------------------------------------------
@@ -820,8 +820,10 @@ fn main() -> ExitCode {
         });
     }
 
-    // Render SVG visualization
-    render_svg(&all_scenarios);
+    // Keep the historical SVG intact unless an output file is requested.
+    if let Some(path) = std::env::var_os("ROLLY_BENCH_SVG") {
+        render_svg(&all_scenarios, std::path::Path::new(&path));
+    }
 
     if all_pass {
         println!("All allocation scaling checks passed.");
