@@ -84,6 +84,30 @@ fn single_run_borrows_multiple_items_across_payloads() {
 }
 
 #[test]
+fn single_run_and_general_payloads_coalesce_together() {
+    let a = Envelope::new(&attrs("a"), "rolly", "1");
+    let b = Envelope::new(&attrs("b"), "rolly", "1");
+    // Two resource entries in one payload take the general parser.
+    let two_resources = [a.traces(&[span(2)]), b.traces(&[span(3)])].concat();
+    assert!(single_run(&two_resources).is_none());
+    let payloads = [
+        a.traces(&[span(1)]),
+        two_resources,
+        b.traces(&[span(4)]),
+        a.traces(&[span(5)]),
+    ];
+
+    assert_eq!(
+        span_names(&merge_requests(&payloads)),
+        [
+            vec![vec!["span-1", "span-2"]],
+            vec![vec!["span-3", "span-4"]],
+            vec![vec!["span-5"]],
+        ]
+    );
+}
+
+#[test]
 fn logs_merge_the_same_way() {
     let envelope = Envelope::new(&attrs("a"), "rolly", "1");
     let logs: Vec<_> = (1..=3).map(log).collect();
