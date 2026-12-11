@@ -264,7 +264,42 @@ impl Worker {
         }
     }
 
-    pub(super) async fn run(
+    /// Keep the worker alive until it drains or the earliest requested deadline expires.
+    pub(super) fn spawn(
+        self,
+        rx: mpsc::Receiver<Ack>,
+        shutdown_rx: watch::Receiver<Option<Instant>>,
+        running: watch::Sender<()>,
+        flush_interval: Duration,
+        disk: Option<SpoolConfig>,
+        max_request_bytes: usize,
+    ) {
+        let mut deadline_rx = shutdown_rx.clone();
+        tokio::spawn(async move {
+            let _running = running;
+            let deadline = async move {
+                while let Some(at) = deadline_rx
+                    .wait_for(Option::is_some)
+                    .await
+                    .ok()
+                    .and_then(|value| *value)
+                {
+                    tokio::select! {
+                        biased;
+                        _ = tokio::time::sleep_until(at) => break,
+                        result = deadline_rx.changed() => { if result.is_err() { break; } }
+                    }
+                }
+            };
+            tokio::select! {
+                biased;
+                _ = deadline => tracing::warn!(target: crate::DIAGNOSTICS, "Shutdown deadline expired; discarding unfinished telemetry"),
+                _ = self.run(rx, shutdown_rx, flush_interval, disk, max_request_bytes) => {},
+            }
+        });
+    }
+
+    async fn run(
         mut self,
         mut rx: mpsc::Receiver<Ack>,
         mut shutdown: watch::Receiver<Option<Instant>>,

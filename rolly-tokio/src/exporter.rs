@@ -298,29 +298,14 @@ impl Prepared {
             config.max_concurrent_exports.max(1),
             limits.export_timeout,
         );
-        let mut deadline_rx = shutdown_rx.clone();
-        tokio::spawn(async move {
-            let _running = running;
-            let deadline = async move {
-                while let Some(at) = deadline_rx
-                    .wait_for(Option::is_some)
-                    .await
-                    .ok()
-                    .and_then(|value| *value)
-                {
-                    tokio::select! {
-                        biased;
-                        _ = tokio::time::sleep_until(at) => break,
-                        result = deadline_rx.changed() => { if result.is_err() { break; } }
-                    }
-                }
-            };
-            tokio::select! {
-                biased;
-                _ = deadline => tracing::warn!(target: crate::DIAGNOSTICS, "Shutdown deadline expired; discarding unfinished telemetry"),
-                _ = worker.run(rx, shutdown_rx, config.flush_interval, limits.disk, limits.max_request_bytes) => {},
-            }
-        });
+        worker.spawn(
+            rx,
+            shutdown_rx,
+            running,
+            config.flush_interval,
+            limits.disk,
+            limits.max_request_bytes,
+        );
         Exporter {
             transport: Transport::Http(tx, shared),
         }
