@@ -32,6 +32,14 @@ async fn tokio_exporter_implements_telemetry_sink() {
     sink.send_metrics(vec![7, 8, 9]);
 
     exporter.flush().await;
+    let stats = exporter.stats();
+    assert!(stats.traces.configured);
+    assert_eq!(stats.traces.exports_accepted, 1);
+    assert_eq!(stats.traces.exports_failed, 0);
+    assert_eq!(stats.traces.queued_bytes, 0);
+    assert_eq!(stats.in_flight_bytes, 0);
+    assert!(!stats.logs.configured);
+    assert!(!stats.metrics.configured);
     exporter.shutdown().await;
 }
 
