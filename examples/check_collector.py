@@ -2,8 +2,10 @@
 
 Uses the same OTLP receiver and JSON file exporter as the collector-roundtrip CI job.
 Run from the workspace root with the Collector already listening on 127.0.0.1:14318.
+Optional arguments: [output_directory] [http_port].
 """
 
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
@@ -13,8 +15,9 @@ import tempfile
 import time
 import uuid
 
-ENDPOINT = "http://127.0.0.1:14318"
 OUTPUT = Path(sys.argv[1] if len(sys.argv) > 1 else "target/collector-output")
+PORT = int(sys.argv[2]) if len(sys.argv) > 2 else 14318
+ENDPOINT = f"http://127.0.0.1:{PORT}"
 RUN_ID = uuid.uuid4().hex
 
 
@@ -134,6 +137,13 @@ def main():
         OTEL_EXPORTER_OTLP_METRICS_ENDPOINT=f"{ENDPOINT}/v1/metrics",
         OTEL_EXPORTER_OTLP_COMPRESSION="none")
 
+    with tempfile.TemporaryDirectory(dir=OUTPUT.resolve()) as spool:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            cli = pool.submit(run, "cli", "loop-cli", ["--loop", "2", spool], **collector)
+            tokio = pool.submit(run, "tokio", "loop-tokio", ["--loop", "1"], **collector)
+            assert "Run complete: jobs=20" in cli.result()
+            assert "Run complete: jobs=10" in tokio.result()
+
     # The Collector's file exporter flushes periodically after responding.
     for attempt in range(50):
         try:
@@ -142,12 +152,14 @@ def main():
             verify("composed", 3)
             verify("sampled-out", 3, traces=False)
             verify("metrics", 2, traces=False, logs=False, periodic=True)
+            verify("loop-cli", 20, periodic=True)
+            verify("loop-tokio", 10)
             break
         except AssertionError:
             if attempt == 49:
                 raise
             time.sleep(0.1)
-    print("Collector verified CLI replay, Tokio init/composition, sampling, and standalone metrics")
+    print("Collector verified CLI replay, Tokio init/composition, sampling, standalone metrics, and paced loops")
 
 
 if __name__ == "__main__":

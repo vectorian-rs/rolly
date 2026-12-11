@@ -2,6 +2,7 @@
 
 use std::{
     env,
+    ops::Range,
     path::PathBuf,
     sync::{
         atomic::{AtomicUsize, Ordering},
@@ -18,7 +19,10 @@ use rolly::{
     spool::{Discards, Signal, Spool, SpoolConfig},
     TelemetryConfig, TelemetrySink, UseMetricsState,
 };
-use rolly_example_support::{config, metrics_config, Jobs, Result};
+use rolly_example_support::{
+    config, loop_work, metrics_config, parse_loops, report_run, report_sample, Jobs, Result,
+    LOOP_JOBS, LOOP_PERIOD,
+};
 use rolly_tracing::{build_layer, LayerConfig};
 use tracing_subscriber::layer::SubscriberExt;
 
@@ -52,7 +56,12 @@ impl TelemetrySink for Queue {
     }
 }
 
-fn capture(spool: &mut Spool, config: &TelemetryConfig) -> Result {
+fn capture(
+    spool: &mut Spool,
+    config: &TelemetryConfig,
+    ids: Range<u32>,
+    window: Option<Instant>,
+) -> Result<Vec<Duration>> {
     let (tx, rx) = sync_channel(64); // sufficient for this fixed-size demo workload
     let sink = Arc::new(Queue {
         tx,
@@ -75,13 +84,23 @@ fn capture(spool: &mut Spool, config: &TelemetryConfig) -> Result {
     let mut use_metrics = UseMetricsState::default();
     // Rolly has no scheduler here: the CLI owns polling and taking a snapshot.
     collect_use_metrics(&mut use_metrics);
+    let mut latencies = Vec::with_capacity(ids.len());
+    let last = ids.end - 1;
     tracing::subscriber::with_default(subscriber, || {
-        for id in 0..3 {
-            Jobs::span(id).in_scope(|| {
+        for (offset, id) in ids.enumerate() {
+            if let Some(window) = window {
+                thread::sleep(
+                    (window + Duration::from_secs(offset as u64))
+                        .saturating_duration_since(Instant::now()),
+                );
+            }
+            latencies.push(Jobs::span(id).in_scope(|| {
                 let started = Instant::now();
-                thread::sleep(Duration::from_millis(30));
-                jobs.finish(id, started.elapsed(), 2 - id);
-            });
+                thread::sleep(window.map_or(Duration::from_millis(30), |_| loop_work(id)));
+                let elapsed = started.elapsed();
+                jobs.finish(id, elapsed, last - id);
+                elapsed
+            }));
         }
     });
     collect_use_metrics(&mut use_metrics);
@@ -99,13 +118,13 @@ fn capture(spool: &mut Spool, config: &TelemetryConfig) -> Result {
         records += 1;
     }
     println!(
-        "Captured {records} OTLP requests (queue dropped {dropped}, spool discards {discards:?})"
+        "Captured {records} OTLP payloads (queue dropped {dropped}, spool discards {discards:?})"
     );
-    Ok(())
+    Ok(latencies)
 }
 
 fn main() -> Result {
-    let usage = "usage: rolly-example-cli [--replay] SPOOL_DIR";
+    let usage = "usage: rolly-example-cli [--replay | --loop N] SPOOL_DIR";
     let mut args = env::args_os().skip(1);
     let first = args.next().ok_or(usage)?;
     if first == "--help" {
@@ -113,10 +132,13 @@ fn main() -> Result {
         return Ok(());
     }
     let replay_only = first == "--replay";
-    let dir = if replay_only {
-        args.next().ok_or(usage)?
+    let (dir, loops) = if replay_only {
+        (args.next().ok_or(usage)?, None)
+    } else if first == "--loop" {
+        let loops = parse_loops(args.next().as_deref())?;
+        (args.next().ok_or(usage)?, Some(loops))
     } else {
-        first
+        (first, None)
     };
     if args.next().is_some() {
         return Err(usage.into());
@@ -134,12 +156,31 @@ fn main() -> Result {
     if spool.skipped_segments() != 0 {
         eprintln!("Spool skipped {} segments", spool.skipped_segments());
     }
-    if !replay_only {
-        capture(&mut spool, &config)?;
-    }
-    if has_endpoint {
-        upload::replay(&mut spool, &config)?;
+    let uploader = has_endpoint
+        .then(|| upload::Uploader::new(&config))
+        .transpose()?;
+    if let Some(loops) = loops {
+        let started = Instant::now();
+        for window in 0..loops {
+            let at = Instant::now();
+            let first = window * LOOP_JOBS;
+            let mut latencies = capture(&mut spool, &config, first..first + LOOP_JOBS, Some(at))?;
+            if let Some(uploader) = &uploader {
+                uploader.replay(&mut spool)?;
+            }
+            thread::sleep((at + LOOP_PERIOD).saturating_duration_since(Instant::now()));
+            report_sample(window + 1, at.elapsed(), &mut latencies);
+        }
+        report_run(loops * LOOP_JOBS, started.elapsed());
     } else {
+        if !replay_only {
+            capture(&mut spool, &config, 0..3, None)?;
+        }
+        if let Some(uploader) = &uploader {
+            uploader.replay(&mut spool)?;
+        }
+    }
+    if !has_endpoint {
         println!("Offline capture; set an OTLP endpoint and run with --replay to send");
     }
     Ok(())

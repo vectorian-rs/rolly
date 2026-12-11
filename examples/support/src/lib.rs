@@ -1,6 +1,6 @@
 //! Shared configuration and demo instrumentation. No transport or runtime.
 
-use std::{env, error::Error, time::Duration};
+use std::{env, error::Error, ffi::OsStr, time::Duration};
 
 use rolly::{
     Compression, Counter, Gauge, Histogram, InstrumentOptions, LogLevel, MetricsExportConfig,
@@ -9,6 +9,45 @@ use rolly::{
 use tracing::{field::Empty, Span};
 
 pub type Result<T = ()> = std::result::Result<T, Box<dyn Error>>;
+
+pub const LOOP_JOBS: u32 = 10;
+pub const LOOP_PERIOD: Duration = Duration::from_secs(10);
+
+pub fn parse_loops(arg: Option<&OsStr>) -> Result<u32> {
+    arg.and_then(OsStr::to_str)
+        .and_then(|value| value.parse::<u32>().ok())
+        .filter(|&n| n != 0 && n.checked_mul(LOOP_JOBS).is_some())
+        .ok_or_else(|| {
+            "--loop requires a positive window count that fits in the job ID range".into()
+        })
+}
+
+/// Simulated work, identical for both binaries in paced mode.
+pub fn loop_work(id: u32) -> Duration {
+    Duration::from_millis(20 + 20 * u64::from(id % 5))
+}
+
+pub fn report_sample(window: u32, elapsed: Duration, latencies: &mut [Duration]) {
+    latencies.sort_unstable();
+    let jobs = latencies.len();
+    let percentile_ms =
+        |percent: usize| latencies[(percent * jobs).div_ceil(100) - 1].as_secs_f64() * 1000.0;
+    println!(
+        "Sample {window}: jobs={jobs} elapsed_s={:.3} jobs_per_s={:.3} work_p50_ms={:.2} work_p95_ms={:.2}",
+        elapsed.as_secs_f64(),
+        jobs as f64 / elapsed.as_secs_f64(),
+        percentile_ms(50),
+        percentile_ms(95)
+    );
+}
+
+pub fn report_run(jobs: u32, elapsed: Duration) {
+    let seconds = elapsed.as_secs_f64();
+    println!(
+        "Run complete: jobs={jobs} elapsed_s={seconds:.3} jobs_per_s={:.3}",
+        f64::from(jobs) / seconds
+    );
+}
 
 /// The examples, not rolly, read these environment variables.
 pub fn config(default_service: &str, version: &str) -> Result<TelemetryConfig> {

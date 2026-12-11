@@ -3,31 +3,45 @@
 use std::{env, sync::Arc, time::Duration};
 
 use rolly::metrics::global_registry;
-use rolly_example_support::{config, metrics_config, Jobs, Result};
+use rolly_example_support::{
+    config, loop_work, metrics_config, parse_loops, report_run, report_sample, Jobs, Result,
+    LOOP_JOBS, LOOP_PERIOD,
+};
 use rolly_tokio::{
     build_layer, init, spawn_metrics_loop, spool::SpoolConfig, ExporterConfig, ExporterStats,
     LayerConfig, TelemetryConfig, TokioExporter,
 };
+use tokio::time::Instant;
 use tracing::Instrument;
 use tracing_subscriber::prelude::*;
 
 #[tokio::main]
 async fn main() -> Result {
-    let composed = match env::args().skip(1).collect::<Vec<_>>().as_slice() {
-        [] => false,
-        [arg] if arg == "--composed" => true,
-        [arg] if arg == "--help" => {
-            println!("usage: rolly-example-tokio [--composed]");
+    let usage = "usage: rolly-example-tokio [--composed] [--loop N]";
+    let mut args = env::args_os().skip(1);
+    let mut composed = false;
+    let mut loops = None;
+    while let Some(arg) = args.next() {
+        if arg == "--composed" && !composed {
+            composed = true;
+        } else if arg == "--loop" && loops.is_none() {
+            loops = Some(parse_loops(args.next().as_deref())?);
+        } else if arg == "--help" {
+            println!("{usage}");
             return Ok(());
+        } else {
+            return Err(usage.into());
         }
-        _ => return Err("usage: rolly-example-tokio [--composed]".into()),
-    };
-    let count = env::var("ROLLY_DEMO_JOBS")
-        .map_or(Ok(6), |value| value.parse::<u32>())
-        .map_err(|_| "ROLLY_DEMO_JOBS must be a positive integer")?;
-    if count == 0 {
-        return Err("ROLLY_DEMO_JOBS must be a positive integer".into());
     }
+    let count = if let Some(loops) = loops {
+        loops * LOOP_JOBS
+    } else {
+        env::var("ROLLY_DEMO_JOBS")
+            .map_or(Ok(6), |value| value.parse::<u32>())
+            .ok()
+            .filter(|&value| value != 0)
+            .ok_or("ROLLY_DEMO_JOBS must be a positive integer")?
+    };
 
     let mut config = config("rolly-demo-tokio", env!("CARGO_PKG_VERSION"))?;
     if config.otlp_traces_endpoint.is_none()
@@ -36,7 +50,11 @@ async fn main() -> Result {
     {
         return Err("set OTEL_EXPORTER_OTLP_ENDPOINT (or a full per-signal endpoint)".into());
     }
-    config.metrics_flush_interval = Some(Duration::from_secs(2));
+    config.metrics_flush_interval = Some(if loops.is_some() {
+        LOOP_PERIOD
+    } else {
+        Duration::from_secs(2)
+    });
     config.use_metrics_interval = Some(Duration::from_secs(1));
     config.limits.export_timeout = Duration::from_secs(3);
     if let Some(dir) = env::var_os("ROLLY_DEMO_SPOOL") {
@@ -44,10 +62,10 @@ async fn main() -> Result {
     }
 
     if composed {
-        run_composed(config, count).await?;
+        run_composed(config, count, loops.is_some()).await?;
     } else {
         let guard = init(config).await?;
-        run_jobs(count, || guard.exporter_stats()).await;
+        run_jobs(count, loops.is_some(), || guard.exporter_stats()).await;
         guard.shutdown().await;
     }
     println!(
@@ -57,30 +75,60 @@ async fn main() -> Result {
     Ok(())
 }
 
-async fn run_jobs(count: u32, stats: impl Fn() -> Option<ExporterStats>) {
+async fn run_jobs(count: u32, paced: bool, stats: impl Fn() -> Option<ExporterStats>) {
     let jobs = Jobs::new(global_registry());
+    let started = Instant::now();
+    let mut at = started;
+    let mut latencies = Vec::with_capacity(LOOP_JOBS as usize);
     for id in 0..count {
-        async {
-            let started = tokio::time::Instant::now();
-            tokio::time::sleep(Duration::from_millis(100)).await;
-            jobs.finish(id, started.elapsed(), count - id - 1);
+        let elapsed = async {
+            let started = Instant::now();
+            tokio::time::sleep(if paced {
+                loop_work(id)
+            } else {
+                Duration::from_millis(100)
+            })
+            .await;
+            let elapsed = started.elapsed();
+            let remaining = if paced {
+                LOOP_JOBS - id % LOOP_JOBS - 1
+            } else {
+                count - id - 1
+            };
+            jobs.finish(id, elapsed, remaining);
+            elapsed
         }
         // Instrument enters the span on each poll, not across unrelated async work.
         .instrument(Jobs::span(id))
         .await;
-        if id % 5 == 4 || id + 1 == count {
+        let mut report_stats = id % 5 == 4 || id + 1 == count;
+        if paced {
+            latencies.push(elapsed);
+            let offset = id % LOOP_JOBS + 1;
+            tokio::time::sleep_until(at + Duration::from_secs(u64::from(offset))).await;
+            report_stats = offset == LOOP_JOBS;
+            if report_stats {
+                report_sample(id / LOOP_JOBS + 1, at.elapsed(), &mut latencies);
+                latencies.clear();
+                at = Instant::now();
+            }
+        }
+        if report_stats {
             if let Some(stats) = stats() {
                 println!("Live exporter stats: {stats:?}");
             }
         }
-        if id + 1 < count {
+        if !paced && id + 1 < count {
             tokio::time::sleep(Duration::from_millis(900)).await;
         }
+    }
+    if paced {
+        report_run(count, started.elapsed());
     }
 }
 
 // Use this path when the application owns its subscriber and exporter lifecycle.
-async fn run_composed(config: TelemetryConfig, count: u32) -> Result {
+async fn run_composed(config: TelemetryConfig, count: u32, paced: bool) -> Result {
     let mut transport = ExporterConfig::default();
     transport.traces_url = config
         .otlp_traces_endpoint
@@ -116,9 +164,11 @@ async fn run_composed(config: TelemetryConfig, count: u32) -> Result {
         .try_init()?;
 
     let encoding = metrics_config(&config);
-    let periodic =
-        export_metrics.then(|| spawn_metrics_loop(encoding.clone(), sink, Duration::from_secs(2)));
-    run_jobs(count, || Some(exporter.stats())).await;
+    let interval = config
+        .metrics_flush_interval
+        .unwrap_or(Duration::from_secs(2));
+    let periodic = export_metrics.then(|| spawn_metrics_loop(encoding.clone(), sink, interval));
+    run_jobs(count, paced, || Some(exporter.stats())).await;
     if let Some(periodic) = periodic {
         periodic.abort();
         let _ = periodic.await;

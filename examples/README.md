@@ -121,6 +121,27 @@ If you only ran the CLI, unset `HONEYCOMB_INGEST_KEY` when done.
 
 In Honeycomb, find the `rolly-demo-cli` and `rolly-demo-tokio` services and filter by `demo.run_id`. Check for `process_job` spans with a `validate_job` child and an intentional error; compare a job log's trace ID with its parent job trace ID. Check the [Metrics dataset](https://docs.honeycomb.io/send-data/metrics/application/) for `demo.jobs.completed`, `demo.queue.depth`, and `demo.job.duration`. Process CPU and RSS metrics are Linux-only. The local Collector test checks exemplar IDs on the wire, independently of how a backend displays them.
 
+### Run paced samples and compare delivery
+
+Both apps accept `--loop N`. Each window is 10 seconds, with 10 jobs paced one per second. Use `--loop 60` for about 10 minutes or `--loop 100` for about 16 minutes and 40 seconds. An overrun (for example, if the CLI has to wait on its blocking upload) can make a window longer. The CLI batches after each window's jobs; Tokio exports in the background.
+
+With the Honeycomb Collector above still running, try one window first:
+
+```sh
+spool=$(mktemp -d "$PWD/target/rolly-cli.XXXXXX")
+export OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:14318
+unset OTEL_EXPORTER_OTLP_HEADERS
+ROLLY_DEMO_RUN_ID=loop-cli cargo run --locked -p rolly-example-cli -- --loop 1 "$spool"
+ROLLY_DEMO_RUN_ID=loop-tokio cargo run --locked -p rolly-example-tokio -- --loop 1
+python3 examples/collector_stats.py
+```
+
+- **App:** Each sample prints the completed job count, actual elapsed time, jobs/sec, and p50/p95 of the simulated job work (not export latency). This is a fixed-rate smoke run, not a maximum-throughput benchmark. Simulated failures still count as completed jobs.
+- **Collector:** The reporter compares accepted items with items successfully forwarded and reports failures, HTTP exchange counts, mean HTTP latency, and observed body bytes for each hop. Use a fresh Collector per app to get separate totals. Counts are cumulative for the Collector's lifetime, not filtered by run ID; you can also save `/metrics` and give the report script the file path.
+- **Honeycomb:** Filter by the demo service and `demo.run_id`. With sampling at 100%, expect two spans and one correlated job log per job (plus Tokio's uncorrelated startup log). Metric points are cumulative snapshots, not individual jobs. Use the job counter's final cumulative value rather than summing snapshots.
+
+HTTP request counts include probes and may not match the number of signal items in the requests. The Collector measures inbound request bodies before decompression and outbound request bodies before compression; these are not comparable to each other or to bytes on the network (which also include HTTP framing and TLS). The Collector does not expose upstream response-body bytes here, so the reporter returns `null` for that value.
+
 ### Demo settings
 
 - `OTEL_SERVICE_NAME` overrides the built-in service name. `ROLLY_DEMO_RUN_ID` sets a resource attribute you can filter on (otherwise generated).
