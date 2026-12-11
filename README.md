@@ -20,7 +20,7 @@ Upgrading? See the [0.16 → 1.0 migration guide](docs/migration-1.0.md).
 
 ```toml
 [dependencies]
-rolly-tokio = "0.16"
+rolly-tokio = "1"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 tracing = "0.1"
 ```
@@ -242,7 +242,7 @@ Turn off `rolly-tokio`'s default `tracing` feature to omit `rolly-tracing`, `tra
 
 ```toml
 [dependencies]
-rolly-tokio = { version = "0.16", default-features = false }
+rolly-tokio = { version = "1", default-features = false }
 ```
 
 `TokioExporter` accepts encoded OTLP requests through `TelemetrySink`, and `start_metrics` exports an app-owned `MetricsRegistry`. Metric exemplars read the current trace context through `rolly::metrics::set_trace_context_source`; `rolly-tracing` registers its source when it builds its layer.
