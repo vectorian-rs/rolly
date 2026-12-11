@@ -22,7 +22,7 @@ pub(super) struct Shared {
     /// Wakes the worker when a full batch or a snapshot is ready.
     pub(super) wake: Notify,
     /// Why producers have dropped telemetry, as [`Drops`] bits. The worker
-    /// prints one warning per reason: writing to stderr could block the
+    /// emits one tracing warning per reason: running a subscriber could block the
     /// producer.
     pub(super) drops: AtomicU8,
     pub(super) stats: Stats,

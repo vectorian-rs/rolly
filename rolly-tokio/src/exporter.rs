@@ -388,8 +388,8 @@ impl Exporter {
     /// Wait until everything queued so far has been sent, or written to the
     /// disk spool, and those jobs have finished. While an endpoint looks
     /// unavailable its batches go to disk untried; a flush does not replay
-    /// spooled data. Failures and partial rejections are reported to
-    /// stderr. A flush whose caller stops waiting before the exporter gets
+    /// spooled data. Failures and partial rejections are reported through
+    /// tracing diagnostics. A flush whose caller stops waiting before the exporter gets
     /// to it is skipped. Waits for control queue capacity if other requests
     /// are pending.
     pub async fn flush(&self) {
