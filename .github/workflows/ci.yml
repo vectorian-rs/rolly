@@ -46,6 +46,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.99.1
       - uses: Swatinem/rust-cache@v2
       - run: cargo doc --locked --workspace --all-features --no-deps
+      - run: cargo doc --locked -p rolly-tokio --no-default-features --no-deps
       - run: python3 docs/check_rust_examples.py
 
   fmt:
