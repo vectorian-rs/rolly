@@ -40,7 +40,9 @@ async fn tokio_exporter_implements_telemetry_sink() {
     assert_eq!(stats.in_flight_bytes, 0);
     assert!(!stats.logs.configured);
     assert!(!stats.metrics.configured);
-    exporter.shutdown().await;
+    let guard = rolly_tokio::TelemetryGuard::from(exporter);
+    assert_eq!(guard.exporter_stats().unwrap().traces, stats.traces);
+    guard.shutdown().await;
 }
 
 // ─── ExporterConfig::default ───

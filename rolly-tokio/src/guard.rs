@@ -88,6 +88,9 @@ async fn drain(exporter: TokioExporter, metrics: Option<Arc<MetricsFlushState>>,
     exporter.shutdown_at(at).await;
 }
 
+#[cfg(test)]
+mod tests;
+
 impl Drop for TelemetryGuard {
     fn drop(&mut self) {
         self.abort_tasks();
