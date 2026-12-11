@@ -42,7 +42,7 @@ impl PendingLoss {
 impl Drop for PendingLoss {
     fn drop(&mut self) {
         if self.0 != 0 {
-            rolly::add_dropped_total(self.0);
+            rolly::__private::add_dropped_total(self.0);
         }
     }
 }
@@ -244,7 +244,7 @@ impl Spooler {
                 tracing::warn!(target: crate::DIAGNOSTICS, dropped_payloads = count,
                     "{message} (counted by telemetry_dropped_total)");
             }
-            rolly::add_dropped_total(count);
+            rolly::__private::add_dropped_total(count);
         }
     }
 }

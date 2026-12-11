@@ -462,7 +462,7 @@ impl Exporter {
                 u64::from(tx.try_send(message).is_err())
             }
         };
-        rolly::add_dropped_total(dropped);
+        rolly::__private::add_dropped_total(dropped);
     }
 
     // Only the built-in collector can assert that every submission contains
@@ -647,7 +647,7 @@ impl Shared {
 
     fn replace_snapshot(&self, data: Vec<u8>) {
         if data.len() > self.snapshots.limit {
-            rolly::add_dropped_total(self.dropped(Drops::SNAPSHOT_TOO_LARGE, 1));
+            rolly::__private::add_dropped_total(self.dropped(Drops::SNAPSHOT_TOO_LARGE, 1));
             return;
         }
         self.snapshots.replace(data, &self.wake);
@@ -670,7 +670,7 @@ impl SnapshotSlot {
         let data = Bytes::from(data.into_boxed_slice());
         let mut state = lock(&self.state);
         if state.closed {
-            rolly::increment_dropped_total();
+            rolly::__private::increment_dropped_total();
             return;
         }
         // Coalescing is intentional: the newer snapshot carries the cumulative

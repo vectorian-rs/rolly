@@ -137,7 +137,9 @@ impl Drop for Worker {
             state.closed = true;
             state.pending.take()
         };
-        rolly::add_dropped_total(self.shared.buffer.discard() + u64::from(pending.is_some()));
+        rolly::__private::add_dropped_total(
+            self.shared.buffer.discard() + u64::from(pending.is_some()),
+        );
     }
 }
 

@@ -43,19 +43,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 /// Shared across all exporter implementations (tokio, monoio, etc.).
 static DROPPED_TOTAL: AtomicU64 = AtomicU64::new(0);
 
-/// Increment the global telemetry drop counter.
-///
-/// Called by exporter implementations when a message is dropped
-/// due to backpressure.
-pub fn increment_dropped_total() {
-    add_dropped_total(1);
-}
-
-/// Add `count` to the global telemetry drop counter.
-pub fn add_dropped_total(count: u64) {
-    DROPPED_TOTAL.fetch_add(count, Ordering::Relaxed);
-}
-
 /// Return the total number of telemetry messages dropped by exporter admission limits:
 /// the memory budget, and a disk spool's limits (data it deletes when full or expired,
 /// and batches larger than its `max_bytes`). Batches held back from an unavailable
@@ -105,6 +92,21 @@ impl TelemetrySink for NullSink {
 /// other's exact versions and use these to build OTLP data.
 #[doc(hidden)]
 pub mod __private {
+    use super::{Ordering, DROPPED_TOTAL};
+
+    /// Increment the global telemetry drop counter.
+    ///
+    /// Called by exporter implementations when a message is dropped
+    /// due to backpressure.
+    pub fn increment_dropped_total() {
+        add_dropped_total(1);
+    }
+
+    /// Add `count` to the global telemetry drop counter.
+    pub fn add_dropped_total(count: u64) {
+        DROPPED_TOTAL.fetch_add(count, Ordering::Relaxed);
+    }
+
     pub use crate::config::DEFAULT_MAX_ATTRIBUTE_VALUE_BYTES;
     pub use crate::envelope::{merge_requests, Envelope};
     pub use crate::otlp_log::{LogData, SeverityNumber};

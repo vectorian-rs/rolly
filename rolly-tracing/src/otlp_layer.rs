@@ -350,7 +350,7 @@ impl OtlpLayer {
     {
         span.extensions_mut().insert(MissingTraceContext);
         if self.export_traces {
-            rolly::add_dropped_total(1);
+            rolly::__private::add_dropped_total(1);
         }
     }
 }
