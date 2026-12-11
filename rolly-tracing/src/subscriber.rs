@@ -15,11 +15,11 @@ fn info_only() -> Targets {
 }
 
 /// Parse `RUST_LOG` for stderr output. Unset or empty means `info`; an
-/// unsupported spec is returned as the error after normalisation.
+/// unsupported spec is rejected without carrying its contents into diagnostics.
 ///
 /// Like `EnvFilter`, each directive is trimmed and empty directives are
 /// skipped; `Targets::from_str` would read `"info,"` as `info` then `error`.
-fn stderr_filter(spec: Option<&str>) -> Result<Targets, String> {
+fn stderr_filter(spec: Option<&str>) -> Result<Targets, ()> {
     let spec = spec
         .unwrap_or_default()
         .split(',')
@@ -33,9 +33,9 @@ fn stderr_filter(spec: Option<&str>) -> Result<Targets, String> {
     // Targets can interpret bracketed span selectors as literal target names.
     // Reject them rather than silently accepting a rule that will never match.
     if spec.contains(['[', ']']) {
-        return Err(spec);
+        return Err(());
     }
-    spec.parse().map_err(|_| spec)
+    spec.parse().map_err(|_| ())
 }
 
 /// Build telemetry layers without installing a global subscriber.
@@ -54,8 +54,8 @@ pub fn build_layer(
     // RUST_LOG filters stderr only; OTLP log severity is configured independently.
     let filtered_fmt = if config.log_to_stderr {
         let targets =
-            stderr_filter(std::env::var("RUST_LOG").ok().as_deref()).unwrap_or_else(|spec| {
-                eprintln!("rolly: unsupported RUST_LOG {spec:?} for stderr output; using info");
+            stderr_filter(std::env::var("RUST_LOG").ok().as_deref()).unwrap_or_else(|()| {
+                eprintln!("rolly: unsupported RUST_LOG for stderr output; using info");
                 info_only()
             });
         let fmt_layer = fmt::layer()
