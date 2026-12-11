@@ -10,6 +10,8 @@
 //! - `no_rolly`: a bare `tracing` registry, the floor.
 //! - `metrics_only`: rolly's layer with trace and log export off, so spans
 //!   only carry the trace context metric exemplars read.
+//! - `logs_only`: trace export off. Each iteration is not a request but two
+//!   INFO events outside any span, one message-less and one formatted.
 //! - `sampled_1pct`: 1% of traces exported; events below WARN are not logs.
 //! - `full`: every trace and every INFO event exported.
 //! - `full_global`: `full`, installed as the global default subscriber the
@@ -113,6 +115,8 @@ struct Scenario {
     layer: Option<LayerConfig>,
     /// Install as the global default instead of a scoped one.
     global: bool,
+    /// One iteration of the measured workload.
+    workload: fn(&Counter, &Histogram),
 }
 
 fn scenarios() -> Vec<Scenario> {
@@ -133,16 +137,26 @@ fn scenarios() -> Vec<Scenario> {
         name,
         layer,
         global,
+        workload: request,
     };
     vec![
         scenario("no_rolly", None, false),
         scenario("metrics_only", Some(metrics_only), false),
-        scenario("logs_only", Some(logs_only), false),
+        Scenario {
+            workload: two_logs,
+            ..scenario("logs_only", Some(logs_only), false)
+        },
         scenario("sampled_1pct", Some(sampled), false),
         scenario("full", Some(base()), false),
         // Last: a global default can be set once per process.
         scenario("full_global", Some(base()), true),
     ]
+}
+
+/// Two INFO events outside any span: one message-less, one formatted.
+fn two_logs(_: &Counter, _: &Histogram) {
+    tracing::info!(items = 25_u64, cached = true);
+    tracing::info!(items = 25_u64, "handled {} items", std::hint::black_box(25));
 }
 
 /// One instrumented request.
@@ -212,14 +226,7 @@ fn production_path(c: &mut Criterion) {
                 runtime.block_on(exporter.flush());
             }
         };
-        let workload = || {
-            if scenario.name == "logs_only" {
-                tracing::info!(items = 25_u64, cached = true);
-                tracing::info!(items = 25_u64, "handled {} items", std::hint::black_box(25));
-            } else {
-                request(&requests, &latency);
-            }
-        };
+        let workload = || (scenario.workload)(&requests, &latency);
         group.bench_function(scenario.name, |b| b.iter(&workload));
 
         // The fixed run: allocations on this thread, and bytes delivered.
