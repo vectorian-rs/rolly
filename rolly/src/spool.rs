@@ -575,18 +575,21 @@ impl Spool {
 
     /// Close the active segment of `signal` (rename `.tmp` to `.seg`).
     fn close_active(&mut self, signal: Signal) -> io::Result<()> {
-        let Some(active) = self.active[signal.index()].take() else {
+        let slot = &mut self.active[signal.index()];
+        let Some(active) = slot.as_ref() else {
             return Ok(());
         };
-        drop(active.file);
-        // Index it before renaming: once out of `active`, a segment whose
-        // rename fails must still expire by age.
-        if let Some(info) = self.segments.get(&active.seq) {
-            self.by_modified.insert((info.modified, active.seq));
+        let seq = active.seq;
+        let from = segment_path(&self.config.dir, signal, seq, ACTIVE);
+        let to = segment_path(&self.config.dir, signal, seq, CLOSED);
+        // Until rename succeeds, reads must retry and expiry must target .tmp.
+        // Our OpenOptions use Rust's default delete sharing on Windows.
+        close_segment(&from, &to)?;
+        *slot = None;
+        if let Some(info) = self.segments.get(&seq) {
+            self.by_modified.insert((info.modified, seq));
         }
-        let from = segment_path(&self.config.dir, signal, active.seq, ACTIVE);
-        let to = segment_path(&self.config.dir, signal, active.seq, CLOSED);
-        close_segment(&from, &to)
+        Ok(())
     }
 
     /// Write one framed record to the active segment of `signal`.

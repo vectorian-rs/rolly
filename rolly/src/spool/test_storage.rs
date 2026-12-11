@@ -294,15 +294,40 @@ fn segment_that_failed_to_close_still_expires() {
     spool.append(Signal::Traces, b"stuck", 3).unwrap();
     let seq = spool.active[Signal::Traces.index()].as_ref().unwrap().seq;
     // A foreign file at the closed name makes the rename fail.
-    File::create(segment_path(&dir.0, Signal::Traces, seq, CLOSED)).unwrap();
+    let foreign = segment_path(&dir.0, Signal::Traces, seq, CLOSED);
+    std_fs::write(&foreign, b"foreign").unwrap();
     assert!(spool.read(Signal::Traces, usize::MAX).is_err());
-    assert!(spool.active[Signal::Traces.index()].is_none());
 
     spool.config.max_age = Duration::ZERO;
     std::thread::sleep(Duration::from_millis(2));
     let (_, discards) = spool.read(Signal::Logs, usize::MAX).unwrap();
     assert_eq!(discards.expired, 3);
     assert!(spool.segments.is_empty());
+    assert!(!segment_path(&dir.0, Signal::Traces, seq, ACTIVE).exists());
+    assert_eq!(std_fs::read(foreign).unwrap(), b"foreign");
+}
+
+#[test]
+fn failed_close_retries_without_reading_collision() {
+    let dir = TestDir::new("close_collision_retry");
+    let mut spool = Spool::open(dir.config()).unwrap();
+    let signal = Signal::Logs;
+    spool.append(signal, b"first", 1).unwrap();
+    spool.append(signal, b"second", 1).unwrap();
+    let seq = spool.active[signal.index()].as_ref().unwrap().seq;
+    let closed = segment_path(&dir.0, signal, seq, CLOSED);
+    std_fs::write(&closed, b"foreign").unwrap();
+    for _ in 0..2 {
+        assert!(
+            matches!(spool.read(signal, usize::MAX), Err(e) if e.kind() == io::ErrorKind::AlreadyExists)
+        );
+    }
+    assert_eq!(std_fs::read(&closed).unwrap(), b"foreign");
+    std_fs::remove_file(closed).unwrap();
+    let chunk = spool.read(signal, usize::MAX).unwrap().0.unwrap();
+    assert_eq!(chunk.body, b"firstsecond");
+    spool.consume(&chunk).unwrap();
+    assert!(spool.read(signal, usize::MAX).unwrap().0.is_none());
 }
 
 #[test]
