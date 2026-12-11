@@ -147,6 +147,7 @@ impl SpoolConfig {
 /// Corrupt tails are the exception: how many items one held is unknown, so
 /// each counts as one.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Discards {
     /// Deleted to stay within `max_bytes`.
     pub full: u64,
