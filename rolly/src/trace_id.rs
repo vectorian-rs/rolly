@@ -32,6 +32,7 @@ pub fn random_bytes(bytes: &mut [u8]) -> Option<()> {
 /// Random IDs come from a per-thread generator seeded once from the
 /// operating system. After a `fork` without `exec`, parent and child
 /// continue the forking thread's generator and produce the same IDs.
+#[cfg(any(test, feature = "_bench"))]
 pub fn generate_trace_id(request_id: Option<&str>) -> Option<[u8; 16]> {
     if let Some(id) = request_id.filter(|id| !id.is_empty() && *id != "-") {
         let hash = blake3::hash(id.as_bytes());
@@ -52,6 +53,7 @@ pub fn random_trace_id(fill: fn(&mut [u8]) -> Option<()>) -> Option<[u8; 16]> {
 }
 
 /// A random, nonzero 64-bit span ID, or `None` when one cannot be generated.
+#[cfg(any(test, feature = "_bench"))]
 pub fn generate_span_id() -> Option<[u8; 8]> {
     random_span_id(random_bytes)
 }
@@ -64,6 +66,7 @@ pub fn random_span_id(fill: fn(&mut [u8]) -> Option<()>) -> Option<[u8; 8]> {
 }
 
 /// Encode bytes as lowercase hex. Used for trace_id/span_id display.
+#[cfg(any(test, kani, feature = "_bench"))]
 pub fn hex_encode(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut s = String::with_capacity(bytes.len() * 2);

@@ -18,7 +18,7 @@ mod resource;
 /// A low-level building block for the runtime crates (`rolly-tokio`,
 /// `rolly-monoio`); applications do not use it directly.
 pub mod spool;
-pub mod trace_id;
+mod trace_id;
 pub(crate) mod use_metrics;
 
 pub use config::{
