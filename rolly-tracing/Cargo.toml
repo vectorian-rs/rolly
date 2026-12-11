@@ -32,6 +32,11 @@ stats_alloc = "0.1"
 smallvec = "1"
 tempfile = "3"
 
+[[test]]
+name = "span_allocations"
+# Other threads, including libtest itself, would contribute to the global count.
+harness = false
+
 [[bench]]
 name = "event_attributes"
 harness = false
