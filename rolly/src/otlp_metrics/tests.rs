@@ -19,7 +19,7 @@ fn encode_counter_metric_is_nonempty() {
 
     let bytes = encode_export_metrics_request(
         &[KeyValue {
-            key: "service.name".to_string(),
+            key: "service.name".into(),
             value: crate::otlp_trace::AnyValue::String("test-svc".to_string()),
         }],
         "rolly",
@@ -55,7 +55,7 @@ fn encode_gauge_metric_is_nonempty() {
 
     let bytes = encode_export_metrics_request(
         &[KeyValue {
-            key: "service.name".to_string(),
+            key: "service.name".into(),
             value: crate::otlp_trace::AnyValue::String("test-svc".to_string()),
         }],
         "rolly",
@@ -195,7 +195,7 @@ fn encode_histogram_metric_is_nonempty() {
 
     let bytes = encode_export_metrics_request(
         &[KeyValue {
-            key: "service.name".to_string(),
+            key: "service.name".into(),
             value: crate::otlp_trace::AnyValue::String("test-svc".to_string()),
         }],
         "rolly",

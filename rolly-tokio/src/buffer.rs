@@ -45,7 +45,7 @@ struct Entry {
     data: Bytes,
 }
 
-/// Payloads taken for one upload, concatenated into one request body.
+/// Payloads taken for one upload, joined into one request body.
 pub(crate) struct Batch {
     pub(crate) body: Bytes,
     /// Payloads in `body`.
@@ -190,10 +190,11 @@ impl Buffer {
             cost: batch_cost,
         };
         let count = payloads.len();
-        // A single payload is sent as is; a batch is copied into one body.
+        // A single payload is sent as is; a batch is joined into one body
+        // that combines adjacent matching resources and scopes.
         let body = match <[Bytes; 1]>::try_from(payloads) {
             Ok([body]) => body,
-            Err(payloads) => Bytes::from(payloads.concat()),
+            Err(payloads) => Bytes::from(rolly::__private::merge_requests(&payloads)),
         };
         Some(Batch {
             body,

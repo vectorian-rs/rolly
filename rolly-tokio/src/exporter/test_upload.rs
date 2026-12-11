@@ -228,7 +228,9 @@ async fn exporter_batches_traces_up_to_batch_size() {
     let exporter = Exporter::start_unchecked(config, ExporterLimits::default()).unwrap();
 
     // Send exactly batch_size items
-    let payload = vec![0x0A, 0x00]; // minimal protobuf
+    // Not a request rolly encodes, so the batch copies it as is instead of
+    // merging resource entries.
+    let payload = vec![0x08, 0x01];
     exporter.send_traces(payload.clone());
     exporter.send_traces(payload.clone());
     exporter.send_traces(payload.clone());

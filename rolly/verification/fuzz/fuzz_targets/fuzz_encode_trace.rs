@@ -82,12 +82,12 @@ fuzz_target!(|data: &[u8]| {
         trace_id,
         span_id,
         parent_span_id,
-        name,
+        name: name.into(),
         kind,
         start_time_unix_nano: start,
         end_time_unix_nano: end,
         attributes: vec![KeyValue {
-            key: "fuzz".to_string(),
+            key: "fuzz".into(),
             value: AnyValue::Bool(true),
         }],
         events: Vec::new(),
@@ -96,7 +96,7 @@ fuzz_target!(|data: &[u8]| {
     };
 
     let resource_attrs = vec![KeyValue {
-        key: "service.name".to_string(),
+        key: "service.name".into(),
         value: AnyValue::String("fuzz-svc".to_string()),
     }];
 

@@ -4,10 +4,10 @@ fn test_log() -> LogData {
     LogData {
         time_unix_nano: 1_000_000_000,
         severity_number: SeverityNumber::Info,
-        severity_text: "INFO".to_string(),
+        severity_text: "INFO",
         body: AnyValue::String("hello world".to_string()),
         attributes: vec![KeyValue {
-            key: "service.name".to_string(),
+            key: "service.name".into(),
             value: AnyValue::String("test-svc".to_string()),
         }],
         trace_id: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16],
@@ -62,7 +62,7 @@ fn encode_log_record_contains_trace_id() {
 #[test]
 fn encode_export_logs_request_is_nonempty() {
     let attrs = vec![KeyValue {
-        key: "service.name".to_string(),
+        key: "service.name".into(),
         value: AnyValue::String("test-svc".to_string()),
     }];
     let logs = vec![test_log()];

@@ -270,6 +270,96 @@ fn read_deletes_expired_segments_first() {
 }
 
 #[test]
+fn active_expiry_uses_latest_write_even_without_rotation() {
+    let dir = TestDir::new("active_expiry");
+    let mut spool = Spool::open(dir.config()).unwrap();
+    spool.append(Signal::Logs, b"old", 2).unwrap();
+    spool.append(Signal::Traces, b"kept", 1).unwrap();
+    // Age both active segments without sleeping. Refresh only the traces.
+    for info in spool.segments.values_mut() {
+        info.modified = SystemTime::now() - Duration::from_secs(3600);
+    }
+    spool.append(Signal::Traces, b"fresh", 1).unwrap();
+    spool.config.max_age = Duration::from_secs(60);
+    let (chunk, discards) = spool.read(Signal::Traces, usize::MAX).unwrap();
+    assert_eq!(discards.expired, 2);
+    assert!(!spool.has_data(Signal::Logs));
+    assert_eq!(chunk.unwrap().body, b"keptfresh");
+}
+
+#[test]
+fn segment_that_failed_to_close_still_expires() {
+    let dir = TestDir::new("close_failure_expiry");
+    let mut spool = Spool::open(dir.config()).unwrap();
+    spool.append(Signal::Traces, b"stuck", 3).unwrap();
+    let seq = spool.active[Signal::Traces.index()].as_ref().unwrap().seq;
+    // A foreign file at the closed name makes the rename fail.
+    let foreign = segment_path(&dir.0, Signal::Traces, seq, CLOSED);
+    std_fs::write(&foreign, b"foreign").unwrap();
+    assert!(spool.read(Signal::Traces, usize::MAX).is_err());
+
+    spool.config.max_age = Duration::ZERO;
+    std::thread::sleep(Duration::from_millis(2));
+    let (_, discards) = spool.read(Signal::Logs, usize::MAX).unwrap();
+    assert_eq!(discards.expired, 3);
+    assert!(spool.segments.is_empty());
+    assert!(!segment_path(&dir.0, Signal::Traces, seq, ACTIVE).exists());
+    assert_eq!(std_fs::read(foreign).unwrap(), b"foreign");
+}
+
+#[test]
+fn failed_close_retries_without_reading_collision() {
+    let dir = TestDir::new("close_collision_retry");
+    let mut spool = Spool::open(dir.config()).unwrap();
+    let signal = Signal::Logs;
+    spool.append(signal, b"first", 1).unwrap();
+    spool.append(signal, b"second", 1).unwrap();
+    let seq = spool.active[signal.index()].as_ref().unwrap().seq;
+    let closed = segment_path(&dir.0, signal, seq, CLOSED);
+    std_fs::write(&closed, b"foreign").unwrap();
+    for _ in 0..2 {
+        assert!(
+            matches!(spool.read(signal, usize::MAX), Err(e) if e.kind() == io::ErrorKind::AlreadyExists)
+        );
+    }
+    assert_eq!(std_fs::read(&closed).unwrap(), b"foreign");
+    std_fs::remove_file(closed).unwrap();
+    let chunk = spool.read(signal, usize::MAX).unwrap().0.unwrap();
+    assert_eq!(chunk.body, b"firstsecond");
+    spool.consume(&chunk).unwrap();
+    assert!(spool.read(signal, usize::MAX).unwrap().0.is_none());
+}
+
+#[test]
+fn recovery_expires_newer_sequence_first_and_updates_signal_index() {
+    let dir = TestDir::new("expiry_order");
+    let mut config = dir.config();
+    config.max_age = Duration::from_secs(3600);
+    let mut spool = Spool::open(config.clone()).unwrap();
+    spool.append(Signal::Logs, b"keep", 1).unwrap();
+    spool.append(Signal::Traces, b"expire", 2).unwrap();
+    drop(spool);
+
+    File::options()
+        .write(true)
+        .open(&dir.files(Signal::Traces)[0])
+        .unwrap()
+        .set_modified(SystemTime::now() - Duration::from_secs(7200))
+        .unwrap();
+    let mut spool = Spool::open(config).unwrap();
+    assert!(spool.has_data(Signal::Traces));
+    assert_eq!(spool.append(Signal::Metrics, b"new", 1).unwrap().expired, 2);
+    assert!(!spool.has_data(Signal::Traces));
+    assert_eq!(
+        drain(&mut spool),
+        vec![
+            (Signal::Logs, b"keep".to_vec()),
+            (Signal::Metrics, b"new".to_vec())
+        ]
+    );
+}
+
+#[test]
 fn append_expires_old_segments() {
     let dir = TestDir::new("append_expire");
     let mut spool = spool_with_old_traces(&dir);

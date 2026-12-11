@@ -200,7 +200,7 @@ fn trace_multiple_spans_decode() {
             trace_id: [i as u8; 16],
             span_id: [i as u8 + 10; 8],
             parent_span_id: [0; 8],
-            name: format!("span-{}", i),
+            name: format!("span-{}", i).into(),
             kind: SpanKind::Client,
             start_time_unix_nano: 1000 * (i as u64 + 1),
             end_time_unix_nano: 2000 * (i as u64 + 1),
@@ -230,7 +230,7 @@ fn log_request_decodes_via_prost() {
     let log = LogData {
         time_unix_nano: 5_000_000_000,
         severity_number: SeverityNumber::Warn,
-        severity_text: "WARN".into(),
+        severity_text: "WARN",
         body: AnyValue::String("something happened".into()),
         attributes: vec![KeyValue {
             key: "module".into(),
@@ -288,7 +288,14 @@ fn log_all_severity_levels() {
         let log = LogData {
             time_unix_nano: 1_000_000,
             severity_number: sev,
-            severity_text: format!("{:?}", sev),
+            severity_text: match sev {
+                SeverityNumber::Trace => "TRACE",
+                SeverityNumber::Debug => "DEBUG",
+                SeverityNumber::Info => "INFO",
+                SeverityNumber::Warn => "WARN",
+                SeverityNumber::Error => "ERROR",
+                SeverityNumber::Fatal => "FATAL",
+            },
             body: AnyValue::String("msg".into()),
             attributes: vec![],
             trace_id: [0; 16],

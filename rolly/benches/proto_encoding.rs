@@ -48,15 +48,15 @@ fn bench_encode_key_value(c: &mut Criterion) {
     let mut group = c.benchmark_group("encode_key_value");
 
     let string_kv = KeyValue {
-        key: "http.method".to_string(),
+        key: "http.method".into(),
         value: AnyValue::String("GET".to_string()),
     };
     let int_kv = KeyValue {
-        key: "http.status_code".to_string(),
+        key: "http.status_code".into(),
         value: AnyValue::Int(200),
     };
     let bool_kv = KeyValue {
-        key: "http.retry".to_string(),
+        key: "http.retry".into(),
         value: AnyValue::Bool(true),
     };
 
@@ -93,7 +93,7 @@ fn bench_encode_resource(c: &mut Criterion) {
     let make_attrs = |n: usize| -> Vec<KeyValue> {
         (0..n)
             .map(|i| KeyValue {
-                key: format!("attr.key.{}", i),
+                key: format!("attr.key.{}", i).into(),
                 value: AnyValue::String(format!("value-{}", i)),
             })
             .collect()
