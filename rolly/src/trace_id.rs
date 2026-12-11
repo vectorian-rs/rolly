@@ -119,13 +119,15 @@ pub fn should_sample(trace_id: [u8; 16], sampling_rate: f64) -> bool {
     normalized < sampling_rate
 }
 
-/// Nanoseconds since the Unix epoch, or 0 if the clock is before it.
+/// Nanoseconds since the Unix epoch, clamped to the OTLP timestamp range.
 #[doc(hidden)]
 pub fn now_nanos() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::SystemTime::UNIX_EPOCH)
         .unwrap_or_default()
-        .as_nanos() as u64
+        .as_nanos()
+        .try_into()
+        .unwrap_or(u64::MAX)
 }
 
 #[cfg(test)]
