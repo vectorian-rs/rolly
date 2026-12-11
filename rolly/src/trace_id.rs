@@ -79,18 +79,17 @@ pub fn hex_encode(bytes: &[u8]) -> String {
 
 /// Parse a 32-character hex trace ID, as found in a `trace_id` field.
 #[doc(hidden)]
-#[allow(clippy::result_unit_err)]
-pub fn hex_to_bytes_16(s: &str) -> Result<[u8; 16], ()> {
+pub fn hex_to_bytes_16(s: &str) -> Option<[u8; 16]> {
     if s.len() != 32 {
-        return Err(());
+        return None;
     }
     let mut out = [0u8; 16];
     for (i, chunk) in s.as_bytes().chunks(2).enumerate() {
-        let hi = hex_nibble(chunk[0]).ok_or(())?;
-        let lo = hex_nibble(chunk[1]).ok_or(())?;
+        let hi = hex_nibble(chunk[0])?;
+        let lo = hex_nibble(chunk[1])?;
         out[i] = (hi << 4) | lo;
     }
-    Ok(out)
+    Some(out)
 }
 
 fn hex_nibble(b: u8) -> Option<u8> {
@@ -176,6 +175,6 @@ mod kani_proofs {
         let buf: [u8; 34] = [b'0'; 34];
         // SAFETY: all bytes are 0x30 ('0'), valid UTF-8
         let s = unsafe { core::str::from_utf8_unchecked(&buf[..len]) };
-        assert!(hex_to_bytes_16(s).is_err());
+        assert!(hex_to_bytes_16(s).is_none());
     }
 }

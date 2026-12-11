@@ -139,9 +139,7 @@ impl Visit for TraceIdField {
 
     fn record_str(&mut self, field: &Field, value: &str) {
         if field.name() == fields::TRACE_ID {
-            self.0 = hex_to_bytes_16(value)
-                .ok()
-                .filter(|bytes| *bytes != [0; 16]);
+            self.0 = hex_to_bytes_16(value).filter(|bytes| *bytes != [0; 16]);
         }
     }
 }
