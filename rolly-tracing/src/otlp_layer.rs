@@ -1,3 +1,5 @@
+//! Track trace context and translate the tracing span and event lifecycle into OTLP requests.
+
 use std::borrow::Cow;
 use std::collections::HashMap;
 mod fields;

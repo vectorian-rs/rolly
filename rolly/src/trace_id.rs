@@ -1,3 +1,5 @@
+//! Create and parse trace context and make deterministic sampling decisions.
+
 use std::cell::RefCell;
 
 use rand::{

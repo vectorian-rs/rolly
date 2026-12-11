@@ -1,3 +1,5 @@
+//! Start the exporter and install the global tracing subscriber.
+
 use std::sync::Arc;
 
 #[cfg(target_os = "linux")]

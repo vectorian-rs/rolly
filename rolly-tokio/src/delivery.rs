@@ -1,3 +1,5 @@
+//! OTLP/HTTP uploads: request construction, retry deadlines and acknowledgment classification.
+
 use std::error::Error;
 use std::io::{self, Write};
 use std::time::{Duration, SystemTime};

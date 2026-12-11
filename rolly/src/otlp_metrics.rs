@@ -1,3 +1,5 @@
+//! Encode cumulative instrument snapshots as OTLP metric data points.
+
 use crate::envelope::Envelope;
 use crate::metrics::snapshot::{
     CounterDataPoint, Exemplar, ExemplarValue, GaugeDataPoint, HistogramDataPoint, MetricSnapshot,

@@ -1,3 +1,5 @@
+//! Resolve base and per-signal URLs without leaking endpoint credentials in diagnostics.
+
 use std::fmt;
 
 /// An OTLP/HTTP base URL or a complete URL for one signal.

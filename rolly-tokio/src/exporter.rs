@@ -1,3 +1,5 @@
+//! Exporter configuration, checked startup, and the nonblocking producer handle.
+
 mod shared;
 mod stats;
 

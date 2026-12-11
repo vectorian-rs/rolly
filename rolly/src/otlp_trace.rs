@@ -1,3 +1,5 @@
+//! Encode OTLP spans, events and the common attribute value types.
+
 use std::borrow::Cow;
 
 use crate::proto::*;

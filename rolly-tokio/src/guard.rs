@@ -1,3 +1,5 @@
+//! Coordinate periodic tasks, final metrics collection and bounded exporter shutdown.
+
 use std::sync::Arc;
 
 use tokio::runtime::Handle;

@@ -1,3 +1,5 @@
+//! Schedule periodic metrics collection and export on Tokio.
+
 use std::sync::Arc;
 use std::time::Duration;
 

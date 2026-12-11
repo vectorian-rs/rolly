@@ -1,3 +1,5 @@
+//! Field names, resource keys and defaults shared by telemetry frontends.
+
 /// Target of the exporter's own diagnostics. The OTLP layer never exports
 /// it, so a diagnostic about an export cannot start another export.
 #[doc(hidden)]
