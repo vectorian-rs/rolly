@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::fmt;
 
 use tracing::field::{Field, Visit};
@@ -12,9 +13,9 @@ use tracing_subscriber::Layer;
 use std::sync::Arc;
 
 use rolly::__private::{
-    encode_export_logs_request, encode_export_trace_request, hex_to_bytes_16, now_nanos,
-    random_bytes, random_span_id, random_trace_id, resource_attributes, should_sample, AnyValue,
-    KeyValue, LogData, SeverityNumber, SpanData, SpanEvent, SpanKind, SpanStatus, StatusCode,
+    hex_to_bytes_16, now_nanos, random_bytes, random_span_id, random_trace_id, resource_attributes,
+    should_sample, AnyValue, Envelope, KeyValue, LogData, SeverityNumber, SpanData, SpanEvent,
+    SpanKind, SpanStatus, StatusCode,
 };
 use rolly::constants::fields;
 
@@ -39,6 +40,12 @@ pub struct SpanFields {
 struct ExportedSpan {
     start_nanos: u64,
     attrs: Vec<KeyValue>,
+    // Built only when a wide span receives an update, never for events.
+    #[expect(
+        clippy::box_collection,
+        reason = "keep unused index overhead to one pointer per exported span"
+    )]
+    positions: Option<Box<HashMap<Cow<'static, str>, usize>>>,
     kind: SpanKind,
     status_code: StatusCode,
     status_message: Option<String>,
@@ -53,6 +60,9 @@ struct ExportedSpan {
 struct FieldCollector {
     /// Longest string value kept, in bytes.
     max_value: usize,
+    /// Fields the callsite declares: room reserved for attributes once the
+    /// first one arrives, so collecting them does not grow the list.
+    fields: usize,
     attrs: Vec<KeyValue>,
     message: Option<String>,
     span_kind: Option<SpanKind>,
@@ -61,9 +71,13 @@ struct FieldCollector {
 }
 
 impl FieldCollector {
-    fn new(max_value: usize) -> Self {
+    /// A collector for a callsite that declares `fields` fields.
+    fn new(max_value: usize, fields: usize) -> Self {
         Self {
             max_value,
+            fields,
+            // Allocated on the first attribute: a callsite whose fields are
+            // all a message or control values allocates nothing.
             attrs: Vec::new(),
             message: None,
             span_kind: None,
@@ -73,8 +87,11 @@ impl FieldCollector {
     }
 
     fn push(&mut self, field: &Field, value: AnyValue) {
+        if self.attrs.capacity() == 0 {
+            self.attrs.reserve_exact(self.fields);
+        }
         self.attrs.push(KeyValue {
-            key: field.name().to_string(),
+            key: Cow::Borrowed(field.name()),
             value,
         });
     }
@@ -270,9 +287,8 @@ pub(crate) struct MissingTraceContext;
 /// Custom tracing Layer that encodes spans/events as OTLP protobuf and sends via TelemetrySink.
 pub struct OtlpLayer {
     sink: Arc<dyn rolly::TelemetrySink>,
-    resource_attrs: Vec<KeyValue>,
-    scope_name: String,
-    scope_version: String,
+    /// The resource and scope around every payload, encoded once.
+    envelope: Envelope,
     export_traces: bool,
     export_logs: bool,
     log_level: LevelFilter,
@@ -296,9 +312,7 @@ impl OtlpLayer {
         );
         Self {
             sink: config.sink,
-            resource_attrs,
-            scope_name: config.scope_name.to_string(),
-            scope_version: config.scope_version.to_string(),
+            envelope: Envelope::new(&resource_attrs, config.scope_name, config.scope_version),
             export_traces: config.export_traces,
             export_logs: config.export_logs,
             log_level: LevelFilter::INFO,
@@ -401,11 +415,12 @@ where
         };
         // A span whose trace is not exported keeps only its trace context.
         let exported = (self.export_traces && sampled).then(|| {
-            let mut visitor = FieldCollector::new(self.max_value);
+            let mut visitor = FieldCollector::new(self.max_value, attrs.fields().len());
             attrs.record(&mut visitor);
             ExportedSpan {
                 start_nanos: now_nanos(),
                 attrs: visitor.attrs,
+                positions: None,
                 kind: visitor.span_kind.unwrap_or(SpanKind::Internal),
                 status_code: visitor.status_code.unwrap_or(StatusCode::Unset),
                 status_message: visitor.status_message,
@@ -427,11 +442,27 @@ where
         let span = ctx.span(id).expect("span not found");
         let mut ext = span.extensions_mut();
         if let Some(fields) = ext.get_mut::<ExportedSpan>() {
-            let mut visitor = FieldCollector::new(self.max_value);
+            let mut visitor = FieldCollector::new(self.max_value, values.len());
             values.record(&mut visitor);
             // Replace existing attributes by key, append new ones.
             for new_kv in visitor.attrs {
-                if let Some(existing) = fields.attrs.iter_mut().find(|kv| kv.key == new_kv.key) {
+                let idx = if fields.attrs.len() < 16 {
+                    fields.attrs.iter().position(|kv| kv.key == new_kv.key)
+                } else {
+                    let positions = fields.positions.get_or_insert_with(|| {
+                        let mut map = HashMap::with_capacity(fields.attrs.len());
+                        for (i, attr) in fields.attrs.iter().enumerate() {
+                            map.entry(attr.key.clone()).or_insert(i);
+                        }
+                        Box::new(map)
+                    });
+                    Some(
+                        *positions
+                            .entry(new_kv.key.clone())
+                            .or_insert(fields.attrs.len()),
+                    )
+                };
+                if let Some(existing) = idx.and_then(|i| fields.attrs.get_mut(i)) {
                     existing.value = new_kv.value;
                 } else {
                     fields.attrs.push(new_kv);
@@ -481,32 +512,49 @@ where
             return;
         }
 
-        let mut visitor = FieldCollector::new(self.max_value);
+        let mut visitor = FieldCollector::new(self.max_value, event.metadata().fields().len());
         event.record(&mut visitor);
         let time = now_nanos();
-        let event_name = visitor
-            .message
-            .take()
-            .unwrap_or_else(|| event.metadata().name().to_string());
+        let name: Cow<'static, str> = match visitor.message.take() {
+            Some(message) => Cow::Owned(message),
+            None => Cow::Borrowed(event.metadata().name()),
+        };
+        let attrs = visitor.attrs;
 
-        // When both exports are enabled, clone attrs for span event; move into log.
-        // When only one is enabled, no cloning needed.
-        let span_event_attrs = if need_span_event && need_log {
-            Some(visitor.attrs.clone())
-        } else if need_span_event {
-            Some(std::mem::take(&mut visitor.attrs))
+        let (name, attrs) = if need_log {
+            let log = LogData {
+                time_unix_nano: time,
+                severity_number: level_to_severity(event.metadata().level()),
+                severity_text: event.metadata().level().as_str(),
+                body: AnyValue::String(name.into_owned()),
+                attributes: attrs,
+                trace_id,
+                span_id,
+            };
+            self.sink
+                .send_logs(self.envelope.logs(std::slice::from_ref(&log)));
+            // Hand the record's body and attributes on to the span event
+            // instead of copying them.
+            let LogData {
+                body, attributes, ..
+            } = log;
+            let name = match body {
+                AnyValue::String(body) => Cow::Owned(body),
+                _ => Cow::Borrowed(event.metadata().name()),
+            };
+            (name, attributes)
         } else {
-            None
+            (name, attrs)
         };
 
-        if let Some(attrs) = span_event_attrs {
-            if let Some(ref span_ref) = parent_span {
+        if need_span_event {
+            if let Some(span_ref) = parent_span {
                 let mut ext = span_ref.extensions_mut();
                 if let Some(span) = ext.get_mut::<ExportedSpan>() {
                     if span.events.len() < MAX_SPAN_EVENTS {
                         span.events.push(SpanEvent {
                             time_unix_nano: time,
-                            name: event_name.clone(),
+                            name,
                             attributes: attrs,
                         });
                     } else {
@@ -514,27 +562,6 @@ where
                     }
                 }
             }
-        }
-
-        if need_log {
-            let severity = level_to_severity(event.metadata().level());
-            let log = LogData {
-                time_unix_nano: time,
-                severity_number: severity,
-                severity_text: event.metadata().level().to_string(),
-                body: AnyValue::String(event_name),
-                attributes: visitor.attrs,
-                trace_id,
-                span_id,
-            };
-
-            let data = encode_export_logs_request(
-                &self.resource_attrs,
-                &self.scope_name,
-                &self.scope_version,
-                &[log],
-            );
-            self.sink.send_logs(data);
         }
     }
 
@@ -571,7 +598,7 @@ where
             trace_id,
             span_id,
             parent_span_id,
-            name: span.name().to_string(),
+            name: Cow::Borrowed(span.name()),
             kind: exported.kind,
             start_time_unix_nano: exported.start_nanos,
             end_time_unix_nano: now_nanos(),
@@ -581,13 +608,7 @@ where
             status,
         };
 
-        let data = encode_export_trace_request(
-            &self.resource_attrs,
-            &self.scope_name,
-            &self.scope_version,
-            &[span_data],
-        );
-        self.sink.send_traces(data);
+        self.sink.send_traces(self.envelope.traces(&[span_data]));
     }
 }
 

@@ -55,6 +55,10 @@ harness = false
 required-features = ["_bench"]
 
 [[bench]]
+name = "merge_requests"
+harness = false
+
+[[bench]]
 name = "comparison_otel"
 harness = false
 required-features = ["_bench"]

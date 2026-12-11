@@ -5,12 +5,12 @@ fn test_span() -> SpanData {
         trace_id: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16],
         span_id: [1, 2, 3, 4, 5, 6, 7, 8],
         parent_span_id: [0; 8],
-        name: "test-span".to_string(),
+        name: "test-span".into(),
         kind: SpanKind::Server,
         start_time_unix_nano: 1_000_000_000,
         end_time_unix_nano: 2_000_000_000,
         attributes: vec![KeyValue {
-            key: "http.method".to_string(),
+            key: "http.method".into(),
             value: AnyValue::String("GET".to_string()),
         }],
         events: vec![],
@@ -58,7 +58,7 @@ fn encode_span_contains_name() {
 #[test]
 fn encode_export_trace_request_is_nonempty() {
     let attrs = vec![KeyValue {
-        key: "service.name".to_string(),
+        key: "service.name".into(),
         value: AnyValue::String("test-svc".to_string()),
     }];
     let spans = vec![test_span()];
@@ -71,7 +71,7 @@ fn encode_export_trace_request_is_nonempty() {
 #[test]
 fn encode_key_value_string() {
     let kv = KeyValue {
-        key: "k".to_string(),
+        key: "k".into(),
         value: AnyValue::String("v".to_string()),
     };
     let mut buf = Vec::new();
@@ -157,21 +157,21 @@ fn encode_span_with_multiple_attributes() {
         trace_id: [1; 16],
         span_id: [2; 8],
         parent_span_id: [0; 8],
-        name: "multi-attr".to_string(),
+        name: "multi-attr".into(),
         kind: SpanKind::Internal,
         start_time_unix_nano: 100,
         end_time_unix_nano: 200,
         attributes: vec![
             KeyValue {
-                key: "key1".to_string(),
+                key: "key1".into(),
                 value: AnyValue::String("val1".to_string()),
             },
             KeyValue {
-                key: "key2".to_string(),
+                key: "key2".into(),
                 value: AnyValue::Int(42),
             },
             KeyValue {
-                key: "key3".to_string(),
+                key: "key3".into(),
                 value: AnyValue::Bool(true),
             },
         ],

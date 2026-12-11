@@ -214,3 +214,21 @@ fn encode_message_field_in_place_large_body() {
 
     assert_eq!(actual, expected);
 }
+
+#[test]
+fn a_header_and_body_take_the_predicted_length_and_match_in_place_encoding() {
+    for field in [1, 2, 15, 16, 2047, 2048] {
+        for len in [0, 1, 127, 128, 16_383, 16_384, 2_097_152] {
+            let body = vec![7u8; len];
+            let mut in_place = Vec::new();
+            encode_message_field_in_place(&mut in_place, field, |buf| buf.extend_from_slice(&body));
+            let mut direct = Vec::new();
+            if len > 0 {
+                encode_length_delimited_header(&mut direct, field, len);
+                direct.extend_from_slice(&body);
+            }
+            assert_eq!(direct, in_place, "field {field}, len {len}");
+            assert_eq!(length_delimited_field_len(field, len), in_place.len());
+        }
+    }
+}

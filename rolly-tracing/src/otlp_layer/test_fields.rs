@@ -121,6 +121,60 @@ fn long_values_are_cut_at_a_character_boundary() {
 }
 
 #[test]
+fn wide_span_updates_preserve_order_and_replace_values() {
+    use opentelemetry_proto::tonic::collector::trace::v1::ExportTraceServiceRequest;
+    use opentelemetry_proto::tonic::common::v1::any_value::Value;
+    use prost::Message;
+
+    let (sink, rx) = mock_sink();
+    let subscriber = tracing_subscriber::registry().with(OtlpLayer::new(test_config(sink)));
+    tracing::subscriber::with_default(subscriber, || {
+        let span = tracing::info_span!(
+            "wide",
+            a = 0,
+            b = 1,
+            c = 2,
+            d = 3,
+            e = 4,
+            f = 5,
+            g = 6,
+            h = 7,
+            i = 8,
+            j = 9,
+            k = 10,
+            l = 11,
+            m = 12,
+            n = 13,
+            o = 14,
+            late = tracing::field::Empty,
+            last = tracing::field::Empty
+        );
+        span.record("late", 15);
+        span.record("a", 17);
+        span.record("last", 16);
+        span.record("late", 18);
+    });
+    let MockMessage::Traces(bytes) = rx.try_recv().unwrap() else {
+        panic!("expected trace")
+    };
+    let trace = ExportTraceServiceRequest::decode(bytes.as_slice()).unwrap();
+    let attrs = &trace.resource_spans[0].scope_spans[0].spans[0].attributes;
+    assert_eq!(attrs.len(), 17);
+    for (i, key, num) in [
+        (0, "a", 17),
+        (14, "o", 14),
+        (15, "late", 18),
+        (16, "last", 16),
+    ] {
+        assert_eq!(attrs[i].key, key);
+        assert_eq!(
+            attrs[i].value.as_ref().unwrap().value,
+            Some(Value::IntValue(num))
+        );
+    }
+}
+
+#[test]
 fn debug_formatting_stops_at_the_limit() {
     // Writes until the formatter refuses: unbounded formatting never ends.
     struct Endless;

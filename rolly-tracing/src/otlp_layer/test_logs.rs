@@ -115,3 +115,49 @@ fn events_outside_spans_are_exported_regardless_of_sampling() {
     let msg = rx.recv().expect("standalone event should be exported");
     assert!(matches!(msg, MockMessage::Logs(_)));
 }
+
+#[test]
+fn an_event_that_is_both_a_log_and_a_span_event_carries_its_fields_in_both() {
+    use opentelemetry_proto::tonic::collector::logs::v1::ExportLogsServiceRequest;
+    use opentelemetry_proto::tonic::collector::trace::v1::ExportTraceServiceRequest;
+    use opentelemetry_proto::tonic::common::v1::any_value::Value;
+    use opentelemetry_proto::tonic::common::v1::KeyValue as ProtoKeyValue;
+    use prost::Message;
+
+    fn fields(attributes: &[ProtoKeyValue]) -> Vec<(String, Option<Value>)> {
+        attributes
+            .iter()
+            .map(|kv| (kv.key.clone(), kv.value.clone().and_then(|v| v.value)))
+            .collect()
+    }
+
+    let (sink, rx) = mock_sink();
+    let layer = OtlpLayer::new(test_config(sink));
+    let subscriber = tracing_subscriber::registry().with(layer);
+    let _guard = tracing::subscriber::set_default(subscriber);
+
+    tracing::info_span!("request").in_scope(|| {
+        tracing::info!(items = 25_u64, user = "ada", "request handled");
+    });
+
+    let MockMessage::Logs(logs) = rx.recv().unwrap() else {
+        panic!("expected the log first");
+    };
+    let MockMessage::Traces(traces) = rx.recv().unwrap() else {
+        panic!("expected the span");
+    };
+    let logs = ExportLogsServiceRequest::decode(logs.as_slice()).unwrap();
+    let log = &logs.resource_logs[0].scope_logs[0].log_records[0];
+    let traces = ExportTraceServiceRequest::decode(traces.as_slice()).unwrap();
+    let event = &traces.resource_spans[0].scope_spans[0].spans[0].events[0];
+
+    let body = log.body.clone().and_then(|v| v.value);
+    assert_eq!(body, Some(Value::StringValue("request handled".into())));
+    assert_eq!(event.name, "request handled");
+    let expected = vec![
+        ("items".to_string(), Some(Value::IntValue(25))),
+        ("user".to_string(), Some(Value::StringValue("ada".into()))),
+    ];
+    assert_eq!(fields(&log.attributes), expected);
+    assert_eq!(fields(&event.attributes), expected);
+}
