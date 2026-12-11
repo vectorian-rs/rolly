@@ -108,7 +108,10 @@ impl Visit for FieldCollector {
     }
 
     fn record_u64(&mut self, field: &Field, value: u64) {
-        self.push(field, AnyValue::Int(value.min(i64::MAX as u64) as i64));
+        self.push(
+            field,
+            AnyValue::Int(i64::try_from(value).unwrap_or(i64::MAX)),
+        );
     }
 
     fn record_bool(&mut self, field: &Field, value: bool) {

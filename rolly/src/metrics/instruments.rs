@@ -234,7 +234,7 @@ impl Counter {
     ///
     /// Values above `i64::MAX` are clamped (OTLP counters use signed int64).
     pub fn add(&self, value: u64, attrs: &[(&str, &str)]) {
-        let clamped = value.min(i64::MAX as u64) as i64;
+        let clamped = i64::try_from(value).unwrap_or(i64::MAX);
         let exemplar = capture_exemplar(self.meta().capture_exemplars, ExemplarValue::Int(clamped));
         self.inner.record(
             attrs,
