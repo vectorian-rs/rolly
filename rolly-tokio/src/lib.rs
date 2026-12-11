@@ -8,7 +8,8 @@
 //!
 //! `init` and the re-exported `rolly-tracing` layer (`build_layer`,
 //! `LayerConfig`) need the default `tracing` feature. Without it, the
-//! exporter and metrics export do not depend on `tracing`.
+//! exporter and metrics export do not install a subscriber or depend on the
+//! tracing frontend. The transport still emits `tracing` diagnostics.
 
 #![warn(missing_docs)]
 
