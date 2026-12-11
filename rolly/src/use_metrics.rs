@@ -8,7 +8,7 @@
 /// Carries the previous CPU sample needed to compute utilization as a delta.
 /// The first successful poll establishes the baseline; CPU utilization is
 /// emitted starting on the second poll.
-#[derive(Default)]
+#[derive(Debug, Default)]
 pub struct UseMetricsState {
     #[cfg(target_os = "linux")]
     prev_cpu_ticks: Option<u64>,

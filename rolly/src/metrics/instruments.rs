@@ -189,6 +189,15 @@ pub struct Counter {
     inner: Arc<Series<i64>>,
 }
 
+impl std::fmt::Debug for Counter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Counter")
+            .field("name", &self.meta().name)
+            .field("unit", &self.meta().unit)
+            .finish_non_exhaustive()
+    }
+}
+
 impl Counter {
     pub(super) fn new(meta: InstrumentMeta) -> Self {
         Self {
@@ -242,6 +251,15 @@ impl Counter {
 #[derive(Clone)]
 pub struct Gauge {
     inner: Arc<Series<f64>>,
+}
+
+impl std::fmt::Debug for Gauge {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Gauge")
+            .field("name", &self.meta().name)
+            .field("unit", &self.meta().unit)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Gauge {
@@ -311,6 +329,15 @@ struct HistogramInner {
 #[derive(Clone)]
 pub struct Histogram {
     inner: Arc<HistogramInner>,
+}
+
+impl std::fmt::Debug for Histogram {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Histogram")
+            .field("name", &self.meta().name)
+            .field("unit", &self.meta().unit)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Histogram {
