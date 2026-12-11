@@ -22,6 +22,8 @@ config.otlp_metrics_endpoint = None;
 
 The global endpoint fields now hold `Option<OtlpEndpoint>`, not `Option<String>`. A base gets the signal's standard path appended; a full URL is used as given (no path sends to `/`). To migrate existing base-URL values, use `old.map(OtlpEndpoint::try_base).transpose()?`. Read the original value with `url()` (don't log it; it may contain credentials); use `is_full()` to check its interpretation. `start_metrics` and the low-level `ExporterConfig::*_url` fields still take complete URLs, with no path appended.
 
+Remove assignments to `backpressure_strategy`; there is no selectable policy. Size the ordinary queue with `ExporterLimits::max_buffered_bytes`; it evicts queued data to admit new payloads and never blocks producers. `OtlpHeaders::validate()` now returns `InvalidOtlpHeaders`, which implements `std::error::Error` without carrying header values.
+
 ## Tracing layer
 
 The `tracing` layer moved out of `rolly` into the new `rolly-tracing` crate.
@@ -33,7 +35,7 @@ The `tracing` layer moved out of `rolly` into the new `rolly-tracing` crate.
 
 ## Export and shutdown
 
-Replace `init_global_once` / `try_init_global` with `rolly_tokio::init(config).await?`. Global init, `TokioExporter::start*`, and `start_metrics` now check configured endpoints before starting. If the Collector can be down at application boot, decide explicitly whether to retry startup or proceed without telemetry. For global init, assign limits on `config.limits`.
+Replace `init_global_once` / `try_init_global` with `let guard = rolly_tokio::init(config).await?;`. Keep the guard until shutdown. Global init, `TokioExporter::start*`, and `start_metrics` now check configured endpoints before starting. If the Collector can be down at application boot, decide explicitly whether to retry startup or proceed without telemetry. For global init, assign limits on `config.limits`.
 
 - Inside Tokio, call `guard.shutdown().await` before stopping the runtime. `Drop` only schedules a best-effort drain. `ExporterLimits::shutdown_timeout` sets the whole drain budget (5 seconds by default); `export_timeout` is per upload. An acknowledged shutdown does not guarantee delivery.
 - Replace `ExporterConfig::channel_capacity` with `ExporterLimits::max_buffered_bytes`; it bounds queued and in-flight payloads, not the number of messages. Configure disk via `SpoolConfig::new(dir)`.
@@ -42,7 +44,9 @@ Replace `init_global_once` / `try_init_global` with `rolly_tokio::init(config).a
 - Use `collect_and_encode_registry` for custom OTLP metrics exporters; raw snapshots and test messages are not stable APIs. Set units and cardinality together with `InstrumentOptions`.
 - Trace sampling no longer suppresses OTLP log records. The default OTLP log level is now `INFO`; set `config.otlp_log_level = rolly_tokio::LogLevel::Trace` to include application `DEBUG` and `TRACE` again. This setting does not affect traces, span events or stderr.
 - Tokio exporter diagnostics now use your tracing subscriber under `rolly_tokio::diagnostics`, instead of always writing to stderr. Enable that target in your subscriber (or use Rolly’s built-in stderr output). Rolly does not send its own diagnostics through OTLP.
-- Trace and span ID generation returns `Option` when an ID cannot be generated.
+- `rolly-tokio` explicitly re-exports application-facing types, not every core module. Use `rolly::constants`, `rolly::metrics` and `rolly::spool` directly for their lower-level APIs. `rolly_tokio::spool::SpoolConfig` remains available.
+- Trace ID generation and drop-counter mutation are internal. Supply a 32-digit hexadecimal `trace_id` span field for an explicit trace; read drops with `telemetry_dropped_total()`.
+- Use instruments instead of the obsolete `constants::metrics` event names. Inspect fields of `spool::Discards` without an exhaustive pattern.
 - Rename queries for `deployment.environment` to `deployment.environment.name`. Add the old key as a separate resource attribute if dashboards still need it. The canonical custom key overrides the typed field.
 - To inspect the HTTP client error, use the standard error source chain. The public error no longer exposes a reqwest type.
 
