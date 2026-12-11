@@ -44,13 +44,12 @@ fn stderr_filter(spec: Option<&str>) -> Result<Targets, ()> {
 /// subscriber registry. The caller owns `.init()` / `.try_init()`. The
 /// returned layer composes with the `tracing-subscriber` 0.3 API.
 ///
-/// This does NOT install a global subscriber, spawn any tasks, or touch
-/// global state. Use this when you need to compose rolly's layers with
+/// This does not install a global subscriber or spawn any tasks. Use this when you need to compose rolly's layers with
 /// your own.
-pub fn build_layer(
-    config: &LayerConfig,
-    sink: Arc<dyn TelemetrySink>,
-) -> impl tracing_subscriber::Layer<tracing_subscriber::Registry> {
+pub fn build_layer<S>(config: &LayerConfig, sink: Arc<dyn TelemetrySink>) -> impl Layer<S>
+where
+    S: tracing::Subscriber + for<'a> tracing_subscriber::registry::LookupSpan<'a> + 'static,
+{
     // RUST_LOG filters stderr only; OTLP log severity is configured independently.
     let filtered_fmt = if config.log_to_stderr {
         let targets =

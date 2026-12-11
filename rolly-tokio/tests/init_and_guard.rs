@@ -177,7 +177,7 @@ async fn spawn_metrics_loop_sends_metrics_through_sink() {
 // ─── build_layer composability ───
 
 #[test]
-fn build_layer_with_null_sink_works() {
+fn build_layer_composes_after_an_application_layer() {
     let mut config = LayerConfig::default();
     config.export_traces = false;
     config.export_logs = false;
@@ -186,7 +186,9 @@ fn build_layer_with_null_sink_works() {
     config.environment = "test".into();
     config.scope_version = "test".to_string();
     let layer = rolly_tokio::build_layer(&config, Arc::new(NullSink));
-    let subscriber = tracing_subscriber::registry().with(layer);
+    let subscriber = tracing_subscriber::registry()
+        .with(tracing_subscriber::fmt::layer().with_writer(std::io::sink))
+        .with(layer);
     let _guard = tracing::subscriber::set_default(subscriber);
 
     tracing::info!("hello from null sink");
