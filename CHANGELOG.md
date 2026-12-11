@@ -28,6 +28,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `production_path` benchmark: one instrumented request through `build_layer`, the Tokio exporter and HTTP to a local collector, with no rolly, metrics only, 1% sampled tracing and full tracing.
 
 ### Changed
+- Recording span fields can safely update exemplar-enabled metrics, including with JSON stderr enabled. Statically unused OTLP events no longer evaluate fields unless another layer wants them.
+- `init` retains an existing `log` logger and returns a guard after installing a subscriber. `InitError::SubscriberAlreadySet` now holds `tracing::subscriber::SetGlobalDefaultError`.
+- Empty OTLP string and byte values retain their oneof type, including empty metric point labels. `ExporterConfig` debug output hides endpoint URLs as well as header values.
 - `build_layer` can be installed after an application layer, and `TelemetryGuard` warns if dropped unused.
 - **Breaking:** The Tokio facade no longer re-exports all core modules. Removed the inert backpressure setting, public trace-ID helpers, drop-counter mutators and legacy metric event constants. Header validation errors are typed and spool discard reasons are non-exhaustive. See the [migration guide](docs/migration-1.0.md).
 - Stderr `RUST_LOG` filtering now uses target prefixes and levels instead of `EnvFilter`. Bracketed span and field directives are no longer supported and cause the filter to fall back to `info`, with a warning on stderr. OTLP export is unchanged.

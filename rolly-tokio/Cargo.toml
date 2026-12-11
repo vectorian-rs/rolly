@@ -54,6 +54,10 @@ prost = "0.14"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "io-util"] }
 toml = "0.8"
 
+[[test]]
+name = "init_existing_logger"
+required-features = ["tracing"]
+
 [[bench]]
 name = "producer_admission"
 harness = false

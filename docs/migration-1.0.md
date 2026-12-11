@@ -35,7 +35,9 @@ The `tracing` layer moved out of `rolly` into the new `rolly-tracing` crate.
 
 ## Export and shutdown
 
-Replace `init_global_once` / `try_init_global` with `let guard = rolly_tokio::init(config).await?;`. Keep the guard until shutdown. Global init, `TokioExporter::start*`, and `start_metrics` now check configured endpoints before starting. If the Collector can be down at application boot, decide explicitly whether to retry startup or proceed without telemetry. For global init, assign limits on `config.limits`.
+Replace `init_global_once` / `try_init_global` with `let guard = rolly_tokio::init(config).await?;`. Keep the guard until shutdown. Global init, `TokioExporter::start*`, and `start_metrics` now check configured endpoints before starting. If the Collector can be down at application boot, decide explicitly whether to retry startup or proceed without telemetry. For global init, assign limits on `config.limits`. A preinstalled `log` logger is retained and is not an init error. A preinstalled tracing subscriber still returns `InitError::SubscriberAlreadySet`, whose source is `tracing::subscriber::SetGlobalDefaultError`.
+
+An explicit `trace_id` correlates local spans; it neither imports a remote parent span ID nor exposes the local span ID for `traceparent` injection. Keep the SDK if you require cross-service parent/child propagation.
 
 - Inside Tokio, call `guard.shutdown().await` before stopping the runtime. `Drop` only schedules a best-effort drain. `ExporterLimits::shutdown_timeout` sets the whole drain budget (5 seconds by default); `export_timeout` is per upload. An acknowledged shutdown does not guarantee delivery.
 - Replace `ExporterConfig::channel_capacity` with `ExporterLimits::max_buffered_bytes`; it bounds queued and in-flight payloads, not the number of messages. Configure disk via `SpoolConfig::new(dir)`.
