@@ -11,9 +11,10 @@ use tokio::sync::{mpsc, watch};
 use tokio::task::{Id, JoinError, JoinSet};
 use tokio::time::Instant;
 
-use crate::buffer::{lock, Reservation};
+use crate::buffer::Reservation;
 use crate::delivery::{self, Outcome, Verdict};
 use crate::spooler::{Spill, Spooler};
+use crate::sync::lock;
 
 use super::stats::{Availability, HealthChange};
 use super::{Ack, Shared, SnapshotHold, METRICS, SIGNALS};

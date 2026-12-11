@@ -20,6 +20,7 @@ mod init;
 mod metrics_export;
 mod probe;
 mod spooler;
+mod sync;
 #[cfg(test)]
 mod test_http;
 

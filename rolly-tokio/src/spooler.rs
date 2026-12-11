@@ -17,8 +17,8 @@ use tokio::sync::Semaphore;
 use tokio::task::spawn_blocking;
 use tokio::time::timeout;
 
-use crate::buffer::lock;
 use crate::exporter::SIGNALS;
+use crate::sync::lock;
 
 /// Why a batch goes to the spool.
 #[derive(Clone, Copy, PartialEq, Eq)]

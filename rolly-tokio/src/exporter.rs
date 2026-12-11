@@ -13,8 +13,9 @@ use rolly::spool::Signal;
 use tokio::sync::{mpsc, oneshot, watch, Notify};
 use tokio::time::Instant;
 
-use crate::buffer::{lock, Buffer, Rejected, PAYLOAD_OVERHEAD};
+use crate::buffer::{Buffer, Rejected, PAYLOAD_OVERHEAD};
 use crate::delivery;
+use crate::sync::lock;
 use rolly::{Compression, ExporterLimits, OtlpEndpoint, OtlpHeaders};
 
 use self::worker::Worker;

@@ -7,8 +7,8 @@ use std::time::Duration;
 use tokio::time::Instant;
 
 use super::SIGNALS;
-use crate::buffer::lock;
 use crate::delivery::Outcome;
+use crate::sync::lock;
 
 /// A point-in-time view of an exporter, for health checks and dashboards.
 ///

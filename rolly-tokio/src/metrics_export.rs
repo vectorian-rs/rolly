@@ -5,7 +5,7 @@ use rolly::{
     constants, Compression, MetricsExportConfig, MetricsRegistry, OtlpHeaders, TelemetrySink,
 };
 
-use crate::buffer::lock;
+use crate::sync::lock;
 use crate::{ExporterConfig, ExporterLimits, StartError, TelemetryGuard, TokioExporter};
 
 pub(super) const DEFAULT_METRICS_INTERVAL: Duration = Duration::from_secs(60);
