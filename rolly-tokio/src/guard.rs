@@ -13,6 +13,7 @@ use crate::TokioExporter;
 /// guard only schedules a best-effort drain; runtime teardown can cancel it.
 /// Outside Tokio, the guard waits up to the configured shutdown deadline.
 /// Created by [`crate::init`] or [`crate::start_metrics`], or manually.
+#[must_use = "keep the guard alive until telemetry should shut down"]
 pub struct TelemetryGuard {
     exporter: Option<TokioExporter>,
     task_handles: Vec<tokio::task::JoinHandle<()>>,
