@@ -127,6 +127,25 @@ pub fn merge_requests<P: AsRef<[u8]>>(payloads: &[P]) -> Vec<u8> {
     let mut parts: Vec<Part<'_>> = Vec::new();
     for payload in payloads {
         let payload = payload.as_ref();
+        if let Some((resource, scope, items)) = single_run(payload) {
+            let run = || ScopeEntry {
+                scope,
+                items: vec![items],
+            };
+            match parts.last_mut() {
+                Some(Part::Resource(group)) if group.resource == resource => {
+                    match group.scopes.last_mut() {
+                        Some(last) if last.scope == scope => last.items.push(items),
+                        _ => group.scopes.push(run()),
+                    }
+                }
+                _ => parts.push(Part::Resource(ResourceEntry {
+                    resource,
+                    scopes: vec![run()],
+                })),
+            }
+            continue;
+        }
         let Some(entries) = parse_request(payload) else {
             parts.push(Part::Verbatim(payload));
             continue;
@@ -220,14 +239,39 @@ impl ScopeEntry<'_> {
     }
 }
 
+/// Recognize a single canonical resource/scope and borrow the whole run of
+/// item fields. No mutation until the entire payload has been validated.
+fn single_run(mut input: &[u8]) -> Option<(&[u8], &[u8], &[u8])> {
+    let mut resource_entry = expect_field(&mut input, 1)?;
+    if !input.is_empty() {
+        return None;
+    }
+    let resource = expect_field(&mut resource_entry, 1)?;
+    let mut scope_entry = expect_field(&mut resource_entry, 2)?;
+    if !resource_entry.is_empty() {
+        return None;
+    }
+    let scope = expect_field(&mut scope_entry, 1)?;
+    let items = scope_entry;
+    while !scope_entry.is_empty() {
+        expect_field(&mut scope_entry, 2)?;
+    }
+    Some((resource, scope, items))
+}
+
+/// The body of the next field of `input`, if it is field `number`.
+fn expect_field<'a>(input: &mut &'a [u8], number: u64) -> Option<&'a [u8]> {
+    match read_field(input)? {
+        (n, body, _) if n == number => Some(body),
+        _ => None,
+    }
+}
+
 /// The resource entries of a request, or `None` if it holds anything else.
 fn parse_request(mut input: &[u8]) -> Option<Vec<ResourceEntry<'_>>> {
     let mut entries = Vec::new();
     while !input.is_empty() {
-        let (1, body, _) = read_field(&mut input)? else {
-            return None;
-        };
-        entries.push(parse_resource_entry(body)?);
+        entries.push(parse_resource_entry(expect_field(&mut input, 1)?)?);
     }
     Some(entries)
 }
