@@ -48,15 +48,5 @@ pub mod scope {
     pub const DEFAULT_VERSION: &str = env!("CARGO_PKG_VERSION");
 }
 
-/// Metric event name constants.
-///
-/// Used in `tracing::info!` events with `metric`, `type`, and `value` fields.
-/// These are converted to actual metrics downstream by Vector's `log_to_metric` transform.
-pub mod metrics {
-    pub const REQUEST_DURATION: &str = "http.server.request.duration";
-    pub const REQUEST_COUNT: &str = "http.server.request.count";
-    pub const ERROR_COUNT: &str = "http.server.error.count";
-}
-
 #[cfg(test)]
 mod tests;
