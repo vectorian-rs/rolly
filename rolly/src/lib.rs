@@ -15,8 +15,8 @@ pub(crate) mod proto;
 mod resource;
 /// On-disk spool that keeps telemetry while the OTLP collector is unreachable.
 ///
-/// A low-level building block for the runtime crates (`rolly-tokio`,
-/// `rolly-monoio`); applications do not use it directly.
+/// `rolly-tokio` uses this low-level storage API; applications normally configure
+/// it through [`ExporterLimits::disk`].
 pub mod spool;
 mod trace_id;
 pub(crate) mod use_metrics;
@@ -40,7 +40,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Global counter for telemetry messages dropped by exporter admission limits.
 ///
-/// Shared across all exporter implementations (tokio, monoio, etc.).
+/// Shared by producers and exporters in this process.
 static DROPPED_TOTAL: AtomicU64 = AtomicU64::new(0);
 
 /// Return the total number of telemetry messages dropped by exporter admission limits:

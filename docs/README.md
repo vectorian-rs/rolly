@@ -8,7 +8,7 @@
 - [Benchmark methodology](benchmark-methodology.md): benchmark targets, reproducibility, and interpreting committed results.
 - [Source layout plan](source-layout-plan.md): proposed internal refactoring, not a description of completed work.
 
-The supported workspace is `rolly` + `rolly-tokio`, sharing one version. `rolly-monoio` is no longer in the repository (its 0.16 source remains at the `v0.16.0` tag); it is not built, tested, or released with these crates. The runtime-agnostic core does not imply a supported transport for every runtime.
+The supported workspace ships three crates at one version: `rolly` (core), `rolly-tracing` (capture), and `rolly-tokio` (transport and setup). `rolly-monoio` is no longer in the repository (its 0.16 source remains at the `v0.16.0` tag); it is not built, tested, or released with these crates. The runtime-agnostic core does not imply a supported transport for every runtime.
 
 ## Historical material
 
