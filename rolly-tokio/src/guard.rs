@@ -12,7 +12,8 @@ use crate::TokioExporter;
 /// running to wait for pending export attempts. Inside Tokio, dropping the
 /// guard only schedules a best-effort drain; runtime teardown can cancel it.
 /// Outside Tokio, the guard waits up to the configured shutdown deadline.
-/// Created by [`crate::init`] or [`crate::start_metrics`], or manually.
+/// Created by [`crate::start_metrics`] or manually.
+#[cfg_attr(feature = "tracing", doc = "Also returned by [`crate::init`].")]
 #[must_use = "keep the guard alive until telemetry should shut down"]
 pub struct TelemetryGuard {
     exporter: Option<TokioExporter>,
