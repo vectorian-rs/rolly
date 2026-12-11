@@ -16,6 +16,8 @@ All three share a workspace version. Most applications add only `rolly-tokio`: i
 
 Upgrading? See the [0.16 → 1.0 migration guide](docs/migration-1.0.md).
 
+Try the [runnable CLI and Tokio applications](examples/README.md) to verify traces, logs, and metrics against Honeycomb or a local Collector.
+
 ## Quick Start (tokio)
 
 ```toml

@@ -1,0 +1,154 @@
+"""Run the example binaries and assert what a local Collector received.
+
+Uses the same OTLP receiver and JSON file exporter as the collector-roundtrip CI job.
+Run from the workspace root with the Collector already listening on 127.0.0.1:14318.
+"""
+
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import time
+import uuid
+
+ENDPOINT = "http://127.0.0.1:14318"
+OUTPUT = Path(sys.argv[1] if len(sys.argv) > 1 else "target/collector-output")
+RUN_ID = uuid.uuid4().hex
+
+
+def run(package, name, args=(), cargo_flags=(), status=0, **settings):
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("OTEL_", "ROLLY_DEMO_"))}
+    env.update(RUST_LOG="warn", ROLLY_DEMO_RUN_ID=f"{RUN_ID}-{name}", **settings)
+    result = subprocess.run(
+        ["cargo", "run", "--locked", "-p", f"rolly-example-{package}", *cargo_flags, "--", *args],
+        env=env,
+        check=False,
+        text=True,
+        stdout=subprocess.PIPE,
+    )
+    print(result.stdout, end="")
+    assert result.returncode == status, (name, result.returncode)
+    return result.stdout
+
+
+def attrs(row, field="attributes"):
+    return {entry["key"]: next(iter(entry["value"].values()))
+            for entry in row.get(field, [])}
+
+
+def records(name, filename, group, scope, items):
+    path = OUTPUT / f"{filename}.json"
+    if not path.exists():
+        return []
+    marker = f"{RUN_ID}-{name}"
+    result = []
+    # Ignore a trailing partial line if the Collector is still writing.
+    for line in path.read_bytes().split(b"\n")[:-1]:
+        if marker.encode() not in line:
+            continue
+        for resource in json.loads(line).get(group, []):
+            attributes = attrs(resource["resource"])
+            if attributes.get("demo.run_id") == marker:
+                assert attributes["deployment.environment.name"] == "rolly-demo"
+                for batch in resource.get(scope, []):
+                    result.extend(batch.get(items, []))
+    return result
+
+
+def verify(name, count, *, traces=True, logs=True, periodic=False):
+    spans = records(name, "traces", "resourceSpans", "scopeSpans", "spans")
+    logs_received = records(name, "logs", "resourceLogs", "scopeLogs", "logRecords")
+    jobs = {
+        (span["traceId"], span["spanId"]): span
+        for span in spans
+        if span["name"] == "process_job"
+    }
+    assert len(spans) == (count * 2 if traces else 0), (name, "span count", len(spans))
+    if traces:
+        assert len(jobs) == count
+        assert all(span["kind"] == 5 for span in jobs.values())  # consumer
+        assert any(span["status"].get("code") == 2 for span in jobs.values())  # error
+        children = [span for span in spans if span["name"] == "validate_job"]
+        assert len(children) == count
+        for child in children:
+            assert (child["traceId"], child["parentSpanId"]) in jobs
+            assert child["events"][0]["name"] == "validated job input"
+
+    job_logs = [log for log in logs_received if log.get("spanId")]
+    assert len(job_logs) == (count if logs else 0), (name, "correlated log count", len(job_logs))
+    assert all(log["severityText"] in ("INFO", "WARN") for log in logs_received)
+    for log in job_logs:
+        assert log.get("traceId")
+        if traces:
+            assert (log["traceId"], log["spanId"]) in jobs
+        if log["body"]["stringValue"] == "job completed":
+            detail = attrs(log)["demo.detail"]
+            assert detail == "é" * 32  # 65-byte cap rounds down to a character boundary
+    if not logs:
+        assert not logs_received
+
+    metrics = records(name, "metrics", "resourceMetrics", "scopeMetrics", "metrics")
+    histograms = [m for m in metrics if m["name"] == "demo.job.duration"]
+    assert histograms, (name, "duration histogram missing")
+    totals = []
+    exemplar_ids = set()
+    for metric in histograms:
+        assert metric["unit"] == "s"
+        points = metric["histogram"]["dataPoints"]
+        totals.append(sum(int(point["count"]) for point in points))
+        for point in points:
+            assert point["explicitBounds"] == [0.01, 0.05, 0.1, 0.25, 1]
+            for exemplar in point.get("exemplars", []):
+                exemplar_ids.add((exemplar["traceId"], exemplar["spanId"]))
+    assert max(totals) == count, (name, "final metric total", totals)
+    if periodic:
+        assert any(0 < total < count for total in totals), (name, "missing periodic snapshot")
+    if traces:
+        assert exemplar_ids and exemplar_ids <= jobs.keys(), (name, "missing or unlinked exemplar")
+    else:
+        assert not exemplar_ids
+    names = {m["name"] for m in metrics}
+    assert {"demo.jobs.completed", "demo.queue.depth"}.issubset(names)
+    if sys.platform.startswith("linux") and name in ("cli", "tokio"):
+        assert {"process.cpu.utilization", "process.memory.usage"}.issubset(names)
+
+
+def main():
+    collector = {"OTEL_EXPORTER_OTLP_ENDPOINT": ENDPOINT,
+                 "OTEL_EXPORTER_OTLP_HEADERS": "x-rolly-test=examples"}
+    # On macOS, the spool refuses symlink components such as /tmp.
+    with tempfile.TemporaryDirectory(dir=OUTPUT.resolve()) as spool:
+        run("cli", "cli", [spool])
+        run("cli", "cli", ["--replay", spool], status=1,
+            OTEL_EXPORTER_OTLP_TRACES_ENDPOINT=f"{ENDPOINT}/not-an-otlp-route")
+        run("cli", "cli", ["--replay", spool], **collector)
+        for signal in ("traces", "logs", "metrics"):
+            assert not any((Path(spool) / signal).iterdir()), f"replay left {signal} segments behind"
+        assert "Sent" not in run("cli", "cli", ["--replay", spool], **collector)
+    run("tokio", "tokio", **collector)
+    run("tokio", "composed", ["--composed"], ROLLY_DEMO_JOBS="3", **collector)
+    run("tokio", "sampled-out", ROLLY_DEMO_SAMPLING="0", ROLLY_DEMO_JOBS="3", **collector)
+    run("tokio", "metrics", cargo_flags=("--no-default-features", "--bin", "rolly-example-metrics"),
+        OTEL_EXPORTER_OTLP_METRICS_ENDPOINT=f"{ENDPOINT}/v1/metrics",
+        OTEL_EXPORTER_OTLP_COMPRESSION="none")
+
+    # The Collector's file exporter flushes periodically after responding.
+    for attempt in range(50):
+        try:
+            verify("cli", 3)
+            verify("tokio", 6, periodic=True)
+            verify("composed", 3)
+            verify("sampled-out", 3, traces=False)
+            verify("metrics", 2, traces=False, logs=False, periodic=True)
+            break
+        except AssertionError:
+            if attempt == 49:
+                raise
+            time.sleep(0.1)
+    print("Collector verified CLI replay, Tokio init/composition, sampling, and standalone metrics")
+
+
+if __name__ == "__main__":
+    main()

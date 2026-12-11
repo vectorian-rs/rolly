@@ -1,0 +1,32 @@
+[package]
+name = "rolly-example-tokio"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+default-run = "rolly-example-tokio"
+
+[lints]
+workspace = true
+
+[features]
+default = ["tracing"]
+tracing = ["rolly-tokio/tracing", "dep:tracing-subscriber"]
+
+[dependencies]
+rolly.workspace = true
+rolly-tokio = { path = "../../rolly-tokio", default-features = false }
+rolly-example-support = { path = "../support" }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
+tracing.workspace = true
+tracing-subscriber = { workspace = true, optional = true }
+
+[[bin]]
+name = "rolly-example-tokio"
+path = "src/main.rs"
+required-features = ["tracing"]
+
+[[bin]]
+name = "rolly-example-metrics"
+path = "src/metrics_only.rs"

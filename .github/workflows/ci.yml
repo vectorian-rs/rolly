@@ -28,6 +28,13 @@ jobs:
             echo "rolly-tokio without default features must not pull in a tracing frontend"
             exit 1
           fi
+      - name: CLI example does not depend on Tokio
+        run: |
+          deps=$(cargo tree --locked -p rolly-example-cli -e normal --prefix none)
+          if grep -E '^tokio(-[^ ]+)? ' <<<"$deps"; then
+            echo "the synchronous example must not pull in Tokio"
+            exit 1
+          fi
       - name: rolly has no logging or tracing dependency
         run: |
           deps=$(cargo tree -p rolly -e normal --prefix none)
@@ -105,6 +112,7 @@ jobs:
             -v "$PWD/target/collector-output:/out" \
             otel/opentelemetry-collector-contrib:0.147.0
       - run: cargo test -p rolly-tokio --test collector_roundtrip -- --ignored
+      - run: python3 examples/check_collector.py
       - run: docker logs rolly-collector
         if: failure()
       - run: docker rm -f rolly-collector
