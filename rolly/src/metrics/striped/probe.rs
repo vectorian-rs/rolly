@@ -14,12 +14,8 @@ impl WarmRow {
         let mut stack = [("", ""); STACK_ATTRS];
         let attrs = unique_attrs(attrs, &mut stack);
         let key = attrs_hash_unordered(&attrs);
-        let pinned = store.buckets[key as usize % BUCKETS].load_full();
-        let row = pinned[&key]
-            .iter()
-            .find(|r| attrs_match(&r.attrs, &attrs))
-            .unwrap()
-            .clone();
+        let pinned = store.slot(key).load_full().unwrap();
+        let row = find(&pinned, key, &attrs).unwrap().clone();
         Self { store, pinned, row }
     }
 
@@ -32,8 +28,8 @@ impl WarmRow {
         let bucket = if PIN {
             &self.pinned
         } else {
-            guard = self.store.buckets[key as usize % BUCKETS].load();
-            &*guard
+            guard = self.store.slot(key).load();
+            guard.as_deref().unwrap()
         };
         let row = find(bucket, key, &attrs).unwrap();
         row.add(i64::try_from(value).unwrap_or(i64::MAX), None);

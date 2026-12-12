@@ -203,14 +203,15 @@ impl std::fmt::Debug for Counter {
 impl Counter {
     pub(super) fn new(meta: InstrumentMeta, _mode: super::CounterMode) -> Self {
         Self {
-            inner: Arc::new(Series::new(meta)),
             #[cfg(feature = "experimental-striped-counter")]
             striped: match _mode {
                 super::CounterMode::Ordinary => None,
-                super::CounterMode::Rows(storage) => {
-                    Some(Arc::new(super::striped::Striped::new(storage)))
-                }
+                super::CounterMode::Rows(storage) => Some(Arc::new(super::striped::Striped::new(
+                    storage,
+                    meta.max_cardinality,
+                ))),
             },
+            inner: Arc::new(Series::new(meta)),
         }
     }
 
