@@ -44,7 +44,7 @@ fn main() {
             .map(|h| h.join().unwrap())
             .collect::<Vec<_>>()
     });
-    let mut occupancy = vec![0; COUNTER_CELLS];
+    let mut occupancy = [0; COUNTER_CELLS];
     let (mut total, mut retries) = (0, 0);
     for (stripe, adds, r) in workers {
         occupancy[stripe] += 1;
