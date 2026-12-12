@@ -1,0 +1,9 @@
+series,storage,retained_heap_bytes
+1,mutex,1100
+1,labels8,1292
+1,stripes8,1324
+1,frozen1,428
+256,mutex,78984
+256,labels8,54848
+256,stripes8,315944
+256,frozen1,86568
