@@ -27,6 +27,8 @@ its exemplar lock, label storage and directory entry. The heap binary
 excludes input fixtures, previously initialized thread-local state, stack,
 in-flight snapshots and allocator overhead. This is neither peak memory nor RSS.
 
+For a controlled test of *why* the counter loop changes speed, see [stripe width, lookup cost and writer collisions](counter-factors.md).
+
 ## Try it on a service
 
 Enable `rolly/experimental-striped-counter` on this branch. Only change the
