@@ -305,16 +305,23 @@ If no limit is set, the instrument uses the registry's default. Re-registering a
 
 ### Many writers updating one counter
 
-If profiling shows threads contending on one counter with stable labels, enable the
-`experimental-striped-counter` feature on `rolly`. Register it with
-`MetricsRegistry::bindable_counter` and `RowStorage::Atomic` for the default
-series storage. Before the first add to the hot label set, call
-`bind_with_storage(labels, RowStorage::Striped)` once. Share the returned handle
-and call `handle.add(1)` on the request path. Other labels can still use
-`counter.add(1, attrs)`, and collection exports one cumulative point per label set.
+**Upgrading does not automatically make `counter.add(1, attrs)` faster.** Keep
+the ordinary counter unless profiling shows threads waiting to update the same
+counter. If many workers repeatedly record the same labels (for example,
+`route=/checkout`), enable `experimental-striped-counter` on `rolly` and
+[bind those labels once at startup](docs/benchmarks/binding-paths.md#how-to-use-the-opt-in).
+Each worker then calls `checkout.add(1)` on the cached handle: no label lookup
+on that path, and writers can update separate cells instead of waiting on one
+lock. Other routes need no handles. The exporter sums the cells and still emits
+**one cumulative point** for the checkout labels.
 
-This trades some heap and collection time for faster recording; it does not
-change ordinary counters. See the [usage example, measurements and workload limits](docs/benchmarks/binding-paths.md).
+**What got 21× faster?** Counter recording, not HTTP requests. On an M1 Max
+with eight writers, 256 routes, 80% of adds to one route and exemplars off, the
+ordinary and selectively striped paths on the **same build** recorded **8.9M
+and 190.0M adds/s**. The instrument used **4.2 KiB more heap**, and median
+collection plus encoding took **230.7 µs instead of 58.5 µs**. The separate
+loopback HTTP test showed no request speedup. See the [measurements and raw data](docs/benchmarks/binding-paths.md)
+before choosing this tradeoff for your service.
 
 ### Standalone metrics with Tokio
 

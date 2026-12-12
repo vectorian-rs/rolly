@@ -64,18 +64,35 @@ The shared atomic’s measured p99 was 218.5 µs with sparse clocks and 54.0 µs
 
 ## How to use the opt-in
 
-```rust
-use rolly::{metrics::RowStorage, InstrumentOptions, MetricsRegistry};
-let registry = MetricsRegistry::new();
-let requests = registry.bindable_counter("requests_total", "",
-    InstrumentOptions::default().with_max_cardinality(256), RowStorage::Atomic);
-let checkout = requests.bind_with_storage(&[("route", "/checkout")], RowStorage::Striped)?;
-checkout.add(1);
-requests.add(1, &[("route", "/contact")]);
-# Ok::<(), rolly::metrics::BindError>(())
+**Enable the API, then opt in one instrument.** Add `features = ["experimental-striped-counter"]` to your existing `rolly` dependency, keeping its version or Git source. For a crate that inherits `rolly` from its workspace:
+
+```toml
+[dependencies]
+rolly = { workspace = true, features = ["experimental-striped-counter"] }
 ```
 
-Enable `rolly/experimental-striped-counter`. First registration chooses the instrument; first admission chooses row storage. A bind admits a zero point and consumes a cardinality slot. Rebinding canonical-equivalent labels shares the same value; it never migrates storage or resets the series. The bound handle captures the caller’s exemplar context on add. Collect sums cells without resetting them; a concurrent read is not a simultaneous snapshot of every writer. After writers exit, totals are exact up to saturation.
+Enabling the feature alone does not switch any existing counter to stripes. Use the same registry your exporter collects from:
+
+```rust
+use rolly::{metrics::{BindError, RowStorage}, InstrumentOptions, MetricsRegistry};
+
+fn main() -> Result<(), BindError> {
+    // At startup: compact storage for ordinary routes; stripes only for checkout.
+    let registry = MetricsRegistry::new();
+    let requests = registry.bindable_counter("requests_total", "Completed requests",
+        InstrumentOptions::default().with_max_cardinality(256), RowStorage::Atomic);
+    let checkout = requests.bind_with_storage(&[("route", "/checkout")], RowStorage::Striped)?;
+
+    // In request handlers: share checkout (or clone it once per worker).
+    checkout.add(1);
+    requests.add(1, &[("route", "/contact")]); // dynamic labels, no handle needed
+    Ok(())
+}
+```
+
+- **Order matters.** Register `requests_total` as bindable before any code registers it as an ordinary counter. Bind checkout before its first dynamic add: the first admission picks storage, and a later bind does not convert an existing atomic row into stripes. Do not bind per request; that repeats the lookup you meant to remove.
+- **No new metric identity.** A bound add and a dynamic add with the same labels increment the same point. Binding a new series admits a zero point and consumes one slot of the same instrument-wide cardinality limit. Dropping a handle does not reset the series.
+- **Same export semantics.** Collection sums the cells without resetting them. A read during writes is not simultaneous across all cells; after writers stop the total is exact up to saturation. Exemplars use the recording worker’s context, not the context at bind time. Frequent exemplar capture can substantially reduce the recording gain.
 
 **Recommendation:** leave ordinary counters unchanged. Try a retained, padded handle if a profile shows stable labels shared by many writers on the critical path. Decide whether to deploy from service traffic, hardware, sampling, cardinality churn and collector budget—not this counter-loop rate. There is no multi-writer SDK comparison here.
 
