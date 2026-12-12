@@ -43,15 +43,17 @@ fn run(registry: &MetricsRegistry, writers: usize, collect: bool, ms: u64, add: 
     let ready = Barrier::new(writers + 1);
     let go = Barrier::new(writers + 1 + usize::from(collect));
     let deadline = OnceLock::new();
-    let (tx, rx) = mpsc::channel::<()>();
     thread::scope(|s| {
+        let (tx, rx) = mpsc::channel::<()>();
         let reader = collect.then(|| {
             let go = &go;
             s.spawn(move || {
                 let cfg = MetricsExportConfig::new("bench");
                 let mut n = 0;
                 go.wait();
-                while rx.recv_timeout(Duration::from_millis(10)).is_err() {
+                while let Err(mpsc::RecvTimeoutError::Timeout) =
+                    rx.recv_timeout(Duration::from_millis(10))
+                {
                     black_box(collect_and_encode_registry(registry, &cfg).unwrap());
                     n += 1;
                 }

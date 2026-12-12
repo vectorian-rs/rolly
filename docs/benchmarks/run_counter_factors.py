@@ -55,7 +55,8 @@ def main():
             random.Random(SEED+block).shuffle(cases)
             for order, (path, cells, workers, collect) in enumerate(cases):
                 out = subprocess.check_output([bins[cells], path, str(workers),
-                                               str(collect).lower(), str(args.ms)], text=True)
+                                               str(collect).lower(), str(args.ms)], text=True,
+                                              timeout=(args.ms / 1000) + 60)
                 values = out.strip().split(",")
                 assert len(values) == 8 and int(values[0]) == cells, out
                 assert (int(values[-1]) > 0) == collect or args.ms < 50, out
