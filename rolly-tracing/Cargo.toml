@@ -18,6 +18,7 @@ default = []
 _bench = ["rolly/_bench"]   # expose internals for benchmarks; not part of public API
 
 [dependencies]
+serde_json = "1"
 rolly.workspace = true
 tracing = "0.1"
 tracing-subscriber.workspace = true

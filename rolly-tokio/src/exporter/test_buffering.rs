@@ -1,33 +1,36 @@
 use super::test_support::{in_child_process, test_config};
 use super::*;
 
-#[test]
-fn drop_counter_is_callable() {
-    let _count = rolly::telemetry_dropped_total();
-}
-
+/// Pause the production worker by doing all sends on a current-thread runtime
+/// without yielding. The byte budget, not an mpsc slot count, limits admission.
 #[tokio::test]
-async fn drop_counter_increments_on_channel_full() {
+async fn concurrent_producers_evict_exactly_the_excess_bytes() {
+    if !in_child_process(
+        module_path!(),
+        "concurrent_producers_evict_exactly_the_excess_bytes",
+    ) {
+        return;
+    }
+    const COST: usize = 8 + PAYLOAD_OVERHEAD;
+    let mut limits = ExporterLimits::default();
+    limits.max_buffered_bytes = 4 * COST;
+    let exporter = Exporter::start_unchecked(
+        test_config(Some("http://127.0.0.1:1/v1/traces".into()), None),
+        limits,
+    )
+    .unwrap();
     let before = rolly::telemetry_dropped_total();
-    // Capacity 2: fill channel, then the 3rd send should drop
-    let (exporter, _rx) = Exporter::start_test_with_capacity(2);
-    exporter.send_traces(vec![0x0A]);
-    exporter.send_traces(vec![0x0A]);
-    // Channel is full now
-    exporter.send_traces(vec![0x0A]);
-    let delta = rolly::telemetry_dropped_total() - before;
-    assert!(delta >= 1, "expected at least 1 drop, got {}", delta);
-}
-
-#[tokio::test]
-async fn drop_counter_increments_for_logs_and_traces() {
-    let before = rolly::telemetry_dropped_total();
-    let (exporter, _rx) = Exporter::start_test_with_capacity(1);
-    exporter.send_traces(vec![0x0A]); // fills the channel
-    exporter.send_traces(vec![0x0A]); // dropped
-    exporter.send_logs(vec![0x0A]); // dropped
-    let delta = rolly::telemetry_dropped_total() - before;
-    assert!(delta >= 2, "expected at least 2 drops, got {}", delta);
+    std::thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| {
+                for _ in 0..16 {
+                    exporter.send_traces(vec![1; 8]);
+                }
+            });
+        }
+    });
+    assert_eq!(exporter.stats().traces.queued_bytes, 4 * COST);
+    assert_eq!(rolly::telemetry_dropped_total() - before, 64 - 4);
 }
 
 #[tokio::test]

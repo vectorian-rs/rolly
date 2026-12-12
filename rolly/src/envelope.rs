@@ -11,9 +11,10 @@
 use std::cell::RefCell;
 
 use crate::metrics::snapshot::MetricSnapshot;
+use crate::otlp_common::{encode_resource, encode_scope, KeyValue};
 use crate::otlp_log::{encode_log_record, LogData};
 use crate::otlp_metrics::encode_metric;
-use crate::otlp_trace::{encode_resource, encode_scope, encode_span, KeyValue, SpanData};
+use crate::otlp_trace::{encode_span, SpanData};
 use crate::proto::{
     encode_bytes_field, encode_length_delimited_header, encode_message_field_in_place,
     length_delimited_field_len,

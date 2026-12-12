@@ -1,79 +1,51 @@
 use super::attributes::attrs_hash_unordered;
 use super::instruments::bucket_index;
 
-/// attrs_hash_unordered never panics for 0..=3 attributes
-/// with key/value lengths 0..=3 bytes each.
+// Mask independent symbolic bytes: every ASCII string of length N is still
+// possible, and setup only needs to unwind one short array at a time.
+struct Ascii<const N: usize>([u8; N]);
+
+impl<const N: usize> Ascii<N> {
+    fn any() -> Self {
+        Self(core::array::from_fn(|_| kani::any::<u8>() & 0x7f))
+    }
+
+    fn as_str(&self) -> &str {
+        core::str::from_utf8(&self.0).unwrap()
+    }
+
+    fn prefix(&self) -> &str {
+        let len: usize = kani::any();
+        kani::assume(len <= N);
+        &self.as_str()[..len]
+    }
+}
+
+/// Hashing never panics for up to three pairs of independent 0..=3-byte ASCII strings.
 #[kani::proof]
 #[kani::unwind(5)]
 fn attrs_hash_no_panic() {
     let count: usize = kani::any();
     kani::assume(count <= 3);
-
-    let k0: [u8; 3] = kani::any();
-    let v0: [u8; 3] = kani::any();
-    let k1: [u8; 3] = kani::any();
-    let v1: [u8; 3] = kani::any();
-    let k2: [u8; 3] = kani::any();
-    let v2: [u8; 3] = kani::any();
-
-    let kl0: usize = kani::any();
-    kani::assume(kl0 <= 3);
-    let vl0: usize = kani::any();
-    kani::assume(vl0 <= 3);
-    let kl1: usize = kani::any();
-    kani::assume(kl1 <= 3);
-    let vl1: usize = kani::any();
-    kani::assume(vl1 <= 3);
-    let kl2: usize = kani::any();
-    kani::assume(kl2 <= 3);
-    let vl2: usize = kani::any();
-    kani::assume(vl2 <= 3);
-
-    // Ensure all bytes are valid UTF-8 (ASCII subset)
-    for b in k0
-        .iter()
-        .chain(v0.iter())
-        .chain(k1.iter())
-        .chain(v1.iter())
-        .chain(k2.iter())
-        .chain(v2.iter())
-    {
-        kani::assume(*b < 128);
-    }
-
-    let s_k0 = core::str::from_utf8(&k0[..kl0]).unwrap();
-    let s_v0 = core::str::from_utf8(&v0[..vl0]).unwrap();
-    let s_k1 = core::str::from_utf8(&k1[..kl1]).unwrap();
-    let s_v1 = core::str::from_utf8(&v1[..vl1]).unwrap();
-    let s_k2 = core::str::from_utf8(&k2[..kl2]).unwrap();
-    let s_v2 = core::str::from_utf8(&v2[..vl2]).unwrap();
-
-    let all = [(s_k0, s_v0), (s_k1, s_v1), (s_k2, s_v2)];
+    let bytes = Ascii::<3>::any;
+    let (k0, v0, k1, v1, k2, v2) = (bytes(), bytes(), bytes(), bytes(), bytes(), bytes());
+    let all = [
+        (k0.prefix(), v0.prefix()),
+        (k1.prefix(), v1.prefix()),
+        (k2.prefix(), v2.prefix()),
+    ];
     let _ = attrs_hash_unordered(&all[..count]);
 }
 
-/// wrapping_add is commutative, so hash is order-independent for 2 attrs.
+/// Swapping two attribute pairs of two-byte ASCII strings does not change the hash.
 #[kani::proof]
-#[kani::unwind(5)]
+#[kani::unwind(4)]
 fn attrs_hash_order_independent() {
-    let k0: [u8; 2] = kani::any();
-    let v0: [u8; 2] = kani::any();
-    let k1: [u8; 2] = kani::any();
-    let v1: [u8; 2] = kani::any();
-
-    for b in k0.iter().chain(v0.iter()).chain(k1.iter()).chain(v1.iter()) {
-        kani::assume(*b < 128);
-    }
-
-    let sk0 = core::str::from_utf8(&k0).unwrap();
-    let sv0 = core::str::from_utf8(&v0).unwrap();
-    let sk1 = core::str::from_utf8(&k1).unwrap();
-    let sv1 = core::str::from_utf8(&v1).unwrap();
-
-    let ab = [(sk0, sv0), (sk1, sv1)];
-    let ba = [(sk1, sv1), (sk0, sv0)];
-
-    assert!(attrs_hash_unordered(&ab) == attrs_hash_unordered(&ba));
+    let bytes = Ascii::<2>::any;
+    let (k0, v0, k1, v1) = (bytes(), bytes(), bytes(), bytes());
+    let a = (k0.as_str(), v0.as_str());
+    let b = (k1.as_str(), v1.as_str());
+    assert!(attrs_hash_unordered(&[a, b]) == attrs_hash_unordered(&[b, a]));
 }
 
 /// Empty attrs always hashes to 0.

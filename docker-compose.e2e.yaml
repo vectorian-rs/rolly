@@ -4,6 +4,6 @@ services:
     ports:
       - "4318:4318"
     volumes:
-      - ./rolly/tests/vector-e2e.yaml:/etc/vector/vector.yaml:ro
+      - ./rolly-tokio/tests/fixtures/vector-e2e.yaml:/etc/vector/vector.yaml:ro
       - ./target/vector-output:/tmp/vector-output
     command: ["--config", "/etc/vector/vector.yaml"]

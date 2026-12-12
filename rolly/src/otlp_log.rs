@@ -1,6 +1,6 @@
 //! Encode OTLP log records and their associated trace context.
 
-use crate::otlp_trace::{encode_any_value, encode_key_value, AnyValue, KeyValue};
+use crate::otlp_common::{encode_any_value, encode_key_value, AnyValue, KeyValue};
 use crate::proto::*;
 
 // --- Data types ---

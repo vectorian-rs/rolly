@@ -1,8 +1,17 @@
 # Source layout
 
 - `rolly/src/` owns configuration, metrics, OTLP encoders and disk storage. `spool/fs.rs` handles filesystem safety; `spool.rs` owns retention and replay.
-- `rolly-tracing/src/subscriber.rs` composes layers. `otlp_layer.rs` tracks spans and events; `otlp_layer/fields.rs` translates their fields.
-- `rolly-tokio/src/init.rs` installs the subscriber, `guard.rs` coordinates shutdown, and `metrics_export.rs` schedules collection. `exporter.rs` defines the handle, configuration and startup errors. See `exporter/shared.rs` for admission state, `exporter/worker.rs` for scheduling and replay, and `delivery.rs` for HTTP outcomes.
+- `rolly-tracing/src/subscriber.rs` composes layers. `otlp_layer.rs` tracks spans and events; `otlp_layer/fields.rs` translates their fields, and `otlp_layer/trace_context.rs` resolves IDs and sampling. `stderr.rs` owns JSON span field updates.
+- `rolly-tokio/src/init.rs` installs the subscriber, `guard.rs` coordinates shutdown, and `metrics_export.rs` schedules collection. `exporter.rs` defines the handle, configuration and startup errors. See `exporter/shared.rs` for admission state, `exporter/worker.rs` for scheduling and drain barriers, `exporter/worker/replay.rs` for replay policy, and `delivery.rs` for HTTP outcomes.
+
+Production admission guarantees live in `rolly-tokio/src/exporter/test_buffering.rs`; latency and fairness measurements live in `rolly-tokio/benches/producer_admission.rs`. External collector configs live in `rolly-tokio/tests/fixtures/`.
+
+## Core encoding and tests
+
+- `rolly/src/otlp_common.rs` owns OTLP attribute values, resource encoding and instrumentation scope encoding. `otlp_trace.rs`, `otlp_log.rs` and `otlp_metrics.rs` encode their respective signals; `envelope.rs` wraps and merges requests.
+- `rolly/src/metrics/test_*.rs` groups unit tests by behavior: registration, instrument updates, cardinality, series identity and exemplars. Run them with `cargo test -p rolly --lib metrics::`.
+- `rolly/tests/wire_compat/` is one integration target with trace, log and metric suites. Run the independent prost decoder checks with `cargo test -p rolly --features _bench --test wire_compat`.
+- For Kani harnesses and property-test source paths and commands, see the [verification guide](../rolly/verification/README.md).
 
 ## Conventions
 

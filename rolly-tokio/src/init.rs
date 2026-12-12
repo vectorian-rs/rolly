@@ -16,9 +16,8 @@ use crate::{ExporterConfig, StartError, TelemetryGuard, TokioExporter};
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum InitError {
-    /// A global tracing subscriber is already set. The cause uses the
-    /// `tracing-subscriber` 0.3 API.
-    SubscriberAlreadySet(tracing_subscriber::util::TryInitError),
+    /// A global tracing subscriber is already set.
+    SubscriberAlreadySet(tracing::subscriber::SetGlobalDefaultError),
     /// Global initialization settings are invalid (e.g. a zero interval).
     InvalidConfig(&'static str),
     /// The exporter could not be started (e.g. no tokio runtime, TLS failure).
@@ -47,8 +46,8 @@ impl std::error::Error for InitError {
     }
 }
 
-impl From<tracing_subscriber::util::TryInitError> for InitError {
-    fn from(e: tracing_subscriber::util::TryInitError) -> Self {
+impl From<tracing::subscriber::SetGlobalDefaultError> for InitError {
+    fn from(e: tracing::subscriber::SetGlobalDefaultError) -> Self {
         Self::SubscriberAlreadySet(e)
     }
 }
@@ -67,7 +66,8 @@ impl From<StartError> for InitError {
 /// export with HTTP 200, sent with the configured headers and compression.
 /// Transient failures are retried until
 /// [`ExporterLimits::startup_timeout`](rolly::ExporterLimits::startup_timeout).
-/// A signal with no endpoint is not exported and not checked.
+/// A signal with no endpoint is not exported and not checked. An existing `log`
+/// logger is left in place rather than replaced with the tracing log bridge.
 ///
 /// Must be awaited inside a Tokio runtime. Call
 /// [`TelemetryGuard::shutdown`] before the runtime stops.
@@ -80,7 +80,8 @@ impl From<StartError> for InitError {
 /// - [`InitError::SubscriberAlreadySet`] if a global tracing subscriber is
 ///   already installed.
 pub async fn init(config: TelemetryConfig) -> Result<TelemetryGuard, InitError> {
-    use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
+    use tracing_log::AsLog;
+    use tracing_subscriber::layer::SubscriberExt;
 
     let export_traces = config.otlp_traces_endpoint.is_some();
     let export_logs = config.otlp_logs_endpoint.is_some();
@@ -139,7 +140,12 @@ pub async fn init(config: TelemetryConfig) -> Result<TelemetryGuard, InitError> 
 
     let layer = rolly_tracing::build_layer(&layer_config, sink.clone());
 
-    tracing_subscriber::registry().with(layer).try_init()?;
+    tracing::subscriber::set_global_default(tracing_subscriber::registry().with(layer))?;
+    // The subscriber is installed and cannot be uninstalled. Bridge log
+    // records if possible; an existing logger belongs to the application.
+    let _ = tracing_log::LogTracer::builder()
+        .with_max_level(tracing::level_filters::LevelFilter::current().as_log())
+        .init();
     // Only now can a subscriber see the exporter's startup warnings.
     if let Some(root_paths) = root_paths {
         root_paths.warn();

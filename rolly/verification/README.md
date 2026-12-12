@@ -9,9 +9,9 @@ Run the commands below from `rolly/` unless a section changes directory. These a
 | Tool | What it verifies | Artifacts |
 |------|-----------------|-----------|
 | TLA+ | Byte budgets, flush/shutdown, spool/replay, and registry locks | `specs/*.tla` |
-| Kani | Sequential correctness (protobuf encoding, hashing, sampling) | `src/*.rs` (inline harnesses) |
+| Kani | Protobuf encoding, trace IDs and sampling, metric hashing and buckets | [`proto`](../src/proto/kani_proofs.rs), [`trace_id`](../src/trace_id/kani_proofs.rs), [`metrics`](../src/metrics/kani_proofs.rs) |
 | cargo-fuzz | Crash/panic freedom under arbitrary inputs | `fuzz/fuzz_targets/*.rs` |
-| proptest | Algebraic properties (roundtrip, commutativity, idempotence) | `tests/*.rs` (inline) |
+| proptest | Protobuf field encoding, trace-ID parsing, and encoding/merging OTLP requests | [`proto/tests.rs`](../src/proto/tests.rs), [`trace_id/tests.rs`](../src/trace_id/tests.rs), [`envelope/test_properties.rs`](../src/envelope/test_properties.rs) |
 
 ## TLA+ Specifications
 
@@ -22,7 +22,7 @@ Bounded models of the current exporter protocols and the metrics registry. These
 | File | Current source correspondence | Properties |
 |------|-------------------------------|------------|
 | `specs/exporter.tla` | `rolly-tokio/src/buffer.rs`, `src/exporter/shared.rs`, `src/exporter/worker.rs` | Charged-byte budget including reservations, half-budget flight cap, largest-signal/FIFO eviction, batching, separate snapshot slot, flush barrier and graceful shutdown |
-| `specs/spool_replay.tla` | `rolly/src/spool.rs`, `rolly-tokio/src/spooler.rs`, `src/exporter/worker.rs`, `src/delivery.rs` | Segment retention, oldest-first per-signal reads, merge/split/consume rules, independent probes and hold-back, disk disable, restart/duplicate replay |
+| `specs/spool_replay.tla` | `rolly/src/spool.rs`, `rolly-tokio/src/spooler.rs`, `src/exporter/worker/replay.rs`, `src/delivery.rs` | Segment retention, oldest-first per-signal reads, merge/split/consume rules, independent probes and hold-back, disk disable, restart/duplicate replay |
 | `specs/metrics_registry.tla` | `rolly/src/metrics/registry.rs`, `src/metrics/instruments.rs` | RwLock/mutex hierarchy, concurrent read/write/collect |
 
 The exporter model replaces the old bounded MPSC data-channel model. Memory/control and spool/replay are checked separately, not as a proved composition. See [source mapping, assumptions, and limitations](specs/exporter-model.md) before interpreting a successful check.
@@ -118,30 +118,29 @@ cargo fuzz run --fuzz-dir verification/fuzz fuzz_encode_trace -- -max_total_time
 
 ## Kani Model Checking
 
-19 proof harnesses embedded in source files (`#[cfg(kani)]` blocks). Kani uses bounded model checking (CBMC) to exhaustively verify properties over all possible inputs.
+Each module declares `#[cfg(kani)] mod kani_proofs;`. Its harnesses use CBMC to check bounded properties of the implementation. The optional mise task pins Kani 0.68.0, whose Rust 1.100 nightly supports the workspace minimum of 1.99.1. Kani sets up its own toolchain on first use; ordinary builds and `mise run verify` do not require it.
+
+The metric hash harnesses call the production `attrs_hash_unordered`. The no-panic proof covers 0–3 pairs with independently chosen ASCII keys and values of 0–3 bytes. The order-independence proof checks that swapping two pairs leaves the hash unchanged for all two-byte ASCII keys and values. Neither proof covers arbitrary-length strings or claims that the hash is collision-free.
 
 ### Running
 
 ```bash
-# Install Kani
-cargo install --locked kani-verifier
-cargo kani setup
+# From the workspace root: install the verifier on first use and run all proofs.
+mise run kani
 
-# Run all proofs
-cargo kani
-
-# Run a specific harness
-cargo kani --harness proof_encode_varint_no_panic
+# Run a single harness with the same verifier.
+mise run kani -- --harness encode_varint_no_panic
 ```
 
 ## Property-Based Tests (proptest)
 
-9 proptests embedded in `tests/` files. These generate random inputs and verify algebraic properties (roundtrip encoding, hash commutativity, etc.).
+The property tests belong to the library unit-test target; no extra Cargo feature or integration target is needed.
 
 ### Running
 
 ```bash
-cargo test --test proptest
-# Or run all tests which includes proptests:
-cargo test
+# Run the modules containing property tests (including their ordinary unit tests):
+cargo test -p rolly --lib -- proto::tests:: trace_id::tests:: envelope::test_properties::
+# Or run the entire core unit suite:
+cargo test -p rolly --lib
 ```

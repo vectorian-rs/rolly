@@ -3,12 +3,25 @@
 use std::sync::Arc;
 
 use tracing_subscriber::filter::{filter_fn, LevelFilter, Targets};
-use tracing_subscriber::{fmt, Layer};
+use tracing_subscriber::Layer;
 
 use crate::otlp_layer::{OtlpLayer, OtlpLayerConfig};
 use rolly::TelemetrySink;
 
 use crate::LayerConfig;
+
+fn log_filter(level: rolly::LogLevel) -> LevelFilter {
+    use rolly::LogLevel;
+    match level {
+        LogLevel::Off => LevelFilter::OFF,
+        LogLevel::Error => LevelFilter::ERROR,
+        LogLevel::Warn => LevelFilter::WARN,
+        LogLevel::Info => LevelFilter::INFO,
+        LogLevel::Debug => LevelFilter::DEBUG,
+        LogLevel::Trace => LevelFilter::TRACE,
+        _ => LevelFilter::OFF,
+    }
+}
 
 fn info_only() -> Targets {
     Targets::new().with_default(LevelFilter::INFO)
@@ -50,31 +63,18 @@ pub fn build_layer<S>(config: &LayerConfig, sink: Arc<dyn TelemetrySink>) -> imp
 where
     S: tracing::Subscriber + for<'a> tracing_subscriber::registry::LookupSpan<'a> + 'static,
 {
-    // RUST_LOG filters stderr only; OTLP log severity is configured independently.
-    let filtered_fmt = if config.log_to_stderr {
-        let targets =
-            stderr_filter(std::env::var("RUST_LOG").ok().as_deref()).unwrap_or_else(|()| {
-                eprintln!("rolly: unsupported RUST_LOG for stderr output; using info");
-                info_only()
-            });
-        let fmt_layer = fmt::layer()
-            .json()
-            .with_target(true)
-            .with_current_span(true)
-            .with_span_list(false)
-            .with_writer(std::io::stderr)
-            .with_filter(targets);
-        Some(fmt_layer)
-    } else {
-        None
-    };
-
     let sampling_rate = config.sampling_rate.clamp(0.0, 1.0);
     // Always install OtlpLayer so on_new_span populates SpanFields,
     // which exemplar capture needs even in metrics-only setups.
     // on_close/on_event check export_traces/export_logs and return early.
     // Spans the filter rejects get no SpanFields; their children and events
     // attach to the nearest exported ancestor.
+    let span_events = config.export_traces && sampling_rate > 0.0;
+    let log_level = if config.export_logs {
+        log_filter(config.otlp_log_level)
+    } else {
+        LevelFilter::OFF
+    };
     let otlp_layer = OtlpLayer::new(OtlpLayerConfig {
         sink,
         service_name: &config.service_name,
@@ -87,16 +87,31 @@ where
         scope_name: &config.scope_name,
         scope_version: &config.scope_version,
     })
-    .with_log_level(config.otlp_log_level)
+    .with_log_level(log_level)
     .with_max_value_bytes(config.max_attribute_value_bytes)
     // `log` records bridged by `LogTracer` share one callsite per level, but
     // `LogTracer` asks `enabled` with the record's own target before each
     // dispatch, so this also keeps bridged records out.
-    .with_filter(filter_fn(|metadata| {
+    .with_filter(filter_fn(move |metadata| {
+        // Spans still carry exemplar context. Only decline events this OTLP
+        // layer cannot use; stderr and other layers keep their own interest.
         !excluded_otlp_target(metadata.target())
+            && (metadata.is_span() || span_events || *metadata.level() <= log_level)
     }));
 
-    Layer::and_then(filtered_fmt, otlp_layer)
+    // Without stderr output, install no stderr layer at all. An unfiltered
+    // Option::None would make unused events evaluate their fields, and a
+    // reject-everything filter would add a registry lookup to every span
+    // callback and stop span callsites from being cached as always enabled.
+    if !config.log_to_stderr {
+        return otlp_layer.boxed();
+    }
+    // RUST_LOG filters stderr only; OTLP log severity is configured independently.
+    let targets = stderr_filter(std::env::var("RUST_LOG").ok().as_deref()).unwrap_or_else(|()| {
+        eprintln!("rolly: unsupported RUST_LOG for stderr output; using info");
+        info_only()
+    });
+    Layer::and_then(crate::stderr::layer().with_filter(targets), otlp_layer).boxed()
 }
 
 /// Crates that rolly's exporters send with. Their spans and events happen

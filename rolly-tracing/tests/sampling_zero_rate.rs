@@ -1,31 +1,40 @@
-#![cfg(feature = "_bench")]
-
 //! Verifies that sampled-out spans still produce logs, but no trace
 //! uploads, under concurrent recording.
 
 use std::sync::{Arc, Barrier};
 
-use rolly_tokio::bench::{ExportMessage, Exporter, OtlpLayer, OtlpLayerConfig};
+use rolly::TelemetrySink;
+use rolly_tracing::{build_layer, LayerConfig};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+#[derive(Default)]
+struct Counts {
+    traces: AtomicUsize,
+    logs: AtomicUsize,
+}
+impl TelemetrySink for Counts {
+    fn send_traces(&self, _: Vec<u8>) {
+        self.traces.fetch_add(1, Ordering::Relaxed);
+    }
+    fn send_logs(&self, _: Vec<u8>) {
+        self.logs.fetch_add(1, Ordering::Relaxed);
+    }
+    fn send_metrics(&self, _: Vec<u8>) {
+        panic!("unexpected metric");
+    }
+}
 use tracing_subscriber::layer::SubscriberExt;
 
 #[test]
 fn sampled_out_produces_only_logs_under_concurrency() {
     const THREADS: usize = 8;
     const EVENTS_PER_THREAD: usize = 500;
-    let before = rolly_tokio::telemetry_dropped_total();
-    let (exporter, mut rx) = Exporter::start_test_with_capacity(THREADS * EVENTS_PER_THREAD);
-    let layer = OtlpLayer::new(OtlpLayerConfig {
-        sink: std::sync::Arc::new(exporter),
-        service_name: "sample-test",
-        service_version: "0.0.1",
-        environment: "test",
-        resource_attributes: &[],
-        export_traces: true,
-        export_logs: true,
-        sampling_rate: 0.0,
-        scope_name: "rolly",
-        scope_version: "test",
-    });
+    let before = rolly::telemetry_dropped_total();
+    let sink = Arc::new(Counts::default());
+    let mut config = LayerConfig::default();
+    config.log_to_stderr = false;
+    config.sampling_rate = 0.0;
+    let layer = build_layer(&config, sink.clone());
     let subscriber = tracing_subscriber::registry().with(layer);
     let dispatch = tracing::Dispatch::new(subscriber);
 
@@ -52,14 +61,10 @@ fn sampled_out_produces_only_logs_under_concurrency() {
         h.join().unwrap();
     }
 
-    let mut logs = 0;
-    while let Ok(message) = rx.try_recv() {
-        assert!(
-            matches!(message, ExportMessage::Logs(_)),
-            "unexpected {message:?}"
-        );
-        logs += 1;
-    }
-    assert_eq!(logs, THREADS * EVENTS_PER_THREAD);
-    assert_eq!(rolly_tokio::telemetry_dropped_total(), before);
+    assert_eq!(sink.traces.load(Ordering::Relaxed), 0);
+    assert_eq!(
+        sink.logs.load(Ordering::Relaxed),
+        THREADS * EVENTS_PER_THREAD
+    );
+    assert_eq!(rolly::telemetry_dropped_total(), before);
 }

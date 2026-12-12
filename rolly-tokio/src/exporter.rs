@@ -59,7 +59,7 @@ pub enum ExportMessage {
 /// Configuration for the exporter.
 ///
 /// Start from [`Self::default`] and assign the fields you want to override.
-/// The `Debug` output shows header names but not their values.
+/// The `Debug` output omits endpoint URLs and header values.
 ///
 /// Struct literals, even with struct update syntax, do not compile
 /// outside this crate:
@@ -67,7 +67,7 @@ pub enum ExportMessage {
 /// ```compile_fail,E0639
 /// let config = rolly_tokio::ExporterConfig { batch_size: 1, ..rolly_tokio::ExporterConfig::default() };
 /// ```
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 #[non_exhaustive]
 pub struct ExporterConfig {
     /// Full trace request URL. `None` disables traces.
@@ -91,6 +91,21 @@ pub struct ExporterConfig {
     /// Compression for request bodies, applied once per request, within its
     /// export deadline. Spooled data is stored uncompressed.
     pub compression: Compression,
+}
+
+impl fmt::Debug for ExporterConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ExporterConfig")
+            .field("traces_enabled", &self.traces_url.is_some())
+            .field("logs_enabled", &self.logs_url.is_some())
+            .field("metrics_enabled", &self.metrics_url.is_some())
+            .field("batch_size", &self.batch_size)
+            .field("flush_interval", &self.flush_interval)
+            .field("max_concurrent_exports", &self.max_concurrent_exports)
+            .field("headers", &self.headers)
+            .field("compression", &self.compression)
+            .finish()
+    }
 }
 
 impl Default for ExporterConfig {
@@ -391,7 +406,9 @@ impl Exporter {
                 u64::from(tx.try_send(message).is_err())
             }
         };
-        rolly::__private::add_dropped_total(dropped);
+        if dropped != 0 {
+            rolly::__private::add_dropped_total(dropped);
+        }
     }
 
     // Only the built-in collector can assert that every submission contains
@@ -534,11 +551,19 @@ impl std::error::Error for HttpClientError {
 }
 
 #[cfg(test)]
+mod test_batching;
+#[cfg(test)]
 mod test_buffering;
+#[cfg(test)]
+mod test_concurrency;
 #[cfg(test)]
 mod test_control;
 #[cfg(test)]
 mod test_replay;
+#[cfg(test)]
+mod test_startup;
+#[cfg(test)]
+mod test_stats;
 #[cfg(test)]
 mod test_support;
 #[cfg(test)]

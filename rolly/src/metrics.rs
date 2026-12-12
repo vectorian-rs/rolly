@@ -70,7 +70,15 @@ pub fn histogram(name: &str, description: &str, boundaries: &[f64]) -> Histogram
 }
 
 #[cfg(test)]
-mod tests;
+mod test_cardinality;
+#[cfg(test)]
+mod test_exemplars;
+#[cfg(test)]
+mod test_instruments;
+#[cfg(test)]
+mod test_registry;
+#[cfg(test)]
+mod test_series_identity;
 
 #[cfg(kani)]
 mod kani_proofs;
