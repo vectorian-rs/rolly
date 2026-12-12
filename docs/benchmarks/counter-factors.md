@@ -1,5 +1,7 @@
 # What is limiting the hot counter?
 
+**Historical diagnostic:** timings at `f1c68fb`, retries at `de1eef9`. The current library does not expose pinned buckets, retry counters or a stripe-width override. See [current binding policies](binding-paths.md).
+
 This follow-up to the [HTTP and counter comparison](striped-http.md) measures
 **counter updates only**. All rates are aggregate (sum of completed updates
 across writers / wall time); doubling writers is not doubling available CPUs.
@@ -104,9 +106,12 @@ to sixteen cells. Retest on the target machine before selecting stripe width.
 From the repository root:
 
 ```sh
-python3 docs/benchmarks/run_counter_factors.py > docs/benchmarks/counter-factors.csv
-python3 docs/benchmarks/run_counter_retries.py > docs/benchmarks/counter-retries.csv
-python3 docs/benchmarks/render_counter_factors.py
+git worktree add --detach ../rolly-factors f1c68fb
+git worktree add --detach ../rolly-retries de1eef9
+(cd ../rolly-factors && PYTHONDONTWRITEBYTECODE=1 python3 docs/benchmarks/run_counter_factors.py) > /tmp/counter-factors.csv
+(cd ../rolly-retries && PYTHONDONTWRITEBYTECODE=1 python3 docs/benchmarks/run_counter_retries.py) > /tmp/counter-retries.csv
+git worktree remove ../rolly-factors
+git worktree remove ../rolly-retries
 ```
 
 The timing driver takes about four minutes here. Run the scripts sequentially,

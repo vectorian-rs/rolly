@@ -65,7 +65,7 @@ impl BoundCounter {
 
 #[repr(align(128))]
 #[derive(Default)]
-pub(super) struct Cell(pub(super) AtomicI64);
+struct Cell(AtomicI64);
 
 enum Value {
     Mutex(Mutex<i64>),
@@ -97,13 +97,6 @@ impl Row {
             Value::Atomic(_) => RowStorage::Atomic,
             Value::Striped(_) => RowStorage::Striped,
         }
-    }
-    #[cfg(feature = "_bench")]
-    pub(super) fn cells(&self) -> &[Cell; STRIPES] {
-        let Value::Striped(cells) = &self.value else {
-            panic!("diagnostic requires a striped row")
-        };
-        cells
     }
     pub(super) fn add(&self, n: i64, exemplar: Option<Exemplar>) {
         // Sampled updates publish the delta and exemplar together. Both paths

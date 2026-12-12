@@ -134,19 +134,6 @@ pub mod bench {
         counter, gauge, global_registry, histogram, Counter, Gauge, Histogram, MetricsRegistry,
     };
 
-    /// Probe a previously admitted striped series (benchmark controls only).
-    #[cfg(feature = "experimental-striped-counter")]
-    pub fn warm_counter_probe<'a>(
-        counter: &'a Counter,
-        attrs: &[(&str, &str)],
-    ) -> crate::metrics::WarmRow<'a> {
-        counter.warm_row(attrs)
-    }
-
-    /// Compiled cell count; used to verify separately built diagnostic binaries.
-    #[cfg(feature = "experimental-striped-counter")]
-    pub const COUNTER_CELLS: usize = crate::metrics::STRIPES;
-
     /// Collect raw snapshots for benchmarks and wire-format tests.
     pub fn collect_metrics(registry: &MetricsRegistry) -> Vec<MetricSnapshot> {
         registry.collect()

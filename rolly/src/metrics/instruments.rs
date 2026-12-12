@@ -239,11 +239,6 @@ impl Counter {
         }
     }
 
-    #[cfg(all(feature = "_bench", feature = "experimental-striped-counter"))]
-    pub(crate) fn warm_row(&self, attrs: &[(&str, &str)]) -> super::WarmRow<'_> {
-        super::WarmRow::new(&self.bindable().unwrap().directory, attrs)
-    }
-
     pub(super) fn mode(&self) -> super::CounterMode {
         match &self.store {
             CounterStore::Ordinary(_) => super::CounterMode::Ordinary,

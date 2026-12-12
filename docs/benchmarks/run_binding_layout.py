@@ -39,6 +39,9 @@ def main():
         subprocess.run(["git","clone","-q","--local","--no-checkout",str(ROOT),str(repo)],check=True)
         subprocess.run(["git","checkout","-q","--detach",rev],cwd=repo,check=True)
         src = repo/"rolly/src/metrics/striped/row.rs"
+        width_src = repo/"rolly/src/metrics/striped.rs"
+        width_original = width_src.read_text()
+        assert width_original.count("const STRIPES: usize = 8;") == 1, "unexpected stripe count"
         original = src.read_text()
         assert original.count("#[repr(align(128))]")==1, "unexpected Cell declaration"
         bins = {}
@@ -50,10 +53,10 @@ def main():
             writer.writerow(["cells","align_bytes","series","mode","handles","retained_bytes"])
             for width,pad in [(8,8),(8,64),(8,128),(16,128)]:
                 src.write_text(original.replace("#[repr(align(128))]",f"#[repr(align({pad}))]"))
-                build_env={**env,"ROLLY_BENCH_COUNTER_CELLS":str(width)}
+                width_src.write_text(width_original.replace("const STRIPES: usize = 8;", f"const STRIPES: usize = {width};"))
                 key=f"{width}-{pad}"
-                bins[width,pad]=build(repo,tmp/f"time-{key}",build_env,"binding_paths")
-                exe=build(repo,tmp/f"heap-{key}",build_env,"binding_heap")
+                bins[width,pad]=build(repo,tmp/f"time-{key}",env,"binding_paths")
+                exe=build(repo,tmp/f"heap-{key}",env,"binding_heap")
                 out=subprocess.check_output([exe],text=True)
                 for r in csv.DictReader(out.splitlines()):
                     writer.writerow([width,pad,r["series"],r["mode"],r["handles"],r["retained_bytes"]])

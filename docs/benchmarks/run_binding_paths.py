@@ -1,12 +1,14 @@
 """Run one fresh process per condition; hash seed/traffic identical within a block."""
+import argparse
 import csv
+import os
 from pathlib import Path
 import random
 import subprocess
 import sys
 import tempfile
 
-from run_counter_factors import binary
+from run_binding_layout import ROOT, build
 
 
 def matrix():
@@ -19,18 +21,40 @@ def matrix():
     return sorted(cases)
 
 
-if __name__ == "__main__":
+def run_policy(exe):
     writer = csv.writer(sys.stdout, lineterminator="\n")
     writer.writerow(["round","order","mode","traffic","writers","sample_pct","adds","wall_s",
                      "million_adds_s","samples","add_p99_ns","collections","collect_encode_p50_ns"])
+    for block in range(5):
+        cases = matrix()
+        random.Random(90190 + block).shuffle(cases)
+        for order,(mode,mix,w,rate) in enumerate(cases):
+            result = subprocess.check_output([exe,mode,mix,str(w),str(rate),str(block)], text=True, timeout=30)
+            values = result.strip().split(",")
+            assert len(values)==7 and int(values[-2])>0, values
+            writer.writerow([block,order,mode,mix,w,rate,*values])
+            sys.stdout.flush()
+
+
+def run_observer(exe):
+    writer = csv.writer(sys.stdout, lineterminator="\n")
+    writer.writerow(["round","order","mode","timer","adds","wall_s","million_adds_s",
+                     "retained_timings","sample_p99_ns","collections","collect_encode_p50_ns"])
+    for block in range(5):
+        cases = [(m,t) for m in ["ordinary","bm","ba","bs"] for t in ["off","sparse","every"]]
+        random.Random(90192+block).shuffle(cases)
+        for i,(m,t) in enumerate(cases):
+            row = subprocess.check_output([exe,m,"hot","8","0",str(block)], text=True,
+                                          timeout=30,env={**os.environ,"ROLLY_BINDING_TIMER":t}).strip().split(",")
+            assert len(row) == 7 and (int(row[3]) == 0) == (t == "off")
+            writer.writerow([block,i,m,t,*row])
+            sys.stdout.flush()
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--observer", action="store_true", help="compare timer policies instead")
+    args = parser.parse_args()
     with tempfile.TemporaryDirectory() as tmp:
-        exe = binary(8, Path(tmp), "binding_paths")
-        for block in range(5):
-            cases = matrix()
-            random.Random(90190 + block).shuffle(cases)
-            for order,(mode,mix,w,rate) in enumerate(cases):
-                result = subprocess.check_output([exe,mode,mix,str(w),str(rate),str(block)], text=True, timeout=30)
-                values = result.strip().split(",")
-                assert len(values)==7 and int(values[-2])>0, values
-                writer.writerow([block,order,mode,mix,w,rate,*values])
-                sys.stdout.flush()
+        exe = build(ROOT, Path(tmp)/"binding_paths", os.environ, "binding_paths")
+        (run_observer if args.observer else run_policy)(exe)

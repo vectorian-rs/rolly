@@ -17,9 +17,6 @@ enum CounterMode {
     Rows(RowStorage),
 }
 
-#[cfg(all(feature = "_bench", feature = "experimental-striped-counter"))]
-pub(crate) use striped::{WarmRow, STRIPES};
-
 use std::sync::{Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 pub use exemplars::{set_trace_context_source, TraceContextSource};

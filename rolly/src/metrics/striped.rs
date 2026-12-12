@@ -2,8 +2,7 @@
 //! map lock or Row Arc clone); only a first insertion copies a bucket. The
 //! bucket count scales with the series limit up to a cap. Well-distributed
 //! labels then keep copies small; skew or collisions can still be costly.
-//! The admission mutex
-//! protects publication AND the instrument-wide series limit.
+//! The admission mutex protects publication and the instrument-wide limit.
 use super::attributes::{
     attrs_hash_unordered, attrs_match, owned_attrs, unique_attrs, IdentityBuildHasher, STACK_ATTRS,
 };
@@ -14,21 +13,8 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 
-// Only the diagnostic builds vary this constant. Keep the actual add path,
-// memory layout and stripe assignment code identical apart from cell count.
-#[cfg(not(feature = "_bench"))]
 const STRIPES: usize = 8;
-#[cfg(feature = "_bench")]
-pub(crate) const STRIPES: usize = match option_env!("ROLLY_BENCH_COUNTER_CELLS") {
-    None => 8,
-    Some(s) => match s.as_bytes() {
-        b"1" => 1,
-        b"8" => 8,
-        b"16" => 16,
-        _ => panic!("expected 1, 8 or 16 benchmark cells"),
-    },
-};
-/// At least this many buckets; at most about this many series per bucket.
+/// Aim for about 32 series per bucket under well-distributed labels.
 const MIN_BUCKETS: usize = 32;
 const SERIES_PER_BUCKET: usize = 32;
 const MAX_BUCKETS: usize = 1 << 16;
@@ -48,11 +34,6 @@ struct Bucket {
     rows: HashMap<u64, Arc<Row>, IdentityBuildHasher>,
     collided: Vec<(u64, Arc<Row>)>,
 }
-
-#[cfg(feature = "_bench")]
-mod probe;
-#[cfg(feature = "_bench")]
-pub(crate) use probe::WarmRow;
 
 fn find<'a>(bucket: &'a Bucket, key: u64, attrs: &[(&str, &str)]) -> Option<&'a Arc<Row>> {
     let row = bucket.rows.get(&key)?;

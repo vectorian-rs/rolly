@@ -1,5 +1,7 @@
 # Writer stripes on the real counter: faster adds, not faster HTTP
 
+**Historical baseline:** timings at `769ac59`, heap at `49e25f7`. These numbers are not measurements of the current bound-counter implementation. See [current binding policies](binding-paths.md).
+
 This experiment replaces the frozen directory in [#89](https://github.com/vectorian-rs/rolly/pull/89)
 with a growable registry instrument. **Eight writers recorded 11.7× as many
 updates/s in a tight loop. One update per HTTP request did not improve request
@@ -60,10 +62,13 @@ reads of every stripe. No cell belongs to a departing thread.
 ## Reproduce
 
 ```sh
-cargo test --locked -p rolly --features experimental-striped-counter --test striped_counter
-cargo bench --locked -p rolly --features experimental-striped-counter,_bench --bench striped_http > docs/benchmarks/striped-http.csv
-cargo bench --locked -p rolly --features experimental-striped-counter --bench striped_heap > docs/benchmarks/striped-heap.csv
-python3 docs/benchmarks/render_striped_http.py
+# Historical harnesses, in disposable worktrees; leave the caller's checkout alone.
+git worktree add --detach ../rolly-http-timing 769ac59
+git worktree add --detach ../rolly-http-heap 49e25f7
+(cd ../rolly-http-timing && cargo bench --locked -p rolly --features experimental-striped-counter,_bench --bench striped_http) > /tmp/striped-http.csv
+(cd ../rolly-http-heap && cargo bench --locked -p rolly --features experimental-striped-counter --bench striped_heap) > /tmp/striped-heap.csv
+git worktree remove ../rolly-http-timing
+git worktree remove ../rolly-http-heap
 ```
 
 [Raw timing CSV](striped-http.csv) · [Raw heap CSV](striped-heap.csv).

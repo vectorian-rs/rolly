@@ -72,26 +72,6 @@ harness = false
 required-features = ["experimental-striped-counter"]
 
 [[bench]]
-name = "striped_heap"
-harness = false
-required-features = ["experimental-striped-counter"]
-
-[[bench]]
-name = "counter_retries"
-harness = false
-required-features = ["experimental-striped-counter", "_bench"]
-
-[[bench]]
-name = "counter_factors"
-harness = false
-required-features = ["experimental-striped-counter", "_bench"]
-
-[[bench]]
-name = "striped_http"
-harness = false
-required-features = ["experimental-striped-counter", "_bench"]
-
-[[bench]]
 name = "mutex_contention"
 harness = false
 
