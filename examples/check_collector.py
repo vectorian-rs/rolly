@@ -124,9 +124,14 @@ def main():
     # On macOS, the spool refuses symlink components such as /tmp.
     with tempfile.TemporaryDirectory(dir=OUTPUT.resolve()) as spool:
         run("cli", "cli", [spool])
-        run("cli", "cli", ["--replay", spool], status=1,
-            OTEL_EXPORTER_OTLP_TRACES_ENDPOINT=f"{ENDPOINT}/not-an-otlp-route")
-        run("cli", "cli", ["--replay", spool], **collector)
+        # A failing signal keeps its data on disk without blocking the others.
+        partial = run("cli", "cli", ["--replay", spool], status=1,
+                      OTEL_EXPORTER_OTLP_TRACES_ENDPOINT=f"{ENDPOINT}/not-an-otlp-route",
+                      **collector)
+        assert "Logs payloads" in partial and "Metrics payloads" in partial, "other signals blocked"
+        assert any((Path(spool) / "traces").iterdir()), "failed traces were not kept"
+        rest = run("cli", "cli", ["--replay", spool], **collector)
+        assert "Traces payloads" in rest and "Logs payloads" not in rest, "replay re-sent delivered data"
         for signal in ("traces", "logs", "metrics"):
             assert not any((Path(spool) / signal).iterdir()), f"replay left {signal} segments behind"
         assert "Sent" not in run("cli", "cli", ["--replay", spool], **collector)

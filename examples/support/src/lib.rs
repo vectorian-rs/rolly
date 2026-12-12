@@ -11,7 +11,9 @@ use tracing::{field::Empty, Span};
 pub type Result<T = ()> = std::result::Result<T, Box<dyn Error>>;
 
 pub const LOOP_JOBS: u32 = 10;
-pub const LOOP_PERIOD: Duration = Duration::from_secs(10);
+/// Paced jobs start this far apart, so a window lasts `LOOP_PERIOD`.
+pub const LOOP_SPACING: Duration = Duration::from_secs(1);
+pub const LOOP_PERIOD: Duration = LOOP_SPACING.saturating_mul(LOOP_JOBS);
 
 pub fn parse_loops(arg: Option<&OsStr>) -> Result<u32> {
     arg.and_then(OsStr::to_str)

@@ -5,7 +5,7 @@ use std::{env, sync::Arc, time::Duration};
 use rolly::metrics::global_registry;
 use rolly_example_support::{
     config, has_endpoint, loop_work, metrics_config, parse_loops, report_run, report_sample, Jobs,
-    Result, LOOP_JOBS, LOOP_PERIOD,
+    Result, LOOP_JOBS, LOOP_PERIOD, LOOP_SPACING,
 };
 use rolly_tokio::{
     build_layer, init, spawn_metrics_loop, spool::SpoolConfig, ExporterConfig, ExporterStats,
@@ -43,11 +43,12 @@ async fn main() -> Result {
             .ok_or("ROLLY_DEMO_JOBS must be a positive integer")?
     };
 
+    let paced = loops.is_some();
     let mut config = config("rolly-demo-tokio", env!("CARGO_PKG_VERSION"))?;
     if !has_endpoint(&config) {
         return Err("set OTEL_EXPORTER_OTLP_ENDPOINT (or a full per-signal endpoint)".into());
     }
-    config.metrics_flush_interval = Some(if loops.is_some() {
+    config.metrics_flush_interval = Some(if paced {
         LOOP_PERIOD
     } else {
         Duration::from_secs(2)
@@ -59,10 +60,10 @@ async fn main() -> Result {
     }
 
     if composed {
-        run_composed(config, count, loops.is_some()).await?;
+        run_composed(config, count, paced).await?;
     } else {
         let guard = init(config).await?;
-        run_jobs(count, loops.is_some(), || guard.exporter_stats()).await;
+        run_jobs(count, paced, || guard.exporter_stats()).await;
         guard.shutdown().await;
     }
     println!(
@@ -74,8 +75,8 @@ async fn main() -> Result {
 
 async fn run_jobs(count: u32, paced: bool, stats: impl Fn() -> Option<ExporterStats>) {
     let jobs = Jobs::new(global_registry());
-    let started = Instant::now();
-    let mut at = started;
+    let run_started = Instant::now();
+    let mut at = run_started;
     let mut latencies = Vec::with_capacity(LOOP_JOBS as usize);
     for id in 0..count {
         let elapsed = async {
@@ -97,7 +98,7 @@ async fn run_jobs(count: u32, paced: bool, stats: impl Fn() -> Option<ExporterSt
         if paced {
             latencies.push(elapsed);
             let offset = id % LOOP_JOBS + 1;
-            tokio::time::sleep_until(at + Duration::from_secs(u64::from(offset))).await;
+            tokio::time::sleep_until(at + LOOP_SPACING * offset).await;
             report_stats = offset == LOOP_JOBS;
             if report_stats {
                 report_sample(id / LOOP_JOBS + 1, at.elapsed(), &mut latencies);
@@ -115,7 +116,7 @@ async fn run_jobs(count: u32, paced: bool, stats: impl Fn() -> Option<ExporterSt
         }
     }
     if paced {
-        report_run(count, started.elapsed());
+        report_run(count, run_started.elapsed());
     }
 }
 
@@ -134,7 +135,6 @@ async fn run_composed(config: TelemetryConfig, count: u32, paced: bool) -> Resul
         .otlp_metrics_endpoint
         .as_ref()
         .map(|ep| ep.resolve("/v1/metrics"));
-    let export_metrics = transport.metrics_url.is_some();
     transport.headers = config.otlp_headers.clone();
     transport.compression = config.otlp_compression;
     let exporter = TokioExporter::start_with_limits(transport, config.limits.clone()).await?;
@@ -159,7 +159,10 @@ async fn run_composed(config: TelemetryConfig, count: u32, paced: bool) -> Resul
     let interval = config
         .metrics_flush_interval
         .unwrap_or(Duration::from_secs(2));
-    let periodic = export_metrics.then(|| spawn_metrics_loop(encoding.clone(), sink, interval));
+    let periodic = config
+        .otlp_metrics_endpoint
+        .is_some()
+        .then(|| spawn_metrics_loop(encoding.clone(), sink, interval));
     run_jobs(count, paced, || Some(exporter.stats())).await;
     if let Some(periodic) = periodic {
         periodic.abort();

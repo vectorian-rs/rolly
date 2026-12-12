@@ -8,7 +8,7 @@ Both applications process synthetic jobs, including intentional failures. They e
 | Delivery | Bounded app-owned queue, core disk spool, app-owned blocking HTTP/TLS | Built-in endpoint checks, batching, gzip, retry, acknowledgment handling, stats, and optional spill/replay |
 | Scheduling | The app polls process metrics, takes a snapshot, then drains the queue | `init` runs periodic collection and a final snapshot on shutdown |
 
-**Without Tokio:** Rolly can do everything needed to *produce* all three OTLP signals and spool the bytes. It does not provide a blocking exporter. The CLI uses `ureq` for HTTP and `flate2` for gzip; neither is pulled in by `rolly` or `rolly-tracing`. Rolly's layer calls a non-blocking `TelemetrySink`; in this CLI, disk and network work happens after the instrumented jobs finish. The CLI only recognizes the two empty OTLP success responses (an empty body or an empty `partial_success` message). It stops on the first failure and keeps the remaining data on disk. It has no automatic retry, startup probe, or partial-success parser. Replaying a request whose outcome is unknown can duplicate data.
+**Without Tokio:** Rolly can do everything needed to *produce* all three OTLP signals and spool the bytes. It does not provide a blocking exporter. The CLI uses `ureq` for HTTP and `flate2` for gzip; neither is pulled in by `rolly` or `rolly-tracing`. Rolly's layer calls a non-blocking `TelemetrySink`; in this CLI, disk and network work happens after the instrumented jobs finish. The CLI follows the Tokio exporter's delivery rules in a simple form. Data answered with HTTP 200 is never sent again; the CLI only recognizes the two empty success responses and reports any other 200 body (such as a partial rejection) without parsing it. A request refused with 400 or 413 is split, and a single record that is still refused is dropped and reported. Any other failure keeps the data on disk for the next replay (or the next `--loop` window); one signal's HTTP error does not stop the others, but no answer at all stops the remaining signals until then. It has no startup probe. Replaying a request whose outcome is unknown can duplicate data.
 
 ## Start here: capture offline, then use a local Collector
 
@@ -123,7 +123,7 @@ In Honeycomb, find the `rolly-demo-cli` and `rolly-demo-tokio` services and filt
 
 ### Run paced samples and compare delivery
 
-Both apps accept `--loop N`. Each window is 10 seconds, with 10 jobs paced one per second. Use `--loop 60` for about 10 minutes or `--loop 100` for about 16 minutes and 40 seconds. An overrun (for example, if the CLI has to wait on its blocking upload) can make a window longer. The CLI batches after each window's jobs; Tokio exports in the background. If a CLI upload fails, the CLI reports the error and keeps the unsent data in the spool. The next window's upload retries it. The run exits with an error only if the last upload fails.
+Both apps accept `--loop N`. Each window is 10 seconds, with 10 jobs paced one per second. Use `--loop 60` for about 10 minutes or `--loop 100` for about 16 minutes and 40 seconds. An overrun (for example, if the CLI has to wait on its blocking upload) can make a window longer. The CLI batches after each window's jobs; Tokio exports in the background. The CLI run exits with an error only if the last window's upload fails.
 
 With the Honeycomb Collector above still running, try one window first:
 
@@ -150,5 +150,6 @@ HTTP request counts include probes and may not match the number of signal items 
 - `ROLLY_DEMO_SAMPLING=0` suppresses traces and exemplars, not logs or metrics. Logs keep their correlation IDs even with no exported trace.
 - `RUST_LOG=debug` shows validation events locally. They are below the Info threshold for OTLP logs, but appear as events on the child spans.
 - `ROLLY_DEMO_JOBS` and `ROLLY_DEMO_SPOOL` control job count and disk buffering in the full Tokio app.
+- Exported string values are capped at 65 bytes (the library default is 32 KiB) so the Collector check can see a value cut at a character boundary. Raise `max_attribute_value_bytes` if you copy `config()` into a real app.
 
 The examples are for checking instrumentation and wiring, not stress tests. See [Rolly's delivery contract](../README.md#tokio-export-limits-and-delivery) and [transport tests](../rolly-tokio/tests) for overload, retries, and other failure modes.
