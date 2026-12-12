@@ -11,6 +11,9 @@ use rolly::{collect_and_encode_registry, InstrumentOptions, MetricsExportConfig,
 use std::sync::Barrier;
 use std::thread;
 
+#[path = "striped_counter/binding.rs"]
+mod binding;
+
 fn points(registry: &MetricsRegistry) -> Vec<NumberDataPoint> {
     let Some(bytes) = collect_and_encode_registry(registry, &MetricsExportConfig::new("test"))
     else {
@@ -136,9 +139,12 @@ fn concurrent_snapshots_and_writer_exit_preserve_one_series() {
 
 #[test]
 fn sampled_update_is_reported_once_and_total_is_not_reset() {
-    assert!(rolly::metrics::set_trace_context_source(|| Some((
-        [7; 16], [8; 8]
-    ))));
+    use std::cell::Cell;
+    thread_local! { static ACTIVE: Cell<bool> = const { Cell::new(false) }; }
+    assert!(rolly::metrics::set_trace_context_source(
+        || ACTIVE.with(|a| a.get().then_some(([7; 16], [8; 8])))
+    ));
+    ACTIVE.with(|a| a.set(true));
     let registry = MetricsRegistry::with_exemplars();
     let c = registry.striped_counter("requests_total", "", Default::default());
     for delta in [3, 5] {
@@ -158,4 +164,24 @@ fn sampled_update_is_reported_once_and_total_is_not_reset() {
     let next = points(&registry);
     assert!(next[0].exemplars.is_empty());
     assert_eq!(count(&next[0]), 8);
+    for storage in binding::MODES {
+        let r = MetricsRegistry::with_exemplars();
+        let c = r.bindable_counter("requests_total", "", Default::default(), storage);
+        // Bind in sampled context, then move the handle to an unsampled worker.
+        let h = c.bind(A).unwrap();
+        thread::scope(|s| {
+            s.spawn(|| h.add(2));
+        });
+        let p = points(&r);
+        assert!(p[0].exemplars.is_empty());
+        h.add(3);
+        let p = points(&r);
+        assert_eq!(count(&p[0]), 5);
+        assert_eq!(p[0].exemplars.len(), 1);
+        assert_eq!(
+            p[0].exemplars[0].value,
+            Some(opentelemetry_proto::tonic::metrics::v1::exemplar::Value::AsInt(3))
+        );
+        assert!(points(&r)[0].exemplars.is_empty());
+    }
 }
