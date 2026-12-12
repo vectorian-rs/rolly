@@ -13,26 +13,28 @@ application single-threaded.
 
 ## How to verify
 
-From the workspace root, run these separately with an optimized build:
+From the workspace root, run these separately:
 
 ```sh
 # Actual Counter::add: includes attribute handling and series lookup.
 cargo bench --locked -p rolly --bench mutex_contention
-# Candidate storage only: no feature flag or production API change.
+# Candidate storage only.
 cargo bench --locked -p rolly --bench counter_storage_options
 ```
 
-On main `19425a3`, the public-API benchmark (one warmed counter, same two
-labels, no exemplars or collection) measured **18.1M updates/s with one
+On main `19425a3`, the "2 attrs" table of the public-API benchmark (one
+warmed counter, same two labels, no exemplars or collection; fixed operations
+divided by the slowest thread's time) measured **18.1M updates/s with one
 writer and 9.0M/s with eight writers combined** in one run.
-[#87](https://github.com/vectorian-rs/rolly/pull/87) adds the complementary
-same-series vs distinct-series workload with concurrent registry collection.
+[#87](https://github.com/vectorian-rs/rolly/pull/87) rewrites that benchmark
+as same-series vs distinct-series with concurrent registry collection, so after
+it merges the first command measures a different workload.
 
-The second command asks a narrower question: *after* binding a writer to one
-known series, what does the update itself cost? Each writer adds one for 250 ms,
-checking the clock every 1,024 adds. A reader takes a cumulative snapshot about
-every 10 ms. The harness asserts that samples never decrease and that the exact
-total survives writer exit. It prints each round; no pass/fail timing threshold.
+The second command times only the update on an already-bound series. Each
+writer adds one for 250 ms, checking the clock every 1,024 adds. A reader takes
+a cumulative snapshot about every 10 ms. The harness asserts that samples never
+decrease and that the final snapshot after all writers join equals the number
+of updates. It prints each round; no pass/fail timing threshold.
 
 | Writers | Bound mutex | Shared saturating atomic | One padded slot per writer |
 |---:|---:|---:|---:|

@@ -1,6 +1,8 @@
 //! Storage-only experiment: one already-bound cumulative counter series.
 //! No registry lookup, attributes, exemplars, encoding or export. Compare with
 //! the public-API `mutex_contention` benchmark before drawing conclusions.
+//!
+//! Run: `cargo bench --locked -p rolly --bench counter_storage_options`
 
 use std::hint::black_box;
 use std::sync::atomic::{AtomicI64, Ordering::Relaxed};
@@ -17,6 +19,8 @@ const BATCH: i64 = 1024;
 #[repr(align(128))]
 #[derive(Default)]
 struct Slot(AtomicI64);
+
+type NewStorage = fn(writers: usize) -> Storage;
 
 enum Storage {
     Locked(Mutex<i64>),
@@ -77,11 +81,10 @@ fn timed_updates(mut add: impl FnMut(i64)) -> (Instant, Instant, i64) {
 /// One reader and N concurrent writers. Use the actual first-start to
 /// last-finish interval, not the sum of per-thread rates.
 fn measure(storage: &Storage, writers: usize) -> (f64, usize) {
-    let start = Barrier::new(writers + 1);
+    let start = &Barrier::new(writers + 1);
     thread::scope(|scope| {
         let handles: Vec<_> = (0..writers)
             .map(|writer| {
-                let start = &start;
                 scope.spawn(move || {
                     start.wait();
                     storage.record_for(writer)
@@ -112,20 +115,20 @@ fn measure(storage: &Storage, writers: usize) -> (f64, usize) {
 fn main() {
     println!("writers,round,storage,million_updates_per_second,snapshots");
     for writers in [1, 4, 8] {
-        // Rotate the order so each option runs first, second and third.
-        for round in 0..3 {
-            for i in 0..3 {
-                let (name, storage) = match (round + i) % 3 {
-                    0 => ("mutex", Storage::Locked(Mutex::new(0))),
-                    1 => ("atomic", Storage::Shared(AtomicI64::new(0))),
-                    _ => (
-                        "slots",
-                        Storage::PerWriter((0..writers).map(|_| Slot::default()).collect()),
-                    ),
-                };
-                let (rate, reads) = measure(&storage, writers);
-                println!("{writers},{},{name},{:.2},{reads}", round + 1, rate / 1e6);
+        // Rotate so each option runs first, second and third.
+        let mut options: [(&str, NewStorage); 3] = [
+            ("mutex", |_| Storage::Locked(Mutex::new(0))),
+            ("atomic", |_| Storage::Shared(AtomicI64::new(0))),
+            ("slots", |n| {
+                Storage::PerWriter((0..n).map(|_| Slot::default()).collect())
+            }),
+        ];
+        for round in 1..=3 {
+            for (name, new_storage) in options {
+                let (rate, reads) = measure(&new_storage(writers), writers);
+                println!("{writers},{round},{name},{:.2},{reads}", rate / 1e6);
             }
+            options.rotate_left(1);
         }
     }
 }
