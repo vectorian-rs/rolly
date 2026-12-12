@@ -9,11 +9,13 @@ p99.** Even disabling the counter did not consistently improve the HTTP result.
 
 ![Direct throughput and HTTP p99, medians with full run ranges](striped-http.svg)
 
-| Workers | Direct M adds/s: mutex → stripes | Direct add p99 µs: mutex → stripes | HTTP p99 µs: off / mutex / stripes | HTTP k requests/s: off / mutex / stripes |
+| Workers | Direct M adds/s: mutex → stripes | Sampled add p99 µs: mutex → stripes | HTTP p99 µs: off / mutex / stripes | HTTP k requests/s: off / mutex / stripes |
 |---:|---:|---:|---:|---:|
 | 1 | 23.2 → 18.1 | 0.084 → 0.084 | 48 / 47 / 50 | 61 / 60 / 58 |
 | 8 | 10.5 → 122.9 | 34.50 → 0.167 | 116 / 104 / 124 | 128 / 132 / 125 |
 | 16 | 10.6 → 90.9 | 68.88 → 0.417 | 183 / 184 / 193 | 133 / 132 / 131 |
+
+The direct-loop timer sampled one add per 256; that column is not an all-add p99 (see the [timer control](binding-paths.md#exemplars-and-the-latency-observer)). The HTTP client timed every request.
 
 At eight clients the observed per-round HTTP p99 ranges were 103–142 µs
 (mutex) and 104–285 µs (stripes). These short runs do not establish an HTTP
@@ -35,8 +37,8 @@ For a controlled test of *why* the counter loop changes speed, see [stripe width
 
 Enable `rolly/experimental-striped-counter` on this branch. Only change the
 *first registration* of the instrument being tested; no name is special and
-all other instruments keep their storage. All series of the opted-in counter
-are striped, not just its busiest route.
+all other instruments keep their storage. In this example all series of the
+opted-in counter default to stripes, not just its busiest route.
 
 ```rust
 use rolly::{InstrumentOptions, MetricsRegistry};
