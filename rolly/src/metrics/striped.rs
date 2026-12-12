@@ -1,7 +1,8 @@
 //! Append-only directory. A warmed reader borrows one published bucket (no
 //! map lock or Row Arc clone); only a first insertion copies a bucket. The
-//! bucket count grows with the series limit, so a copy stays small and
-//! filling the instrument costs O(limit), not O(limit²). The admission mutex
+//! bucket count scales with the series limit up to a cap. Well-distributed
+//! labels then keep copies small; skew or collisions can still be costly.
+//! The admission mutex
 //! protects publication AND the instrument-wide series limit.
 use super::attributes::{
     attrs_hash_unordered, attrs_match, owned_attrs, unique_attrs, IdentityBuildHasher, STACK_ATTRS,

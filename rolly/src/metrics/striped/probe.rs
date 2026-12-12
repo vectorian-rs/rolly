@@ -3,14 +3,14 @@
 use super::*;
 
 /// A pre-admitted row for separating lookup work from the counter update.
-pub struct WarmRow {
-    store: Arc<Striped>,
+pub struct WarmRow<'a> {
+    store: &'a Striped,
     pinned: Arc<Bucket>,
     row: Arc<Row>,
 }
 
-impl WarmRow {
-    pub(in crate::metrics) fn new(store: Arc<Striped>, attrs: &[(&str, &str)]) -> Self {
+impl<'a> WarmRow<'a> {
+    pub(in crate::metrics) fn new(store: &'a Striped, attrs: &[(&str, &str)]) -> Self {
         let mut stack = [("", ""); STACK_ATTRS];
         let attrs = unique_attrs(attrs, &mut stack);
         let key = attrs_hash_unordered(&attrs);

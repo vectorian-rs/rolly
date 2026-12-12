@@ -186,9 +186,20 @@ impl<P> Series<P> {
 /// A monotonic u64 counter. Clone is cheap (Arc).
 #[derive(Clone)]
 pub struct Counter {
-    inner: Arc<Series<i64>>,
+    store: CounterStore,
+}
+
+#[derive(Clone)]
+enum CounterStore {
+    Ordinary(Arc<Series<i64>>),
     #[cfg(feature = "experimental-striped-counter")]
-    striped: Option<Arc<super::striped::Striped>>,
+    Bindable(Arc<BindableSeries>),
+}
+
+#[cfg(feature = "experimental-striped-counter")]
+struct BindableSeries {
+    meta: InstrumentMeta,
+    directory: super::striped::Striped,
 }
 
 impl std::fmt::Debug for Counter {
@@ -201,42 +212,45 @@ impl std::fmt::Debug for Counter {
 }
 
 impl Counter {
-    pub(super) fn new(meta: InstrumentMeta, _mode: super::CounterMode) -> Self {
-        Self {
+    pub(super) fn new(meta: InstrumentMeta, mode: super::CounterMode) -> Self {
+        let store = match mode {
+            super::CounterMode::Ordinary => CounterStore::Ordinary(Arc::new(Series::new(meta))),
             #[cfg(feature = "experimental-striped-counter")]
-            striped: match _mode {
-                super::CounterMode::Ordinary => None,
-                super::CounterMode::Rows(storage) => Some(Arc::new(super::striped::Striped::new(
-                    storage,
-                    meta.max_cardinality,
-                ))),
-            },
-            inner: Arc::new(Series::new(meta)),
+            super::CounterMode::Rows(storage) => {
+                let directory = super::striped::Striped::new(storage, meta.max_cardinality);
+                CounterStore::Bindable(Arc::new(BindableSeries { meta, directory }))
+            }
+        };
+        Self { store }
+    }
+
+    #[cfg(feature = "experimental-striped-counter")]
+    fn bindable(&self) -> Result<&BindableSeries, super::BindError> {
+        match &self.store {
+            CounterStore::Ordinary(_) => Err(super::BindError::OrdinaryCounter),
+            CounterStore::Bindable(s) => Ok(s),
         }
     }
 
     #[cfg(all(feature = "_bench", feature = "experimental-striped-counter"))]
-    pub(crate) fn warm_row(&self, attrs: &[(&str, &str)]) -> super::WarmRow {
-        super::WarmRow::new(self.striped.as_ref().unwrap().clone(), attrs)
+    pub(crate) fn warm_row(&self, attrs: &[(&str, &str)]) -> super::WarmRow<'_> {
+        super::WarmRow::new(&self.bindable().unwrap().directory, attrs)
     }
 
     pub(super) fn mode(&self) -> super::CounterMode {
-        #[cfg(feature = "experimental-striped-counter")]
-        if let Some(s) = &self.striped {
-            return super::CounterMode::Rows(s.default_storage());
+        match &self.store {
+            CounterStore::Ordinary(_) => super::CounterMode::Ordinary,
+            #[cfg(feature = "experimental-striped-counter")]
+            CounterStore::Bindable(s) => super::CounterMode::Rows(s.directory.default_storage()),
         }
-        super::CounterMode::Ordinary
     }
 
     /// Resolve labels once using the instrument's default row storage. A new
     /// binding admits a cumulative point at zero and consumes one series slot.
     #[cfg(feature = "experimental-striped-counter")]
     pub fn bind(&self, attrs: &[(&str, &str)]) -> Result<super::BoundCounter, super::BindError> {
-        let s = self
-            .striped
-            .as_ref()
-            .ok_or(super::BindError::OrdinaryCounter)?;
-        self.bind_with_storage(attrs, s.default_storage())
+        let s = self.bindable()?;
+        s.bind(attrs, s.directory.default_storage())
     }
 
     /// Choose storage for a specific new series. Existing series keep their
@@ -247,36 +261,25 @@ impl Counter {
         attrs: &[(&str, &str)],
         storage: super::RowStorage,
     ) -> Result<super::BoundCounter, super::BindError> {
-        let s = self
-            .striped
-            .as_ref()
-            .ok_or(super::BindError::OrdinaryCounter)?;
-        let meta = self.meta();
-        s.bind(
-            attrs,
-            storage,
-            meta.max_cardinality,
-            &meta.name,
-            meta.capture_exemplars,
-        )
+        self.bindable()?.bind(attrs, storage)
     }
 
     pub(super) fn meta(&self) -> &InstrumentMeta {
-        &self.inner.meta
+        match &self.store {
+            CounterStore::Ordinary(s) => &s.meta,
+            #[cfg(feature = "experimental-striped-counter")]
+            CounterStore::Bindable(s) => &s.meta,
+        }
     }
 
     pub(super) fn snapshot(&self) -> Option<MetricSnapshot> {
-        let ordinary = || {
-            self.inner
-                .snapshot_points(|attrs, &value, exemplar| (Arc::clone(attrs), value, exemplar))
-        };
-        #[cfg(feature = "experimental-striped-counter")]
-        let data_points = self
-            .striped
-            .as_ref()
-            .map_or_else(ordinary, |s| s.snapshot())?;
-        #[cfg(not(feature = "experimental-striped-counter"))]
-        let data_points = ordinary()?;
+        let data_points = match &self.store {
+            CounterStore::Ordinary(s) => {
+                s.snapshot_points(|attrs, &value, exemplar| (Arc::clone(attrs), value, exemplar))
+            }
+            #[cfg(feature = "experimental-striped-counter")]
+            CounterStore::Bindable(s) => s.directory.snapshot(),
+        }?;
         let meta = self.meta();
         Some(MetricSnapshot::Counter {
             name: meta.name.clone(),
@@ -288,7 +291,12 @@ impl Counter {
 
     #[cfg(test)]
     pub(super) fn seed_test_exemplar(&self, exemplar: Exemplar) {
-        let mut data = lock(&self.inner.data);
+        let s = match &self.store {
+            CounterStore::Ordinary(s) => s,
+            #[cfg(feature = "experimental-striped-counter")]
+            CounterStore::Bindable(_) => panic!("test fixture requires ordinary storage"),
+        };
+        let mut data = lock(&s.data);
         for entry in data.values_mut() {
             entry.2 = Some(exemplar.clone());
         }
@@ -300,23 +308,39 @@ impl Counter {
     pub fn add(&self, value: u64, attrs: &[(&str, &str)]) {
         let clamped = i64::try_from(value).unwrap_or(i64::MAX);
         let exemplar = capture_exemplar(self.meta().capture_exemplars, ExemplarValue::Int(clamped));
-        #[cfg(feature = "experimental-striped-counter")]
-        if let Some(striped) = &self.striped {
-            striped.add(
+        match &self.store {
+            CounterStore::Ordinary(s) => s.record(
+                attrs,
+                exemplar,
+                |total| *total = total.saturating_add(clamped),
+                || clamped,
+            ),
+            #[cfg(feature = "experimental-striped-counter")]
+            CounterStore::Bindable(s) => s.directory.add(
                 attrs,
                 clamped,
                 exemplar,
-                self.meta().max_cardinality,
-                &self.meta().name,
-            );
-            return;
+                s.meta.max_cardinality,
+                &s.meta.name,
+            ),
         }
-        self.inner.record(
+    }
+}
+
+#[cfg(feature = "experimental-striped-counter")]
+impl BindableSeries {
+    fn bind(
+        &self,
+        attrs: &[(&str, &str)],
+        storage: super::RowStorage,
+    ) -> Result<super::BoundCounter, super::BindError> {
+        self.directory.bind(
             attrs,
-            exemplar,
-            |total| *total = total.saturating_add(clamped),
-            || clamped,
-        );
+            storage,
+            self.meta.max_cardinality,
+            &self.meta.name,
+            self.meta.capture_exemplars,
+        )
     }
 }
 

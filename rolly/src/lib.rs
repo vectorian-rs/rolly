@@ -136,10 +136,10 @@ pub mod bench {
 
     /// Probe a previously admitted striped series (benchmark controls only).
     #[cfg(feature = "experimental-striped-counter")]
-    pub fn warm_counter_probe(
-        counter: &Counter,
+    pub fn warm_counter_probe<'a>(
+        counter: &'a Counter,
         attrs: &[(&str, &str)],
-    ) -> crate::metrics::WarmRow {
+    ) -> crate::metrics::WarmRow<'a> {
         counter.warm_row(attrs)
     }
 
