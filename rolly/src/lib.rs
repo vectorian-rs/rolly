@@ -10,6 +10,7 @@ mod envelope;
 mod headers;
 pub mod metrics;
 mod metrics_export;
+mod otlp_common;
 pub(crate) mod otlp_log;
 pub(crate) mod otlp_metrics;
 pub(crate) mod otlp_trace;
@@ -111,10 +112,9 @@ pub mod __private {
 
     pub use crate::config::DEFAULT_MAX_ATTRIBUTE_VALUE_BYTES;
     pub use crate::envelope::{merge_requests, Envelope};
+    pub use crate::otlp_common::{AnyValue, KeyValue};
     pub use crate::otlp_log::{LogData, SeverityNumber};
-    pub use crate::otlp_trace::{
-        AnyValue, KeyValue, SpanData, SpanEvent, SpanKind, SpanStatus, StatusCode,
-    };
+    pub use crate::otlp_trace::{SpanData, SpanEvent, SpanKind, SpanStatus, StatusCode};
     pub use crate::resource::{identity, resource_attributes};
     pub use crate::trace_id::{
         hex_to_bytes_16, now_nanos, random_bytes, random_span_id, random_trace_id, should_sample,
@@ -155,11 +155,11 @@ pub mod bench {
     pub fn should_sample(trace_id: [u8; 16], sampling_rate: f64) -> bool {
         crate::trace_id::should_sample(trace_id, sampling_rate)
     }
+    pub use crate::otlp_common::{encode_key_value, encode_resource, AnyValue, KeyValue};
     pub use crate::otlp_log::{encode_export_logs_request, LogData, SeverityNumber};
     pub use crate::otlp_metrics::encode_export_metrics_request;
     pub use crate::otlp_trace::{
-        encode_export_trace_request, encode_key_value, encode_resource, AnyValue, KeyValue,
-        SpanData, SpanKind, SpanStatus, StatusCode,
+        encode_export_trace_request, SpanData, SpanKind, SpanStatus, StatusCode,
     };
     pub use crate::proto::{encode_message_field, encode_message_field_in_place};
     pub use crate::trace_id::{generate_span_id, generate_trace_id, hex_encode};

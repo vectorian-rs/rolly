@@ -14,6 +14,16 @@ On `631c4e8`, Rust 1.99.1 (`58cf8f9c3`), Darwin arm64, the optimized `_bench` ru
 
 The integrated release candidate instead records **zero allocations and zero bytes** for all nine warmed cases with the original unsorted inputs. First insertions still allocate; the small-attribute fast path is bounded to 16 attributes. SVG output is opt-in (`ROLLY_BENCH_SVG=/absolute/path/to/output.svg`), so the check runs independently of Cargo’s working directory and preserves the historical chart.
 
+## Staging outage and rolling restart — open release gate (#65)
+
+Run on the actual staging volume using the candidate artifact, production-like limits and the deployment's termination grace period. Agree the traffic mix, outage duration, latency/RSS budgets and acceptable loss with the service owner before starting. Record the commit/image, storage class and mount, replica count, traffic rate, disk/queue limits and grace period. Use a unique request marker and spool directory per replica; never share a live spool between writers.
+
+1. Establish healthy delivery under representative load. Record application p99, RSS, spool bytes, queue/in-flight bytes and per-process drop counters as time series.
+2. Interrupt **only the staging collector** under an approved test window. Keep traffic running; observe buffer eviction, disk growth and drops against the agreed limits.
+3. Roll replicas with the real termination signal. Time shutdown against the grace period, record forced kills, and retain the volume across restart. Checked startup requires a healthy collector: record readiness/retry behavior while it is still down, rather than bypassing probes.
+4. Restore the collector. Keep sending traffic; verify marked pre-restart data reappears, fresh data flows, disk usage drains and RSS stabilizes. Distinguish replay duplicates from loss; collect counter deltas per process before aggregating.
+5. Attach the plots, observed maxima, shutdown times, remaining backlog and pass/fail decision to [#65](https://github.com/vectorian-rs/rolly/issues/65). Local benchmarks and Collector CI do not close this gate.
+
 ## Vector: optional three-signal smoke check
 
 The regular CI collector round trip uses the OpenTelemetry Collector, not this Compose service. If Vector is used as release evidence, run it explicitly from the workspace root with a clean output set. Docker must be able to bind-mount this checkout (including when Docker runs in a VM). Port 4318 must be free.
@@ -34,7 +44,7 @@ docker image inspect timberio/vector:latest-alpine --format '{{json .RepoDigests
 docker compose -f docker-compose.e2e.yaml down -v
 ```
 
-The config mount is `rolly/tests/vector-e2e.yaml`; both Compose and the test use the workspace-root `target/vector-output/`. The test rejects nonempty files from previous runs rather than unlinking files that Vector may already have open. Repeat the stop/clean/start sequence before rerunning.
+The config mount is `rolly-tokio/tests/fixtures/vector-e2e.yaml`; both Compose and the test use the workspace-root `target/vector-output/`. The test rejects nonempty files from previous runs rather than unlinking files that Vector may already have open. Repeat the stop/clean/start sequence before rerunning.
 
 Record the source commit, toolchain, image digest (the Compose tag floats), test exit status, and startup logs with release evidence. A successful run checks decoded traces, logs, and metrics; it does **not** establish bounded overload, drop accounting, outage/restart replay, soak stability, or a shutdown deadline. Those remain separate checks.
 

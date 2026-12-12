@@ -2,7 +2,9 @@
 
 Lightweight Rust observability. Hand-rolled OTLP protobuf over HTTP, with spans and events captured from [tracing](https://docs.rs/tracing).
 
-No `opentelemetry`, `tonic`, or `prost`. The core has 5 direct dependencies and none on a logging or tracing library.
+The core's normal dependency graph contains no `opentelemetry`, `tonic`, `prost`, logging library, or tracing library.
+
+**Switching from the SDK?** Rolly supports local span parenting and accepts an explicit trace ID. It does not accept a remote parent span ID or expose the generated span ID for injecting an outbound W3C `traceparent`. Matching trace IDs across services is not remote parent/child propagation. If your service needs that, Rolly 1.0 is not a drop-in replacement.
 
 ## Crates
 
@@ -12,7 +14,7 @@ No `opentelemetry`, `tonic`, or `prost`. The core has 5 direct dependencies and 
 | [`rolly-tracing`](https://crates.io/crates/rolly-tracing) | The `tracing` layer: spans and events become OTLP traces and logs. |
 | [`rolly-tokio`](https://crates.io/crates/rolly-tokio) | Tokio transport: batching HTTP exporter via reqwest, and `init`. |
 
-All three share a workspace version. Most applications add only `rolly-tokio`: it re-exports everything from `rolly` and, with its default `tracing` feature, the `rolly-tracing` layer (`build_layer`, `LayerConfig`) and `init`. See [Transport only](#transport-only) for the exporter alone.
+All three share a workspace version. Most applications add only `rolly-tokio`: it re-exports application-facing core APIs (configuration, instruments, registry and sink), but not the low-level spool or every core module. With its default `tracing` feature it also re-exports the `rolly-tracing` layer (`build_layer`, `LayerConfig`) and `init`. See [Transport only](#transport-only) for the exporter alone.
 
 Upgrading? See the [0.16 → 1.0 migration guide](docs/migration-1.0.md).
 
@@ -80,7 +82,7 @@ The config says where each signal goes:
 | `max_attribute_value_bytes` | Longest exported string from application fields: attribute values, log bodies, span event names and status messages (32 KiB by default). Longer values are cut at a character boundary. |
 | `limits` | Startup timeout, memory budgets, export deadline and the opt-in disk spool. |
 
-`init` returns an error, and installs nothing, if the configuration is invalid (including an endpoint that is not an absolute `http://` or `https://` URL), a global tracing subscriber is already set, or a configured endpoint fails its startup checks:
+An existing `log` logger remains installed. When no logger is installed, `init` also bridges `log` records into tracing. `init` returns an error if the configuration is invalid (including an endpoint that is not an absolute `http://` or `https://` URL), a global tracing subscriber is already set, or a configured endpoint fails its startup checks:
 
 1. A connection opens, directly or through a proxy, and for `https`, the TLS handshake completes.
 2. An empty OTLP export, sent with your headers and compression, is answered with HTTP 200, as every export must be. This proves that the path, the credentials and the protocol are right; an empty export adds no data.
@@ -477,21 +479,18 @@ Child spans and span events within a sampled-out trace are suppressed. OTLP logs
 
 Random trace and span IDs come from a per-thread generator seeded once from the operating system. A process that forks after creating spans, without `exec`, continues that generator in both parent and child, so both produce the same IDs on the forking thread. Fork before creating spans, or `exec` after forking.
 
-## Why not OpenTelemetry SDK?
+## Comparing with the OpenTelemetry SDK
 
-- Version lock-step across `opentelemetry-*` crates
-- ~120 transitive dependencies, 3+ minute compile times
-- `drop()` doesn't flush (shutdown footgun)
-- gRPC bloat from `tonic`/`prost`
+Choose by signal support, propagation needs and workload. Rolly sends OTLP/HTTP without generated protobuf messages or a gRPC client. The SDK's dependency graph depends on its enabled exporters and features. Inspect the graph you actually deploy (for example, `cargo tree --locked -p rolly-tokio -e normal` with default tracing versus `--no-default-features`). Compare clean release builds of the **same application** on the same target with fresh target directories; a count or compile time from another feature set is not a switching estimate.
 
-rolly hand-rolls the protobuf wire format. 7 direct dependencies. The wire format has been stable since 2008.
+The [recording comparison](docs/benchmark-methodology.md) measures warmed instruments, not HTTP delivery. Rolly can be competitive for a few labels and slower at higher label counts; neither that benchmark nor the loopback exporter benchmark establishes an end-to-end advantage over the SDK.
 
 ## Verification
 
-- 20 Kani proof harnesses for protobuf encoding correctness
+- Kani harnesses for bounded encoder, ID and metric properties ([scope and toolchain requirements](rolly/verification/README.md))
 - 3 TLA+ specifications (byte-budgeted exporter/control, spool/replay, metrics registry concurrency); [bounded scopes and repeatable checks](rolly/verification/README.md)
 - 3 cargo-fuzz targets for crash/panic freedom
-- 9 proptests for roundtrip encoding
+- Property tests for field encoding, trace-ID parsing and request merging
 - Wire-compatibility tests: rolly encodes, prost/opentelemetry-proto decodes
 - OTLP acknowledgment parser checked against prost on valid, malformed and truncated responses
 

@@ -4,7 +4,11 @@ use super::test_support::{mock_sink, test_config, MockMessage};
 use super::*;
 
 #[test]
-fn field_collector_handles_all_types() {
+fn span_fields_export_with_their_otlp_types() {
+    use opentelemetry_proto::tonic::{
+        collector::trace::v1::ExportTraceServiceRequest, common::v1::any_value::Value,
+    };
+    use prost::Message;
     let (sink, rx) = mock_sink();
     let layer = OtlpLayer::new(test_config(sink));
     let subscriber = tracing_subscriber::registry().with(layer);
@@ -22,29 +26,30 @@ fn field_collector_handles_all_types() {
         let _enter = span.enter();
     }
 
-    let msg = rx.recv().expect("should receive trace");
-    match msg {
-        MockMessage::Traces(data) => {
-            for name in &[
-                "str_field",
-                "i64_field",
-                "u64_field",
-                "bool_field",
-                "f64_field",
-            ] {
-                assert!(
-                    data.windows(name.len()).any(|w| w == name.as_bytes()),
-                    "field '{}' not found in protobuf",
-                    name
-                );
-            }
-            assert!(
-                data.windows(5).any(|w| w == b"hello"),
-                "string value 'hello' not found"
-            );
-        }
-        other => panic!("expected Traces, got {:?}", other),
-    }
+    let MockMessage::Traces(data) = rx.try_recv().unwrap() else {
+        panic!("expected trace")
+    };
+    let decoded = ExportTraceServiceRequest::decode(data.as_slice()).unwrap();
+    let fields = &decoded.resource_spans[0].scope_spans[0].spans[0].attributes;
+    let actual: Vec<_> = fields
+        .iter()
+        .map(|kv| {
+            (
+                kv.key.as_str(),
+                kv.value.as_ref().unwrap().value.clone().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        actual,
+        [
+            ("str_field", Value::StringValue("hello".into())),
+            ("i64_field", Value::IntValue(42)),
+            ("u64_field", Value::IntValue(100)),
+            ("bool_field", Value::BoolValue(true)),
+            ("f64_field", Value::DoubleValue(1.5))
+        ]
+    );
 }
 
 #[test]
