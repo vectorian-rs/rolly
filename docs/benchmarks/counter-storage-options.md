@@ -1,5 +1,7 @@
 # Does one hot counter need per-writer storage?
 
+For the follow-up with real attribute lookup, mixed traffic and a concurrent encoder, see the [distribution results and chart](counter-distribution.md).
+
 ## Problem
 
 Clones of a Rolly counter share the same instrument. In `Series::record`
