@@ -1,0 +1,21 @@
+[package]
+name = "rolly-example-cli"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+rolly.workspace = true
+rolly-tracing.workspace = true
+rolly-example-support = { path = "../support" }
+tracing.workspace = true
+tracing-subscriber.workspace = true
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+# Blocking HTTP/TLS with the same rustls provider as the Tokio exporter.
+ureq = { version = "3.6", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }

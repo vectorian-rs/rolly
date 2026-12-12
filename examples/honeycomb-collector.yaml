@@ -1,0 +1,34 @@
+# Local receiver for clients that use empty OTLP startup probes. Only the
+# Collector receives the ingest key and sends telemetry to Honeycomb.
+receivers:
+  otlp:
+    protocols:
+      http:
+        endpoint: 0.0.0.0:4318
+
+exporters:
+  otlphttp/honeycomb:
+    endpoint: "${env:HONEYCOMB_OTLP_ENDPOINT}"
+    headers:
+      x-honeycomb-team: "${env:HONEYCOMB_INGEST_KEY}"
+
+service:
+  telemetry:
+    metrics:
+      level: detailed
+      readers:
+        - pull:
+            exporter:
+              prometheus:
+                host: 0.0.0.0
+                port: 8888
+  pipelines:
+    traces:
+      receivers: [otlp]
+      exporters: [otlphttp/honeycomb]
+    logs:
+      receivers: [otlp]
+      exporters: [otlphttp/honeycomb]
+    metrics:
+      receivers: [otlp]
+      exporters: [otlphttp/honeycomb]
