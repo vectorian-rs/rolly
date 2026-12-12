@@ -205,6 +205,7 @@ impl MetricsRegistry {
                 c.meta()
                     .mismatch(description, unit, max_cardinality)
                     .or_else(|| (c.mode() != mode).then_some("counter storage"))
+                    .filter(|_| c.meta().first_mismatch())
             },
             || {
                 Counter::new(
@@ -258,7 +259,11 @@ impl MetricsRegistry {
             &self.gauges,
             MetricKind::Gauge,
             name,
-            |g| g.meta().mismatch(description, unit, max_cardinality),
+            |g| {
+                g.meta()
+                    .mismatch(description, unit, max_cardinality)
+                    .filter(|_| g.meta().first_mismatch())
+            },
             || Gauge::new(self.instrument_meta(name, description, unit, max_cardinality)),
         )
     }
@@ -326,6 +331,7 @@ impl MetricsRegistry {
                         (!h.matches_boundaries(&normalize_boundaries(boundaries)))
                             .then_some("boundaries")
                     })
+                    .filter(|_| h.meta().first_mismatch())
             },
             || {
                 Histogram::new(
@@ -350,27 +356,24 @@ impl MetricsRegistry {
         mismatch: impl FnOnce(&I) -> Option<&'static str>,
         create: impl FnOnce() -> I,
     ) -> I {
-        if let Some(existing) = read_lock(instruments).get(name) {
-            if let Some(what) = mismatch(existing) {
-                // Lookups are frequent; report the first mismatch only.
-                static WARNED: std::sync::atomic::AtomicBool =
-                    std::sync::atomic::AtomicBool::new(false);
-                if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
-                    eprintln!(
-                        "rolly: metric {name:?}: {} re-registered with different {what}; \
-                         using the original (further mismatches are not reported)",
-                        kind.as_str()
-                    );
-                }
+        let existing = |instrument: &I| {
+            if let Some(what) = mismatch(instrument) {
+                eprintln!(
+                    "rolly: metric {name:?}: {} re-registered with different {what}; \
+                     using the original (further mismatches for this instrument are not reported)",
+                    kind.as_str()
+                );
             }
-            return existing.clone();
+            instrument.clone()
+        };
+        if let Some(instrument) = read_lock(instruments).get(name) {
+            return existing(instrument);
         }
-        // Slow path: write lock
         self.warn_cross_type_conflict(name, kind);
-        write_lock(instruments)
-            .entry(name.to_string())
-            .or_insert_with(create)
-            .clone()
+        match write_lock(instruments).entry(name.to_string()) {
+            std::collections::hash_map::Entry::Occupied(e) => existing(e.get()),
+            std::collections::hash_map::Entry::Vacant(e) => e.insert(create()).clone(),
+        }
     }
 
     fn instrument_meta(

@@ -20,6 +20,7 @@ pub(super) struct InstrumentMeta {
     unit: String,
     max_cardinality: usize,
     capture_exemplars: bool,
+    mismatch_warned: AtomicBool,
 }
 
 impl InstrumentMeta {
@@ -36,7 +37,13 @@ impl InstrumentMeta {
             unit: unit.to_string(),
             max_cardinality,
             capture_exemplars,
+            mismatch_warned: AtomicBool::new(false),
         }
+    }
+
+    /// Deduplicate registration diagnostics for this instrument, not for the process.
+    pub(super) fn first_mismatch(&self) -> bool {
+        !self.mismatch_warned.swap(true, Ordering::Relaxed)
     }
 
     /// `Some("metadata")` when a re-registration requests different metadata
