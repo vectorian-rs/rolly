@@ -6,6 +6,8 @@ across writers / wall time); doubling writers is not doubling available CPUs.
 
 ![Public counter throughput by writer count and lookup controls for one writer](counter-factors.svg)
 
+The next [binding and selective-striping iteration](binding-paths.md) tests this hypothesis with real handles, including mixed traffic and exemplar capture.
+
 ## Results
 
 Medians of seven rounds, with collection active. **Millions of completed

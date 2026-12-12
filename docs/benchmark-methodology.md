@@ -12,6 +12,7 @@ Run commands below from the workspace root.
 | `rolly/benches/comparison_otel.rs` | Metrics recording compared with the OpenTelemetry SDK test dependency |
 | `rolly/benches/allocation_scaling.rs` | Allocation behavior as workload size changes |
 | `rolly/benches/striped_http.rs`, `striped_heap.rs` | [Experimental writer-striped counter: actual add throughput, loopback HTTP request p99 and warmed heap](benchmarks/striped-http.md) |
+| `rolly/benches/binding_paths.rs`, `binding_heap.rs` | [Bound counter storage, selective striping, cell layout and timer bias](benchmarks/binding-paths.md) |
 | `rolly-tracing/benches/scaling.rs` | [Spool, resource and span scaling: elapsed time and allocations](benchmarks/quadratic-followups.md) |
 | `rolly-tokio/benches/hot_path.rs` | Tracing/export submission overhead |
 | `rolly-tokio/benches/exporter_throughput.rs` | Tokio exporter throughput |

@@ -1,0 +1,55 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1040" height="526" viewBox="0 0 1040 526" role="img" aria-labelledby="title">
+<title id="title">Bound counter policies: recording speed vs retained heap with 80% of adds on one route</title>
+<rect width="100%" height="100%" fill="white"/><g font-family="system-ui,sans-serif" fill="#192a40">
+<text x="22.00" y="35" font-size="27">Bind a route once. Which routes need stripes?</text>
+<text x="22.00" y="61" font-size="14">Apple M1 Max  ·  8 writers  ·  80% on one route, 20% on 255 others  ·  periodic OTLP encode  ·  medians of five rounds</text>
+<text x="22.00" y="107" font-size="18">Policy</text>
+<text x="315.00" y="107" font-size="18">M adds/s ↑</text>
+<text x="690.00" y="107" font-size="18">Retained heap, KiB ↓</text>
+<text x="22.00" y="142" font-size="14">Ordinary add</text>
+<rect x="315.00" y="131" height="12" width="3.92" fill="#087970"/>
+<text x="324.92" y="142" font-size="14">8.7</text>
+<rect x="690.00" y="131" height="12" width="52.45" fill="#975018"/>
+<text x="748.45" y="142" font-size="14">75.7</text>
+<text x="22.00" y="175" font-size="14">Bind all: mutex</text>
+<rect x="315.00" y="164" height="12" width="7.51" fill="#087970"/>
+<text x="328.51" y="175" font-size="14">16.8</text>
+<rect x="690.00" y="164" height="12" width="62.62" fill="#975018"/>
+<text x="758.62" y="175" font-size="14">90.4</text>
+<text x="22.00" y="208" font-size="14">Bind all: compact atomic</text>
+<rect x="315.00" y="197" height="12" width="2.64" fill="#087970"/>
+<text x="323.64" y="208" font-size="14">5.9</text>
+<rect x="690.00" y="197" height="12" width="62.62" fill="#975018"/>
+<text x="758.62" y="208" font-size="14">90.4</text>
+<text x="22.00" y="241" font-size="14">Bind + stripe hot route only</text>
+<rect x="315.00" y="230" height="12" width="83.90" fill="#087970"/>
+<text x="404.90" y="241" font-size="14">187.3</text>
+<rect x="690.00" y="230" height="12" width="60.58" fill="#975018"/>
+<text x="756.58" y="241" font-size="14">87.4</text>
+<text x="22.00" y="274" font-size="14">Bind hot only; stripe every route</text>
+<rect x="315.00" y="263" height="12" width="99.89" fill="#087970"/>
+<text x="420.89" y="274" font-size="14">222.9</text>
+<rect x="690.00" y="263" height="12" width="237.27" fill="#975018"/>
+<text x="933.27" y="274" font-size="14">342.4</text>
+<text x="22.00" y="307" font-size="14">Bind all; stripe hot route only</text>
+<rect x="315.00" y="296" height="12" width="147.11" fill="#087970"/>
+<text x="468.11" y="307" font-size="14">328.3</text>
+<rect x="690.00" y="296" height="12" width="63.31" fill="#975018"/>
+<text x="759.31" y="307" font-size="14">91.4</text>
+<text x="22.00" y="340" font-size="14">Bind + stripe all routes</text>
+<rect x="315.00" y="329" height="12" width="280.00" fill="#087970"/>
+<text x="601.00" y="340" font-size="14">624.9</text>
+<rect x="690.00" y="329" height="12" width="240.00" fill="#975018"/>
+<text x="936.00" y="340" font-size="14">346.4</text>
+<text x="22.00" y="400" font-size="17">Separate test: same eight writers on one bound route, eight cells, changing only cell alignment</text>
+<text x="22.00" y="435" font-size="14">8-byte cells</text>
+<rect x="22.00" y="450" height="12" width="3.75" fill="#355891"/>
+<text x="31.75" y="461" font-size="14">24.3</text>
+<text x="357.00" y="435" font-size="14">64-byte cells</text>
+<rect x="357.00" y="450" height="12" width="126.49" fill="#355891"/>
+<text x="489.49" y="461" font-size="14">819.7</text>
+<text x="692.00" y="435" font-size="14">128-byte cells</text>
+<rect x="692.00" y="450" height="12" width="230.00" fill="#355891"/>
+<text x="928.00" y="461" font-size="14">1490.5</text>
+<text x="22.00" y="503" font-size="14">These are counter-loop updates/s, not HTTP requests/s. Heap includes retained handles, not process RSS.</text>
+</g></svg>
