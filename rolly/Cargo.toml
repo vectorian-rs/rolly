@@ -56,6 +56,16 @@ harness = false
 required-features = ["_bench"]
 
 [[bench]]
+name = "counter_distribution"
+harness = false
+required-features = ["_bench"]
+
+[[bench]]
+name = "counter_distribution_heap"
+harness = false
+required-features = ["_bench"]
+
+[[bench]]
 name = "counter_storage_options"
 harness = false
 
