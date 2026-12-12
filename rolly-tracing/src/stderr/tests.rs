@@ -21,13 +21,7 @@ impl Write for Output {
 fn current_span_json_preserves_initial_fields_and_merges_recorded_values() {
     let bytes = Output::default();
     let writer = bytes.clone();
-    let layer = JsonStderr(
-        fmt::layer()
-            .json()
-            .with_current_span(true)
-            .with_span_list(false)
-            .with_writer(move || writer.clone()),
-    );
+    let layer = layer_with_writer(move || writer.clone());
     tracing::subscriber::with_default(tracing_subscriber::registry().with(layer), || {
         let span = tracing::info_span!("request", id = 7, count = 0, text = tracing::field::Empty);
         span.record("text", "updated");

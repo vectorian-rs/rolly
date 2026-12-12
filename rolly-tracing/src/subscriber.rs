@@ -63,22 +63,6 @@ pub fn build_layer<S>(config: &LayerConfig, sink: Arc<dyn TelemetrySink>) -> imp
 where
     S: tracing::Subscriber + for<'a> tracing_subscriber::registry::LookupSpan<'a> + 'static,
 {
-    // RUST_LOG filters stderr only; OTLP log severity is configured independently.
-    // Even absent stderr output needs a per-layer OFF filter: an unfiltered
-    // Option::None otherwise contributes interest to the composed subscriber.
-    let targets = if config.log_to_stderr {
-        stderr_filter(std::env::var("RUST_LOG").ok().as_deref()).unwrap_or_else(|()| {
-            eprintln!("rolly: unsupported RUST_LOG for stderr output; using info");
-            info_only()
-        })
-    } else {
-        Targets::new()
-    };
-    let filtered_fmt = config
-        .log_to_stderr
-        .then(crate::stderr::layer)
-        .with_filter(targets);
-
     let sampling_rate = config.sampling_rate.clamp(0.0, 1.0);
     // Always install OtlpLayer so on_new_span populates SpanFields,
     // which exemplar capture needs even in metrics-only setups.
@@ -115,7 +99,19 @@ where
             && (metadata.is_span() || span_events || *metadata.level() <= log_level)
     }));
 
-    Layer::and_then(filtered_fmt, otlp_layer)
+    // Without stderr output, install no stderr layer at all. An unfiltered
+    // Option::None would make unused events evaluate their fields, and a
+    // reject-everything filter would add a registry lookup to every span
+    // callback and stop span callsites from being cached as always enabled.
+    if !config.log_to_stderr {
+        return otlp_layer.boxed();
+    }
+    // RUST_LOG filters stderr only; OTLP log severity is configured independently.
+    let targets = stderr_filter(std::env::var("RUST_LOG").ok().as_deref()).unwrap_or_else(|()| {
+        eprintln!("rolly: unsupported RUST_LOG for stderr output; using info");
+        info_only()
+    });
+    Layer::and_then(crate::stderr::layer().with_filter(targets), otlp_layer).boxed()
 }
 
 /// Crates that rolly's exporters send with. Their spans and events happen

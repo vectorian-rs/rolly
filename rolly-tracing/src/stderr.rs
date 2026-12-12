@@ -10,7 +10,7 @@ use tracing_subscriber::{
     fmt::{
         self,
         format::{FormatFields, JsonFields},
-        FormattedFields,
+        FormattedFields, MakeWriter,
     },
     layer::Context,
     registry::LookupSpan,
@@ -21,13 +21,21 @@ pub(super) fn layer<S>() -> impl Layer<S>
 where
     S: Subscriber + for<'a> LookupSpan<'a>,
 {
+    layer_with_writer(std::io::stderr)
+}
+
+fn layer_with_writer<S, W>(writer: W) -> impl Layer<S>
+where
+    S: Subscriber + for<'a> LookupSpan<'a>,
+    W: for<'w> MakeWriter<'w> + Send + Sync + 'static,
+{
     JsonStderr(
         fmt::layer()
             .json()
             .with_target(true)
             .with_current_span(true)
             .with_span_list(false)
-            .with_writer(std::io::stderr),
+            .with_writer(writer),
     )
 }
 
@@ -61,6 +69,7 @@ where
 
     fn on_record(&self, id: &Id, record: &Record<'_>, ctx: Context<'_, S>) {
         let Some(update) = format(record) else { return };
+        let new = serde_json::from_str::<Map<String, Value>>(&update.fields);
         let span = ctx.span(id).expect("span not found");
         let mut ext = span.extensions_mut();
         let Some(current) = ext.get_mut::<Fields>() else {
@@ -71,7 +80,7 @@ where
         // calls do not overwrite unrelated fields. Only owned JSON runs here.
         if let (Ok(mut old), Ok(new)) = (
             serde_json::from_str::<Map<String, Value>>(&current.fields),
-            serde_json::from_str::<Map<String, Value>>(&update.fields),
+            new,
         ) {
             old.extend(new);
             current.fields = Value::Object(old).to_string();
