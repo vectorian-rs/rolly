@@ -303,6 +303,19 @@ latency.observe(0.042, &[("http.route", "/api/users")]);
 
 If no limit is set, the instrument uses the registry's default. Re-registering a name with different options keeps the original instrument and its settings.
 
+### Many writers updating one counter
+
+If profiling shows threads contending on one counter with stable labels, enable the
+`experimental-striped-counter` feature on `rolly`. Register it with
+`MetricsRegistry::bindable_counter` and `RowStorage::Atomic` for the default
+series storage. Before the first add to the hot label set, call
+`bind_with_storage(labels, RowStorage::Striped)` once. Share the returned handle
+and call `handle.add(1)` on the request path. Other labels can still use
+`counter.add(1, attrs)`, and collection exports one cumulative point per label set.
+
+This trades some heap and collection time for faster recording; it does not
+change ordinary counters. See the [usage example, measurements and workload limits](docs/benchmarks/binding-paths.md).
+
 ### Standalone metrics with Tokio
 
 Use an app-owned registry to export metrics without touching your tracing subscriber:
