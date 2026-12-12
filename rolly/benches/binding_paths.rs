@@ -60,6 +60,21 @@ fn measure(
     seed: u64,
     update: impl Fn(usize, u64) + Sync,
 ) {
+    match std::env::var("ROLLY_BINDING_TIMER").as_deref() {
+        Err(_) | Ok("sparse") => observed::<1>(f, traffic, writers, seed, update),
+        Ok("off") => observed::<0>(f, traffic, writers, seed, update),
+        Ok("every") => observed::<2>(f, traffic, writers, seed, update),
+        _ => panic!("unknown observer"),
+    }
+}
+
+fn observed<const TIMER: u8>(
+    f: &Fixture,
+    traffic: &str,
+    writers: usize,
+    seed: u64,
+    update: impl Fn(usize, u64) + Sync,
+) {
     let ready = Barrier::new(writers + 2);
     let go = Barrier::new(writers + 2);
     let deadline = OnceLock::new();
@@ -101,10 +116,13 @@ fn measure(
                             let pick = rng.random_range(0..BATCH);
                             for i in 0..BATCH {
                                 let key = it.next().unwrap();
-                                if i == pick {
+                                if TIMER == 2 || (TIMER == 1 && i == pick) {
                                     let t = Instant::now();
                                     u(key, black_box(1));
-                                    samples.push(t.elapsed().as_nanos() as u64);
+                                    let elapsed = black_box(t.elapsed().as_nanos() as u64);
+                                    if i == pick {
+                                        samples.push(elapsed);
+                                    }
                                 } else {
                                     u(key, black_box(1));
                                 }
@@ -160,7 +178,11 @@ fn measure(
         "{count},{duration:.6},{:.4},{},{},{},{}",
         count as f64 / duration / 1e6,
         samples.len(),
-        percentile(samples, 99),
+        if samples.is_empty() {
+            String::new()
+        } else {
+            percentile(samples, 99).to_string()
+        },
         collections.len(),
         percentile(collections, 50)
     );
