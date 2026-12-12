@@ -39,6 +39,19 @@ impl WarmRow {
         row.add(i64::try_from(value).unwrap_or(i64::MAX), None);
     }
 
+    /// Separate diagnostic only. Count reevaluations of the saturating
+    /// atomic update closure locally; a retry isn't a hardware cache miss.
+    pub fn counted_bound(&self, n: i64) -> (usize, u64) {
+        STRIPE.with(|&i| {
+            let mut attempts = 0;
+            self.row.cells[i].0.update(Relaxed, Relaxed, |v| {
+                attempts += 1;
+                v.saturating_add(n)
+            });
+            (i, attempts - 1)
+        })
+    }
+
     /// Increment the same row without looking it up.
     pub fn bound(&self, value: u64) {
         self.row.add(i64::try_from(value).unwrap_or(i64::MAX), None);

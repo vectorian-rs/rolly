@@ -16,15 +16,15 @@ ROOT = Path(__file__).resolve().parents[2]
 SEED = 90317
 
 
-def binary(cells, dest):
+def binary(cells, dest, target="counter_factors"):
     cmd = ["cargo", "build", "--locked", "--release", "-p", "rolly", "--bench",
-           "counter_factors", "--features", "_bench,experimental-striped-counter",
+           target, "--features", "_bench,experimental-striped-counter",
            "--message-format=json-render-diagnostics"]
     result = subprocess.run(cmd, check=True, stdout=subprocess.PIPE, text=True, cwd=ROOT,
                             env={**os.environ, "ROLLY_BENCH_COUNTER_CELLS": str(cells)})
     executable, = [a["executable"] for a in map(json.loads, result.stdout.splitlines())
                    if a["reason"] == "compiler-artifact" and a.get("executable")
-                   and a["target"]["name"] == "counter_factors"]
+                   and a["target"]["name"] == target]
     return shutil.copy2(executable, dest / f"cells-{cells}")
 
 
