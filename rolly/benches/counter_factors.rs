@@ -133,7 +133,12 @@ fn main() {
     let c = if path == "mutex" {
         registry.counter("requests_total", "")
     } else {
-        registry.striped_counter("requests_total", "", Default::default())
+        registry.bindable_counter(
+            "requests_total",
+            "",
+            Default::default(),
+            rolly::metrics::RowStorage::Striped,
+        )
     };
     c.add(0, ATTRS);
     if matches!(path, "mutex" | "full") {

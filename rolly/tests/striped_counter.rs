@@ -55,7 +55,12 @@ const B: &[(&str, &str)] = &[("a", "e"), ("e", "d")]; // same full attribute has
 fn first_registration_collision_limit_and_saturation() {
     let registry = MetricsRegistry::new();
     let opt = InstrumentOptions::default().with_max_cardinality(2);
-    let c = registry.striped_counter("requests_total", "", opt);
+    let c = registry.bindable_counter(
+        "requests_total",
+        "",
+        opt,
+        rolly::metrics::RowStorage::Striped,
+    );
     assert!(points(&registry).is_empty());
     c.add(1, A);
     registry.counter("requests_total", "").add(10, B);
@@ -75,10 +80,11 @@ fn first_registration_collision_limit_and_saturation() {
 #[test]
 fn racing_admission_respects_one_instrument_limit() {
     let registry = MetricsRegistry::new();
-    let c = registry.striped_counter(
+    let c = registry.bindable_counter(
         "requests_total",
         "",
         InstrumentOptions::default().with_max_cardinality(4),
+        rolly::metrics::RowStorage::Striped,
     );
     let start = Barrier::new(16);
     thread::scope(|s| {
@@ -101,7 +107,12 @@ fn racing_admission_respects_one_instrument_limit() {
 #[test]
 fn concurrent_snapshots_and_writer_exit_preserve_one_series() {
     let registry = MetricsRegistry::new();
-    let c = registry.striped_counter("requests_total", "", Default::default());
+    let c = registry.bindable_counter(
+        "requests_total",
+        "",
+        Default::default(),
+        rolly::metrics::RowStorage::Striped,
+    );
     // More writers than cells; repeat with fresh OS threads/stripe hints.
     const N: usize = 17;
     let mut last = 0;
@@ -146,7 +157,12 @@ fn sampled_update_is_reported_once_and_total_is_not_reset() {
     ));
     ACTIVE.with(|a| a.set(true));
     let registry = MetricsRegistry::with_exemplars();
-    let c = registry.striped_counter("requests_total", "", Default::default());
+    let c = registry.bindable_counter(
+        "requests_total",
+        "",
+        Default::default(),
+        rolly::metrics::RowStorage::Striped,
+    );
     for delta in [3, 5] {
         c.add(delta, A);
     }

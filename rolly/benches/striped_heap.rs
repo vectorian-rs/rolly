@@ -9,7 +9,12 @@ static ALLOC: &StatsAlloc<System> = &INSTRUMENTED_SYSTEM;
 fn populated(striped: bool, routes: &[String]) -> (MetricsRegistry, Counter) {
     let r = MetricsRegistry::new();
     let c = if striped {
-        r.striped_counter("requests_total", "", Default::default())
+        r.bindable_counter(
+            "requests_total",
+            "",
+            Default::default(),
+            rolly::metrics::RowStorage::Striped,
+        )
     } else {
         r.counter("requests_total", "")
     };

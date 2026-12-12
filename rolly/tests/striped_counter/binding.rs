@@ -54,7 +54,12 @@ fn first_registration_and_first_row_admission_win() {
     let c = r.bindable_counter("requests_total", "", Default::default(), RowStorage::Atomic);
     c.add(3, A); // no silent migration even if bound later with a different policy
     let h = r
-        .striped_counter("requests_total", "", Default::default())
+        .bindable_counter(
+            "requests_total",
+            "",
+            Default::default(),
+            RowStorage::Striped,
+        )
         .bind_with_storage(A, RowStorage::Striped)
         .unwrap();
     assert_eq!(h.storage(), RowStorage::Atomic);
@@ -114,7 +119,12 @@ fn concurrent_bind_and_dynamic_add_publish_exactly_one_row() {
 #[test]
 fn zero_cardinality_fails_without_emitting_a_point() {
     let r = MetricsRegistry::with_max_cardinality(0);
-    let c = r.striped_counter("requests_total", "", Default::default());
+    let c = r.bindable_counter(
+        "requests_total",
+        "",
+        Default::default(),
+        RowStorage::Striped,
+    );
     assert!(matches!(c.bind(A), Err(BindError::CardinalityLimit)));
     assert!(points(&r).is_empty());
 }

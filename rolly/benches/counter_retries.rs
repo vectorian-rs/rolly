@@ -14,7 +14,12 @@ fn main() {
         .unwrap_or(8);
     assert!(n > 0);
     let r = MetricsRegistry::new();
-    let c = r.striped_counter("requests_total", "", Default::default());
+    let c = r.bindable_counter(
+        "requests_total",
+        "",
+        Default::default(),
+        rolly::metrics::RowStorage::Striped,
+    );
     c.add(0, &[]);
     let row = warm_counter_probe(&c, &[]);
     let go = Barrier::new(n);

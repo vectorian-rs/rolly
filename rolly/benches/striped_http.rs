@@ -78,7 +78,12 @@ fn run(http: bool, workers: usize, round: usize, mode: &str) {
     let registry = MetricsRegistry::new();
     let counter = match mode {
         "mutex" => Some(registry.counter("requests_total", "")),
-        "stripes" => Some(registry.striped_counter("requests_total", "", Default::default())),
+        "stripes" => Some(registry.bindable_counter(
+            "requests_total",
+            "",
+            Default::default(),
+            rolly::metrics::RowStorage::Striped,
+        )),
         "none" => None,
         _ => unreachable!(),
     };

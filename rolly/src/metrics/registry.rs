@@ -161,20 +161,6 @@ impl MetricsRegistry {
         self.register_counter(name, description, options, CounterMode::Ordinary)
     }
 
-    /// Experimental counter for many threads recording the same series.
-    /// New series reserve eight padded cells unless explicitly bound otherwise.
-    /// Collection sums them into one cumulative point. The first registration
-    /// of the name wins, including the choice of counter storage.
-    #[cfg(feature = "experimental-striped-counter")]
-    pub fn striped_counter(
-        &self,
-        name: &str,
-        description: &str,
-        options: InstrumentOptions<'_>,
-    ) -> Counter {
-        self.bindable_counter(name, description, options, super::RowStorage::Striped)
-    }
-
     /// Opt in to stable series handles. The storage policy applies to newly
     /// admitted label sets, including dynamic adds. First registration wins.
     /// Bind known hot labels before any dynamic add to those labels: a later

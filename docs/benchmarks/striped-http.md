@@ -40,9 +40,9 @@ are striped, not just its busiest route.
 use rolly::{InstrumentOptions, MetricsRegistry};
 
 let registry = MetricsRegistry::new();
-let requests = registry.striped_counter(
+let requests = registry.bindable_counter(
     "requests_total", "Completed requests",
-    InstrumentOptions::default().with_max_cardinality(256),
+    InstrumentOptions::default().with_max_cardinality(256), rolly::metrics::RowStorage::Striped,
 );
 requests.add(1, &[("route", "/checkout"), ("status", "200")]);
 ```
