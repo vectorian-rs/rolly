@@ -5,6 +5,8 @@ mod exemplars;
 mod instruments;
 mod registry;
 pub(crate) mod snapshot;
+#[cfg(feature = "experimental-striped-counter")]
+mod striped;
 
 use std::sync::{Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 

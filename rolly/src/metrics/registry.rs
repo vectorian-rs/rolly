@@ -158,6 +158,30 @@ impl MetricsRegistry {
         description: &str,
         options: InstrumentOptions<'_>,
     ) -> Counter {
+        self.register_counter(name, description, options, false)
+    }
+
+    /// Experimental counter for many threads recording the same series.
+    /// Each label set on this instrument reserves eight padded value cells.
+    /// Collection sums them into one cumulative point. The first registration
+    /// of the name wins, including the choice of counter storage.
+    #[cfg(feature = "experimental-striped-counter")]
+    pub fn striped_counter(
+        &self,
+        name: &str,
+        description: &str,
+        options: InstrumentOptions<'_>,
+    ) -> Counter {
+        self.register_counter(name, description, options, true)
+    }
+
+    fn register_counter(
+        &self,
+        name: &str,
+        description: &str,
+        options: InstrumentOptions<'_>,
+        striped: bool,
+    ) -> Counter {
         let unit = options.unit;
         let max_cardinality = options
             .max_cardinality
@@ -166,8 +190,17 @@ impl MetricsRegistry {
             &self.counters,
             MetricKind::Counter,
             name,
-            |c| c.meta().mismatch(description, unit, max_cardinality),
-            || Counter::new(self.instrument_meta(name, description, unit, max_cardinality)),
+            |c| {
+                c.meta()
+                    .mismatch(description, unit, max_cardinality)
+                    .or_else(|| (c.is_striped() != striped).then_some("counter storage"))
+            },
+            || {
+                Counter::new(
+                    self.instrument_meta(name, description, unit, max_cardinality),
+                    striped,
+                )
+            },
         )
     }
 

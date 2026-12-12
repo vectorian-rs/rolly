@@ -187,6 +187,8 @@ impl<P> Series<P> {
 #[derive(Clone)]
 pub struct Counter {
     inner: Arc<Series<i64>>,
+    #[cfg(feature = "experimental-striped-counter")]
+    striped: Option<Arc<super::striped::Striped>>,
 }
 
 impl std::fmt::Debug for Counter {
@@ -199,9 +201,22 @@ impl std::fmt::Debug for Counter {
 }
 
 impl Counter {
-    pub(super) fn new(meta: InstrumentMeta) -> Self {
+    pub(super) fn new(meta: InstrumentMeta, _striped: bool) -> Self {
         Self {
             inner: Arc::new(Series::new(meta)),
+            #[cfg(feature = "experimental-striped-counter")]
+            striped: _striped.then(|| Arc::new(super::striped::Striped::default())),
+        }
+    }
+
+    pub(super) fn is_striped(&self) -> bool {
+        #[cfg(feature = "experimental-striped-counter")]
+        {
+            self.striped.is_some()
+        }
+        #[cfg(not(feature = "experimental-striped-counter"))]
+        {
+            false
         }
     }
 
@@ -210,9 +225,17 @@ impl Counter {
     }
 
     pub(super) fn snapshot(&self) -> Option<MetricSnapshot> {
+        let ordinary = || {
+            self.inner
+                .snapshot_points(|attrs, &value, exemplar| (Arc::clone(attrs), value, exemplar))
+        };
+        #[cfg(feature = "experimental-striped-counter")]
         let data_points = self
-            .inner
-            .snapshot_points(|attrs, &value, exemplar| (Arc::clone(attrs), value, exemplar))?;
+            .striped
+            .as_ref()
+            .map_or_else(ordinary, |s| s.snapshot())?;
+        #[cfg(not(feature = "experimental-striped-counter"))]
+        let data_points = ordinary()?;
         let meta = self.meta();
         Some(MetricSnapshot::Counter {
             name: meta.name.clone(),
@@ -236,6 +259,17 @@ impl Counter {
     pub fn add(&self, value: u64, attrs: &[(&str, &str)]) {
         let clamped = i64::try_from(value).unwrap_or(i64::MAX);
         let exemplar = capture_exemplar(self.meta().capture_exemplars, ExemplarValue::Int(clamped));
+        #[cfg(feature = "experimental-striped-counter")]
+        if let Some(striped) = &self.striped {
+            striped.add(
+                attrs,
+                clamped,
+                exemplar,
+                self.meta().max_cardinality,
+                &self.meta().name,
+            );
+            return;
+        }
         self.inner.record(
             attrs,
             exemplar,
