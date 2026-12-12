@@ -58,6 +58,16 @@ harness = false
 required-features = ["_bench"]
 
 [[bench]]
+name = "binding_paths"
+harness = false
+required-features = ["experimental-striped-counter", "_bench"]
+
+[[bench]]
+name = "binding_heap"
+harness = false
+required-features = ["experimental-striped-counter"]
+
+[[bench]]
 name = "striped_heap"
 harness = false
 required-features = ["experimental-striped-counter"]
