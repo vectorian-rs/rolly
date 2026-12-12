@@ -177,6 +177,18 @@ impl MetricsRegistry {
 
     /// Opt in to stable series handles. The storage policy applies to newly
     /// admitted label sets, including dynamic adds. First registration wins.
+    /// Bind known hot labels before any dynamic add to those labels: a later
+    /// request for different storage does not migrate a live point.
+    ///
+    /// ```
+    /// use rolly::{InstrumentOptions, MetricsRegistry, metrics::RowStorage};
+    /// let registry = MetricsRegistry::new();
+    /// let c = registry.bindable_counter("requests_total", "", InstrumentOptions::default(), RowStorage::Atomic);
+    /// let hot = c.bind_with_storage(&[("route", "/checkout")], RowStorage::Striped)?;
+    /// hot.add(1); // cache this handle instead of binding per request
+    /// c.add(1, &[("route", "/contact")]); // dynamic labels still work
+    /// # Ok::<(), rolly::metrics::BindError>(())
+    /// ```
     #[cfg(feature = "experimental-striped-counter")]
     pub fn bindable_counter(
         &self,

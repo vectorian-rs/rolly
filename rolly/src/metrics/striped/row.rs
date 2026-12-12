@@ -40,6 +40,13 @@ pub struct BoundCounter {
     row: Arc<Row>,
     capture: bool,
 }
+impl std::fmt::Debug for BoundCounter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BoundCounter")
+            .field("storage", &self.storage())
+            .finish_non_exhaustive()
+    }
+}
 impl BoundCounter {
     pub(super) fn new(row: Arc<Row>, capture: bool) -> Self {
         Self { row, capture }
