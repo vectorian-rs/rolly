@@ -1,10 +1,11 @@
 use super::*;
+use crate::test_http::{read_request, OK};
 
 #[tokio::test]
 async fn exporter_sends_concurrently_not_sequentially() {
     use std::sync::atomic::{AtomicUsize, Ordering as AtomOrd};
     use std::sync::Arc;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::io::AsyncWriteExt;
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -23,16 +24,13 @@ async fn exporter_sends_concurrently_not_sequentially() {
             let conc = concurrent_c.clone();
             let max_conc = max_concurrent_c.clone();
             tokio::spawn(async move {
-                let mut buf = [0u8; 65536];
-                let _ = stream.read(&mut buf).await;
+                read_request(&mut stream).await;
                 let current = conc.fetch_add(1, AtomOrd::SeqCst) + 1;
                 max_conc.fetch_max(current, AtomOrd::SeqCst);
                 // Hold the connection open for a bit to allow overlap
                 tokio::time::sleep(Duration::from_millis(100)).await;
                 conc.fetch_sub(1, AtomOrd::SeqCst);
-                let _ = stream
-                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-                    .await;
+                let _ = stream.write_all(OK).await;
             });
         }
     });
@@ -67,7 +65,7 @@ async fn exporter_sends_concurrently_not_sequentially() {
 async fn exporter_limits_concurrent_exports() {
     use std::sync::atomic::{AtomicUsize, Ordering as AtomOrd};
     use std::sync::Arc;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::io::AsyncWriteExt;
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -86,15 +84,12 @@ async fn exporter_limits_concurrent_exports() {
             let conc = concurrent_c.clone();
             let max_conc = max_concurrent_c.clone();
             tokio::spawn(async move {
-                let mut buf = [0u8; 65536];
-                let _ = stream.read(&mut buf).await;
+                read_request(&mut stream).await;
                 let current = conc.fetch_add(1, AtomOrd::SeqCst) + 1;
                 max_conc.fetch_max(current, AtomOrd::SeqCst);
                 tokio::time::sleep(Duration::from_millis(100)).await;
                 conc.fetch_sub(1, AtomOrd::SeqCst);
-                let _ = stream
-                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-                    .await;
+                let _ = stream.write_all(OK).await;
             });
         }
     });

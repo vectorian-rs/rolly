@@ -1,8 +1,9 @@
 use super::*;
+use crate::test_http::{read_request, OK};
 
 #[tokio::test]
 async fn exporter_batches_traces_up_to_batch_size() {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::io::AsyncWriteExt;
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -16,18 +17,9 @@ async fn exporter_batches_traces_up_to_batch_size() {
             };
             let body_tx = body_tx.clone();
             tokio::spawn(async move {
-                let mut buf = vec![0u8; 65536];
-                let n = stream.read(&mut buf).await.unwrap_or(0);
-                buf.truncate(n);
-                // Extract body after \r\n\r\n
-                let request = &buf[..n];
-                if let Some(pos) = request.windows(4).position(|w| w == b"\r\n\r\n") {
-                    let body = request[pos + 4..].to_vec();
-                    let _ = body_tx.send(body).await;
-                }
-                let _ = stream
-                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-                    .await;
+                let (_, body) = read_request(&mut stream).await;
+                let _ = body_tx.send(body).await;
+                let _ = stream.write_all(OK).await;
             });
         }
     });
@@ -66,7 +58,7 @@ async fn exporter_batches_traces_up_to_batch_size() {
 
 #[tokio::test]
 async fn exporter_flushes_on_interval() {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::io::AsyncWriteExt;
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -80,11 +72,8 @@ async fn exporter_flushes_on_interval() {
             };
             let done_tx = done_tx.clone();
             tokio::spawn(async move {
-                let mut buf = [0u8; 65536];
-                let _ = stream.read(&mut buf).await;
-                let _ = stream
-                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-                    .await;
+                read_request(&mut stream).await;
+                let _ = stream.write_all(OK).await;
                 let _ = done_tx.send(()).await;
             });
         }
@@ -113,7 +102,7 @@ async fn exporter_flushes_on_interval() {
 
 #[tokio::test]
 async fn exporter_batches_traces_and_logs_independently() {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::io::AsyncWriteExt;
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -127,21 +116,9 @@ async fn exporter_batches_traces_and_logs_independently() {
             };
             let path_tx = path_tx.clone();
             tokio::spawn(async move {
-                let mut buf = [0u8; 4096];
-                let n = stream.read(&mut buf).await.unwrap_or(0);
-                let request = String::from_utf8_lossy(&buf[..n]);
-                let path = request
-                    .lines()
-                    .next()
-                    .unwrap_or("")
-                    .split_whitespace()
-                    .nth(1)
-                    .unwrap_or("")
-                    .to_string();
+                let (path, _) = read_request(&mut stream).await;
                 let _ = path_tx.send(path).await;
-                let _ = stream
-                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-                    .await;
+                let _ = stream.write_all(OK).await;
             });
         }
     });

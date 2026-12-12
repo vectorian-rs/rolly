@@ -1,9 +1,10 @@
 use super::test_support::test_config;
 use super::*;
+use crate::test_http::{read_request, OK};
 
 #[tokio::test]
 async fn exporter_sends_to_correct_url_paths() {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::io::AsyncWriteExt;
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -17,21 +18,9 @@ async fn exporter_sends_to_correct_url_paths() {
             };
             let path_tx = path_tx.clone();
             tokio::spawn(async move {
-                let mut buf = [0u8; 4096];
-                let n = stream.read(&mut buf).await.unwrap_or(0);
-                let request = String::from_utf8_lossy(&buf[..n]);
-                let path = request
-                    .lines()
-                    .next()
-                    .unwrap_or("")
-                    .split_whitespace()
-                    .nth(1)
-                    .unwrap_or("")
-                    .to_string();
+                let (path, _) = read_request(&mut stream).await;
                 let _ = path_tx.send(path).await;
-                let _ = stream
-                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-                    .await;
+                let _ = stream.write_all(OK).await;
             });
         }
     });
@@ -70,7 +59,7 @@ async fn exporter_sends_to_correct_url_paths() {
 
 #[tokio::test]
 async fn exporter_skips_logs_when_no_logs_url() {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::io::AsyncWriteExt;
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -84,21 +73,9 @@ async fn exporter_skips_logs_when_no_logs_url() {
             };
             let path_tx = path_tx.clone();
             tokio::spawn(async move {
-                let mut buf = [0u8; 4096];
-                let n = stream.read(&mut buf).await.unwrap_or(0);
-                let request = String::from_utf8_lossy(&buf[..n]);
-                let path = request
-                    .lines()
-                    .next()
-                    .unwrap_or("")
-                    .split_whitespace()
-                    .nth(1)
-                    .unwrap_or("")
-                    .to_string();
+                let (path, _) = read_request(&mut stream).await;
                 let _ = path_tx.send(path).await;
-                let _ = stream
-                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-                    .await;
+                let _ = stream.write_all(OK).await;
             });
         }
     });

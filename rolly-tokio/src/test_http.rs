@@ -4,7 +4,7 @@ pub(crate) use http::{gunzip, header};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::time::{timeout, Duration};
 
-pub(crate) const OK: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+pub(crate) const OK: &[u8] = http::OK.as_bytes();
 
 /// An HTTP response with extra `headers` (each ending in CRLF) and `body`.
 pub(crate) fn reply(status: &str, headers: &str, body: &[u8]) -> Vec<u8> {

@@ -5,8 +5,7 @@ use tokio::io::AsyncWriteExt;
 use tokio::net::TcpListener;
 
 mod http;
-pub use http::{gunzip, header, read_http_request, Request};
-pub const OK: &str = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+pub use http::{gunzip, header, read_http_request, Request, OK};
 
 /// Whether `text` occurs in `body`.
 #[allow(dead_code)]

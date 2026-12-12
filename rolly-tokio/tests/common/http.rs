@@ -3,6 +3,9 @@ use tokio::io::AsyncReadExt;
 
 pub type Request = (String, Vec<(String, String)>, Vec<u8>);
 
+/// An empty HTTP 200 that closes the connection.
+pub const OK: &str = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+
 /// Read a full HTTP request: its path, its headers with lowercase names, and
 /// its body.
 pub async fn read_http_request(stream: &mut tokio::net::TcpStream) -> Option<Request> {

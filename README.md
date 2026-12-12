@@ -14,7 +14,7 @@ The core's normal dependency graph contains no `opentelemetry`, `tonic`, `prost`
 | [`rolly-tracing`](https://crates.io/crates/rolly-tracing) | The `tracing` layer: spans and events become OTLP traces and logs. |
 | [`rolly-tokio`](https://crates.io/crates/rolly-tokio) | Tokio transport: batching HTTP exporter via reqwest, and `init`. |
 
-All three share a workspace version. Most applications add only `rolly-tokio`: it re-exports application-facing core APIs (configuration, instruments, registry and sink), not the low-level spool or all core modules and, with its default `tracing` feature, the `rolly-tracing` layer (`build_layer`, `LayerConfig`) and `init`. See [Transport only](#transport-only) for the exporter alone.
+All three share a workspace version. Most applications add only `rolly-tokio`: it re-exports application-facing core APIs (configuration, instruments, registry and sink), but not the low-level spool or every core module. With its default `tracing` feature it also re-exports the `rolly-tracing` layer (`build_layer`, `LayerConfig`) and `init`. See [Transport only](#transport-only) for the exporter alone.
 
 Upgrading? See the [0.16 → 1.0 migration guide](docs/migration-1.0.md).
 

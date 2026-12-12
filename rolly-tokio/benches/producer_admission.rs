@@ -24,12 +24,7 @@ fn run(writers: usize, full: bool) {
         tokio::spawn(async move {
             while let Ok((mut stream, _)) = listener.accept().await {
                 if http::read_http_request(&mut stream).await.is_some() {
-                    stream
-                        .write_all(
-                            b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                        )
-                        .await
-                        .unwrap();
+                    stream.write_all(http::OK.as_bytes()).await.unwrap();
                 }
             }
         });
