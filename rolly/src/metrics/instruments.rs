@@ -20,6 +20,7 @@ pub(super) struct InstrumentMeta {
     unit: String,
     max_cardinality: usize,
     capture_exemplars: bool,
+    mismatch_warned: AtomicBool,
 }
 
 impl InstrumentMeta {
@@ -36,7 +37,13 @@ impl InstrumentMeta {
             unit: unit.to_string(),
             max_cardinality,
             capture_exemplars,
+            mismatch_warned: AtomicBool::new(false),
         }
+    }
+
+    /// Deduplicate registration diagnostics for this instrument, not for the process.
+    pub(super) fn first_mismatch(&self) -> bool {
+        !self.mismatch_warned.swap(true, Ordering::Relaxed)
     }
 
     /// `Some("metadata")` when a re-registration requests different metadata
@@ -186,7 +193,20 @@ impl<P> Series<P> {
 /// A monotonic u64 counter. Clone is cheap (Arc).
 #[derive(Clone)]
 pub struct Counter {
-    inner: Arc<Series<i64>>,
+    store: CounterStore,
+}
+
+#[derive(Clone)]
+enum CounterStore {
+    Ordinary(Arc<Series<i64>>),
+    #[cfg(feature = "experimental-striped-counter")]
+    Bindable(Arc<BindableSeries>),
+}
+
+#[cfg(feature = "experimental-striped-counter")]
+struct BindableSeries {
+    meta: InstrumentMeta,
+    directory: super::striped::Striped,
 }
 
 impl std::fmt::Debug for Counter {
@@ -199,20 +219,69 @@ impl std::fmt::Debug for Counter {
 }
 
 impl Counter {
-    pub(super) fn new(meta: InstrumentMeta) -> Self {
-        Self {
-            inner: Arc::new(Series::new(meta)),
+    pub(super) fn new(meta: InstrumentMeta, mode: super::CounterMode) -> Self {
+        let store = match mode {
+            super::CounterMode::Ordinary => CounterStore::Ordinary(Arc::new(Series::new(meta))),
+            #[cfg(feature = "experimental-striped-counter")]
+            super::CounterMode::Rows(storage) => {
+                let directory = super::striped::Striped::new(storage, meta.max_cardinality);
+                CounterStore::Bindable(Arc::new(BindableSeries { meta, directory }))
+            }
+        };
+        Self { store }
+    }
+
+    #[cfg(feature = "experimental-striped-counter")]
+    fn bindable(&self) -> Result<&BindableSeries, super::BindError> {
+        match &self.store {
+            CounterStore::Ordinary(_) => Err(super::BindError::OrdinaryCounter),
+            CounterStore::Bindable(s) => Ok(s),
         }
     }
 
+    pub(super) fn mode(&self) -> super::CounterMode {
+        match &self.store {
+            CounterStore::Ordinary(_) => super::CounterMode::Ordinary,
+            #[cfg(feature = "experimental-striped-counter")]
+            CounterStore::Bindable(s) => super::CounterMode::Rows(s.directory.default_storage()),
+        }
+    }
+
+    /// Resolve labels once using the instrument's default row storage. A new
+    /// binding admits a cumulative point at zero and consumes one series slot.
+    #[cfg(feature = "experimental-striped-counter")]
+    pub fn bind(&self, attrs: &[(&str, &str)]) -> Result<super::BoundCounter, super::BindError> {
+        let s = self.bindable()?;
+        s.bind(attrs, s.directory.default_storage())
+    }
+
+    /// Choose storage for a specific new series. Existing series keep their
+    /// storage and total; inspect the returned handle's storage if it matters.
+    #[cfg(feature = "experimental-striped-counter")]
+    pub fn bind_with_storage(
+        &self,
+        attrs: &[(&str, &str)],
+        storage: super::RowStorage,
+    ) -> Result<super::BoundCounter, super::BindError> {
+        self.bindable()?.bind(attrs, storage)
+    }
+
     pub(super) fn meta(&self) -> &InstrumentMeta {
-        &self.inner.meta
+        match &self.store {
+            CounterStore::Ordinary(s) => &s.meta,
+            #[cfg(feature = "experimental-striped-counter")]
+            CounterStore::Bindable(s) => &s.meta,
+        }
     }
 
     pub(super) fn snapshot(&self) -> Option<MetricSnapshot> {
-        let data_points = self
-            .inner
-            .snapshot_points(|attrs, &value, exemplar| (Arc::clone(attrs), value, exemplar))?;
+        let data_points = match &self.store {
+            CounterStore::Ordinary(s) => {
+                s.snapshot_points(|attrs, &value, exemplar| (Arc::clone(attrs), value, exemplar))
+            }
+            #[cfg(feature = "experimental-striped-counter")]
+            CounterStore::Bindable(s) => s.directory.snapshot(),
+        }?;
         let meta = self.meta();
         Some(MetricSnapshot::Counter {
             name: meta.name.clone(),
@@ -224,7 +293,12 @@ impl Counter {
 
     #[cfg(test)]
     pub(super) fn seed_test_exemplar(&self, exemplar: Exemplar) {
-        let mut data = lock(&self.inner.data);
+        let s = match &self.store {
+            CounterStore::Ordinary(s) => s,
+            #[cfg(feature = "experimental-striped-counter")]
+            CounterStore::Bindable(_) => panic!("test fixture requires ordinary storage"),
+        };
+        let mut data = lock(&s.data);
         for entry in data.values_mut() {
             entry.2 = Some(exemplar.clone());
         }
@@ -236,12 +310,39 @@ impl Counter {
     pub fn add(&self, value: u64, attrs: &[(&str, &str)]) {
         let clamped = i64::try_from(value).unwrap_or(i64::MAX);
         let exemplar = capture_exemplar(self.meta().capture_exemplars, ExemplarValue::Int(clamped));
-        self.inner.record(
+        match &self.store {
+            CounterStore::Ordinary(s) => s.record(
+                attrs,
+                exemplar,
+                |total| *total = total.saturating_add(clamped),
+                || clamped,
+            ),
+            #[cfg(feature = "experimental-striped-counter")]
+            CounterStore::Bindable(s) => s.directory.add(
+                attrs,
+                clamped,
+                exemplar,
+                s.meta.max_cardinality,
+                &s.meta.name,
+            ),
+        }
+    }
+}
+
+#[cfg(feature = "experimental-striped-counter")]
+impl BindableSeries {
+    fn bind(
+        &self,
+        attrs: &[(&str, &str)],
+        storage: super::RowStorage,
+    ) -> Result<super::BoundCounter, super::BindError> {
+        self.directory.bind(
             attrs,
-            exemplar,
-            |total| *total = total.saturating_add(clamped),
-            || clamped,
-        );
+            storage,
+            self.meta.max_cardinality,
+            &self.meta.name,
+            self.meta.capture_exemplars,
+        )
     }
 }
 

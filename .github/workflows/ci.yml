@@ -79,6 +79,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --locked --workspace
       - run: cargo test --locked -p rolly-tokio --no-default-features --lib
+      - run: cargo test --locked -p rolly --features experimental-striped-counter
 
   # Wire-compatibility: rolly encodes, prost/opentelemetry-proto decodes
   wire-compat:

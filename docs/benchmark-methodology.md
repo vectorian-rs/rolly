@@ -11,6 +11,7 @@ Run commands below from the workspace root.
 | `rolly/benches/proto_encoding.rs`, `otlp_encoding.rs`, `metrics_encoding.rs` | Core wire encoding |
 | `rolly/benches/comparison_otel.rs` | Metrics recording compared with the OpenTelemetry SDK test dependency |
 | `rolly/benches/allocation_scaling.rs` | Allocation behavior as workload size changes |
+| `rolly/benches/binding_paths.rs`, `binding_heap.rs` | [Bound counter storage, selective striping, cell layout and timer bias](benchmarks/binding-paths.md) |
 | `rolly-tracing/benches/scaling.rs` | [Spool, resource and span scaling: elapsed time and allocations](benchmarks/quadratic-followups.md) |
 | `rolly-tokio/benches/hot_path.rs` | Tracing/export submission overhead |
 | `rolly-tokio/benches/exporter_throughput.rs` | Test-channel submission and in-memory batch concatenation (not HTTP throughput) |
@@ -19,6 +20,8 @@ Run commands below from the workspace root.
 | `rolly-tokio/benches/production_path.rs` | Application-thread cost and delivered bytes on loopback; `full_global` does not export metric snapshots or write JSON stderr |
 | `rolly-tokio/benches/realistic_scenario.rs` | Mixed application operations, attribute dimensions, and sustained load |
 | `rolly-tokio/benches/generate_flamecharts.rs` | Profiling and comparison-image generation (macOS `sample`) |
+
+Earlier striped-counter [loopback HTTP](benchmarks/striped-http.md) and [lookup/retry controls](benchmarks/counter-factors.md) are historical; their reports pin worktrees for reproducing the measurements without keeping diagnostic code in the library.
 
 The `_bench` feature exposes internals for measurement. It is not a supported application API.
 

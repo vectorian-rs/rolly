@@ -16,9 +16,11 @@ workspace = true
 
 [features]
 default = []
+experimental-striped-counter = ["dep:arc-swap"]
 _bench = ["dep:blake3"]   # expose internals for benchmarks; not part of public API
 
 [dependencies]
+arc-swap = { version = "1.9", optional = true }
 blake3 = { version = "1", optional = true }
 crc32c = "0.6.9"
 rand = "0.9"
@@ -58,6 +60,16 @@ required-features = ["_bench"]
 name = "metrics_encoding"
 harness = false
 required-features = ["_bench"]
+
+[[bench]]
+name = "binding_paths"
+harness = false
+required-features = ["experimental-striped-counter", "_bench"]
+
+[[bench]]
+name = "binding_heap"
+harness = false
+required-features = ["experimental-striped-counter"]
 
 [[bench]]
 name = "mutex_contention"
