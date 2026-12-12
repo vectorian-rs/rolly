@@ -7,6 +7,8 @@ mod registry;
 pub(crate) mod snapshot;
 #[cfg(feature = "experimental-striped-counter")]
 mod striped;
+#[cfg(all(feature = "_bench", feature = "experimental-striped-counter"))]
+pub(crate) use striped::{WarmRow, STRIPES};
 
 use std::sync::{Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 

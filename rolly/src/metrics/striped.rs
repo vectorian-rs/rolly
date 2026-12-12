@@ -11,7 +11,20 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 
+// Only the diagnostic builds vary this constant. Keep the actual add path,
+// memory layout and stripe assignment code identical apart from cell count.
+#[cfg(not(feature = "_bench"))]
 const STRIPES: usize = 8;
+#[cfg(feature = "_bench")]
+pub(crate) const STRIPES: usize = match option_env!("ROLLY_BENCH_COUNTER_CELLS") {
+    None => 8,
+    Some(s) => match s.as_bytes() {
+        b"1" => 1,
+        b"8" => 8,
+        b"16" => 16,
+        _ => panic!("expected 1, 8 or 16 benchmark cells"),
+    },
+};
 const BUCKETS: usize = 32;
 static NEXT_WRITER: AtomicUsize = AtomicUsize::new(0);
 thread_local! { static STRIPE: usize = NEXT_WRITER.fetch_add(1, Relaxed) % STRIPES; }
@@ -50,6 +63,11 @@ impl Row {
 }
 
 type Bucket = HashMap<u64, Vec<Arc<Row>>, IdentityBuildHasher>;
+
+#[cfg(feature = "_bench")]
+mod probe;
+#[cfg(feature = "_bench")]
+pub(crate) use probe::WarmRow;
 
 fn find<'a>(bucket: &'a Bucket, key: u64, attrs: &[(&str, &str)]) -> Option<&'a Row> {
     bucket

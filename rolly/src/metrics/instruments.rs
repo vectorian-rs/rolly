@@ -209,6 +209,11 @@ impl Counter {
         }
     }
 
+    #[cfg(all(feature = "_bench", feature = "experimental-striped-counter"))]
+    pub(crate) fn warm_row(&self, attrs: &[(&str, &str)]) -> super::WarmRow {
+        super::WarmRow::new(self.striped.as_ref().unwrap().clone(), attrs)
+    }
+
     pub(super) fn is_striped(&self) -> bool {
         #[cfg(feature = "experimental-striped-counter")]
         {
