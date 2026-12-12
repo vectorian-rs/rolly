@@ -1,0 +1,5 @@
+series,mode,retained_heap_bytes
+1,mutex,908
+1,stripes,3900
+256,mutex,78792
+256,stripes,386672
