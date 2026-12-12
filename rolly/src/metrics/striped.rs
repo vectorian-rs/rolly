@@ -29,38 +29,9 @@ const BUCKETS: usize = 32;
 static NEXT_WRITER: AtomicUsize = AtomicUsize::new(0);
 thread_local! { static STRIPE: usize = NEXT_WRITER.fetch_add(1, Relaxed) % STRIPES; }
 
-#[derive(Default)]
-#[repr(align(128))]
-struct Cell(AtomicI64);
-struct Row {
-    attrs: Attrs,
-    cells: [Cell; STRIPES],
-    exemplar: Mutex<Option<Exemplar>>,
-}
-impl Row {
-    fn add(&self, n: i64, exemplar: Option<Exemplar>) {
-        // A sampled delta and its exemplar must be published together w.r.t.
-        // collection. Unsampled updates never take the exemplar mutex.
-        let pending = exemplar.as_ref().map(|_| lock(&self.exemplar));
-        STRIPE.with(|&i| {
-            self.cells[i]
-                .0
-                .update(Relaxed, Relaxed, |v| v.saturating_add(n))
-        });
-        if let Some(mut guard) = pending {
-            *guard = exemplar;
-        }
-    }
-
-    fn point(&self) -> CounterDataPoint {
-        let mut exemplar = lock(&self.exemplar);
-        let sum = self
-            .cells
-            .iter()
-            .fold(0_i64, |sum, c| sum.saturating_add(c.0.load(Relaxed)));
-        (self.attrs.clone(), sum, exemplar.take())
-    }
-}
+mod row;
+use row::Row;
+pub use row::{BindError, BoundCounter, RowStorage};
 
 type Bucket = HashMap<u64, Vec<Arc<Row>>, IdentityBuildHasher>;
 
@@ -69,12 +40,11 @@ mod probe;
 #[cfg(feature = "_bench")]
 pub(crate) use probe::WarmRow;
 
-fn find<'a>(bucket: &'a Bucket, key: u64, attrs: &[(&str, &str)]) -> Option<&'a Row> {
+fn find<'a>(bucket: &'a Bucket, key: u64, attrs: &[(&str, &str)]) -> Option<&'a Arc<Row>> {
     bucket
         .get(&key)?
         .iter()
         .find(|row| attrs_match(&row.attrs, attrs))
-        .map(Arc::as_ref)
 }
 
 #[derive(Default)]
@@ -83,12 +53,44 @@ struct Admission {
     warned: bool,
 }
 
-#[derive(Default)]
 pub(super) struct Striped {
+    storage: RowStorage,
     buckets: [ArcSwap<Bucket>; BUCKETS],
     admission: Mutex<Admission>,
 }
 impl Striped {
+    pub(super) fn new(storage: RowStorage) -> Self {
+        Self {
+            storage,
+            buckets: Default::default(),
+            admission: Default::default(),
+        }
+    }
+    pub(super) fn default_storage(&self) -> RowStorage {
+        self.storage
+    }
+
+    pub(super) fn bind(
+        &self,
+        attrs: &[(&str, &str)],
+        storage: RowStorage,
+        limit: usize,
+        name: &str,
+        capture: bool,
+    ) -> Result<BoundCounter, BindError> {
+        let mut stack = [("", ""); STACK_ATTRS];
+        let attrs = unique_attrs(attrs, &mut stack);
+        let key = attrs_hash_unordered(&attrs);
+        let slot = &self.buckets[key as usize % BUCKETS];
+        let row = {
+            let view = slot.load();
+            find(&view, key, &attrs).cloned()
+        }
+        .or_else(|| self.admit(key, &attrs, storage, (limit, name), None))
+        .ok_or(BindError::CardinalityLimit)?;
+        Ok(BoundCounter::new(row, capture))
+    }
+
     pub(super) fn add(
         &self,
         attrs: &[(&str, &str)],
@@ -108,29 +110,48 @@ impl Striped {
                 return;
             }
         }
+        self.admit(
+            key,
+            &attrs,
+            self.storage,
+            (limit, name),
+            Some((n, exemplar)),
+        );
+    }
+
+    fn admit(
+        &self,
+        key: u64,
+        attrs: &[(&str, &str)],
+        storage: RowStorage,
+        (limit, name): (usize, &str),
+        first: Option<(i64, Option<Exemplar>)>,
+    ) -> Option<Arc<Row>> {
+        let slot = &self.buckets[key as usize % BUCKETS];
         let mut admission = lock(&self.admission);
         let view = slot.load();
-        if let Some(row) = find(&view, key, &attrs) {
-            row.add(n, exemplar);
-            return;
+        if let Some(row) = find(&view, key, attrs) {
+            if let Some((n, exemplar)) = first {
+                row.add(n, exemplar);
+            }
+            return Some(row.clone());
         }
         if admission.count >= limit {
             if !admission.warned {
                 admission.warned = true;
                 eprintln!("rolly: metric {name:?}: cardinality limit {limit} reached; dropping new attribute sets");
             }
-            return;
+            return None;
         }
-        let row = Arc::new(Row {
-            attrs: owned_attrs(&attrs),
-            cells: Default::default(),
-            exemplar: Mutex::default(),
-        });
-        row.add(n, exemplar);
+        let row = Arc::new(Row::new(owned_attrs(attrs), storage));
+        if let Some((n, exemplar)) = first {
+            row.add(n, exemplar);
+        }
         let mut next = Bucket::clone(&view);
-        next.entry(key).or_default().push(row);
+        next.entry(key).or_default().push(row.clone());
         slot.store(Arc::new(next));
         admission.count += 1;
+        Some(row)
     }
 
     pub(super) fn snapshot(&self) -> Option<Vec<CounterDataPoint>> {

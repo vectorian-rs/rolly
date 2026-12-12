@@ -44,7 +44,7 @@ impl WarmRow {
     pub fn counted_bound(&self, n: i64) -> (usize, u64) {
         STRIPE.with(|&i| {
             let mut attempts = 0;
-            self.row.cells[i].0.update(Relaxed, Relaxed, |v| {
+            self.row.cells()[i].0.update(Relaxed, Relaxed, |v| {
                 attempts += 1;
                 v.saturating_add(n)
             });

@@ -7,6 +7,16 @@ mod registry;
 pub(crate) mod snapshot;
 #[cfg(feature = "experimental-striped-counter")]
 mod striped;
+#[cfg(feature = "experimental-striped-counter")]
+pub use striped::{BindError, BoundCounter, RowStorage};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CounterMode {
+    Ordinary,
+    #[cfg(feature = "experimental-striped-counter")]
+    Rows(RowStorage),
+}
+
 #[cfg(all(feature = "_bench", feature = "experimental-striped-counter"))]
 pub(crate) use striped::{WarmRow, STRIPES};
 

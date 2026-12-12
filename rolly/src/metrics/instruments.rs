@@ -201,11 +201,16 @@ impl std::fmt::Debug for Counter {
 }
 
 impl Counter {
-    pub(super) fn new(meta: InstrumentMeta, _striped: bool) -> Self {
+    pub(super) fn new(meta: InstrumentMeta, _mode: super::CounterMode) -> Self {
         Self {
             inner: Arc::new(Series::new(meta)),
             #[cfg(feature = "experimental-striped-counter")]
-            striped: _striped.then(|| Arc::new(super::striped::Striped::default())),
+            striped: match _mode {
+                super::CounterMode::Ordinary => None,
+                super::CounterMode::Rows(storage) => {
+                    Some(Arc::new(super::striped::Striped::new(storage)))
+                }
+            },
         }
     }
 
@@ -214,15 +219,45 @@ impl Counter {
         super::WarmRow::new(self.striped.as_ref().unwrap().clone(), attrs)
     }
 
-    pub(super) fn is_striped(&self) -> bool {
+    pub(super) fn mode(&self) -> super::CounterMode {
         #[cfg(feature = "experimental-striped-counter")]
-        {
-            self.striped.is_some()
+        if let Some(s) = &self.striped {
+            return super::CounterMode::Rows(s.default_storage());
         }
-        #[cfg(not(feature = "experimental-striped-counter"))]
-        {
-            false
-        }
+        super::CounterMode::Ordinary
+    }
+
+    /// Resolve labels once using the instrument's default row storage. A new
+    /// binding admits a cumulative point at zero and consumes one series slot.
+    #[cfg(feature = "experimental-striped-counter")]
+    pub fn bind(&self, attrs: &[(&str, &str)]) -> Result<super::BoundCounter, super::BindError> {
+        let s = self
+            .striped
+            .as_ref()
+            .ok_or(super::BindError::OrdinaryCounter)?;
+        self.bind_with_storage(attrs, s.default_storage())
+    }
+
+    /// Choose storage for a specific new series. Existing series keep their
+    /// storage and total; inspect the returned handle's storage if it matters.
+    #[cfg(feature = "experimental-striped-counter")]
+    pub fn bind_with_storage(
+        &self,
+        attrs: &[(&str, &str)],
+        storage: super::RowStorage,
+    ) -> Result<super::BoundCounter, super::BindError> {
+        let s = self
+            .striped
+            .as_ref()
+            .ok_or(super::BindError::OrdinaryCounter)?;
+        let meta = self.meta();
+        s.bind(
+            attrs,
+            storage,
+            meta.max_cardinality,
+            &meta.name,
+            meta.capture_exemplars,
+        )
     }
 
     pub(super) fn meta(&self) -> &InstrumentMeta {

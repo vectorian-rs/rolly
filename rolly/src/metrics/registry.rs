@@ -5,7 +5,7 @@ use std::sync::{OnceLock, RwLock};
 
 use super::instruments::InstrumentMeta;
 use super::snapshot::MetricSnapshot;
-use super::{read_lock, write_lock, Counter, Gauge, Histogram, InstrumentOptions};
+use super::{read_lock, write_lock, Counter, CounterMode, Gauge, Histogram, InstrumentOptions};
 
 const DEFAULT_MAX_CARDINALITY: usize = 2000;
 
@@ -158,11 +158,11 @@ impl MetricsRegistry {
         description: &str,
         options: InstrumentOptions<'_>,
     ) -> Counter {
-        self.register_counter(name, description, options, false)
+        self.register_counter(name, description, options, CounterMode::Ordinary)
     }
 
     /// Experimental counter for many threads recording the same series.
-    /// Each label set on this instrument reserves eight padded value cells.
+    /// New series reserve eight padded cells unless explicitly bound otherwise.
     /// Collection sums them into one cumulative point. The first registration
     /// of the name wins, including the choice of counter storage.
     #[cfg(feature = "experimental-striped-counter")]
@@ -172,7 +172,20 @@ impl MetricsRegistry {
         description: &str,
         options: InstrumentOptions<'_>,
     ) -> Counter {
-        self.register_counter(name, description, options, true)
+        self.bindable_counter(name, description, options, super::RowStorage::Striped)
+    }
+
+    /// Opt in to stable series handles. The storage policy applies to newly
+    /// admitted label sets, including dynamic adds. First registration wins.
+    #[cfg(feature = "experimental-striped-counter")]
+    pub fn bindable_counter(
+        &self,
+        name: &str,
+        description: &str,
+        options: InstrumentOptions<'_>,
+        storage: super::RowStorage,
+    ) -> Counter {
+        self.register_counter(name, description, options, CounterMode::Rows(storage))
     }
 
     fn register_counter(
@@ -180,7 +193,7 @@ impl MetricsRegistry {
         name: &str,
         description: &str,
         options: InstrumentOptions<'_>,
-        striped: bool,
+        mode: CounterMode,
     ) -> Counter {
         let unit = options.unit;
         let max_cardinality = options
@@ -193,12 +206,12 @@ impl MetricsRegistry {
             |c| {
                 c.meta()
                     .mismatch(description, unit, max_cardinality)
-                    .or_else(|| (c.is_striped() != striped).then_some("counter storage"))
+                    .or_else(|| (c.mode() != mode).then_some("counter storage"))
             },
             || {
                 Counter::new(
                     self.instrument_meta(name, description, unit, max_cardinality),
-                    striped,
+                    mode,
                 )
             },
         )
