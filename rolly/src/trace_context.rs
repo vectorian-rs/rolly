@@ -118,7 +118,7 @@ fn hex<const N: usize>(bytes: &[u8]) -> Option<[u8; N]> {
         }
     }
     let mut result = [0; N];
-    for (out, pair) in result.iter_mut().zip(bytes.chunks_exact(2)) {
+    for (out, pair) in result.iter_mut().zip(bytes.as_chunks::<2>().0) {
         *out = digit(pair[0])? << 4 | digit(pair[1])?;
     }
     Some(result)
