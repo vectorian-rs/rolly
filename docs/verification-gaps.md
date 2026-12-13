@@ -14,6 +14,17 @@ On `631c4e8`, Rust 1.99.1 (`58cf8f9c3`), Darwin arm64, the optimized `_bench` ru
 
 The integrated release candidate instead records **zero allocations and zero bytes** for all nine warmed cases with the original unsorted inputs. First insertions still allocate; the small-attribute fast path is bounded to 16 attributes. SVG output is opt-in (`ROLLY_BENCH_SVG=/absolute/path/to/output.svg`), so the check runs independently of Cargo’s working directory and preserves the historical chart.
 
+## Release packages
+
+Package only the three shipping crates. Workspace-wide packaging includes unpublished examples with path-only dependencies; `--no-verify` does not fix that.
+
+```sh
+cargo package --locked -p rolly -p rolly-tracing -p rolly-tokio
+shasum -a 256 target/package/rolly*-[0-9]*.crate
+```
+
+Record the commit, toolchain and hashes. Extract those exact archives into a clean directory outside the workspace. In fresh consumer manifests use the extracted directories as path dependencies and patch crates.io's `rolly` and `rolly-tracing` to those same paths. Verify the resolved versions and sources with `cargo tree`. Run a core metrics encode, a composed subscriber, Tokio setup/shutdown, and a transport-only consumer without the default tracing feature. Repeat if archive contents change. This tests the packages, not publication or registry availability.
+
 ## Staging outage and rolling restart — open release gate (#65)
 
 Run on the actual staging volume using the candidate artifact, production-like limits and the deployment's termination grace period. Agree the traffic mix, outage duration, latency/RSS budgets and acceptable loss with the service owner before starting. Record the commit/image, storage class and mount, replica count, traffic rate, disk/queue limits and grace period. Use a unique request marker and spool directory per replica; never share a live spool between writers.

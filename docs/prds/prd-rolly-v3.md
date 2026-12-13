@@ -6,12 +6,13 @@
 
 ## Supported scope
 
-rolly is lightweight Rust observability built on `tracing`, with hand-written OTLP protobuf over HTTP. The workspace ships two crates at a shared version:
+rolly is lightweight Rust observability built on `tracing`, with hand-written OTLP protobuf over HTTP. The workspace ships three crates at a shared version:
 
 | Crate | Responsibility |
 |-------|----------------|
-| `rolly` | Synchronous, runtime-agnostic core: protobuf encoding, tracing layer, metrics registry, trace IDs, USE collection, and the disk segment store. No async runtime or HTTP-client dependency. |
-| `rolly-tokio` | Tokio HTTP exporter, batching and delivery policy, periodic metrics, opt-in disk replay, initialization helpers, and lifecycle guards. Re-exports the core API. |
+| `rolly` | Synchronous, runtime-agnostic core: protobuf encoding, acknowledgment decoding, metrics registry, trace IDs, USE collection, and the disk segment store. No async runtime, logging, tracing or HTTP-client dependency. |
+| `rolly-tracing` | Subscriber layer for spans, events, correlated logs and metric exemplar context. |
+| `rolly-tokio` | Tokio HTTP exporter, batching and delivery policy, periodic metrics, opt-in disk replay, initialization helpers, and lifecycle guards. Re-exports application-facing core APIs and, by default, the tracing layer. |
 
 `rolly-monoio` is no longer in the repository; its 0.16 source remains at the `v0.16.0` tag. It is outside workspace builds, tests, dependency checks, and releases. Its existing crates.io publication remains available. Restoring it requires separate implementation and CI work; it does not block 1.0.
 
@@ -21,7 +22,7 @@ Runtime independence is a core boundary, not a promise to ship multiple runtime 
 
 ```text
 Application owns tracing subscriber and shutdown
-  ├─ rolly::build_layer() + application/framework layers
+  ├─ rolly_tracing::build_layer() + application/framework layers
   │    └─ Arc<dyn TelemetrySink>
   │         └─ rolly_tokio::TokioExporter → OTLP HTTP collector
   ├─ rolly::MetricsRegistry → collection/encoding → transport
@@ -30,13 +31,13 @@ Application owns tracing subscriber and shutdown
 
 The public `TelemetrySink` contract is synchronous and must not block producers. It provides signal submission, not a runtime or lifecycle API. `NullSink` supports core-only/no-runtime use. Custom transports can implement the trait without adding runtime dependencies to the core.
 
-Applications can use Tokio global-init helpers for convenience. Libraries and frameworks should expose/compose layers rather than install a global subscriber. `init_global_once` tolerates an already-installed subscriber by returning a no-op guard with a warning; it does not attach an OTLP layer to the existing subscriber.
+Applications can call `rolly_tokio::init(config).await` to probe endpoints, start export and install a global subscriber. An existing subscriber results in `InitError::SubscriberAlreadySet`, not a no-op guard. Libraries and frameworks should compose layers instead.
 
 Use explicit async `shutdown()` for deterministic draining of pending export attempts while the runtime is alive. Guard `Drop` is best effort, not an acknowledgment or durability guarantee.
 
 ## Metrics
 
-- Counters, gauges, and explicit-boundary histograms aggregate in a synchronous registry. Histogram upper bounds are inclusive.
+- Counters, gauges, and explicit-boundary histograms aggregate in a synchronous registry. Histogram upper bounds are inclusive. After a negative observation, that cumulative series omits its OTLP sum.
 - Units are instrument metadata. Values and bucket boundaries are not converted.
 - Cumulative start timestamps belong to the registry; restarting export does not reset them.
 - The global registry can capture exemplars from active sampled rolly spans. App-owned registries disable capture by default; `MetricsRegistry::with_exemplars()` opts in.
@@ -57,7 +58,7 @@ The [README](../../README.md#tokio-export-limits-and-delivery) is the detailed c
 
 `ExporterLimits::disk` enables a size- and age-bounded spool. Signals are tracked independently; unavailable endpoints are probed by replay, and stored batches are replayed oldest first. Replay adapts merged request sizes when necessary. Cumulative metrics snapshots are not spooled, and the standalone metrics exporter ignores `disk`.
 
-This is bounded outage buffering, not lossless delivery: retention evicts old data, writes are not fsynced, disk failures can disable the spool, and uncertain delivery/restarts can duplicate batches. Delivery is at-least-once at best. Use one directory per exporter process. Symlinks/reparse points are refused; Unix ownership and permissions are checked. See the [operating guide](../../README.md#tokio-disk-buffer-opt-in) for permissions, container setup, drop accounting, and recovery details.
+This is bounded outage buffering, not lossless delivery: retention evicts old data, writes are not fsynced, disk failures can disable the spool, and uncertain delivery/restarts can duplicate batches. Use one directory per exporter process. Symlinks/reparse points are refused; Unix ownership and permissions are checked. See the [operating guide](../../README.md#tokio-disk-buffer-opt-in) for permissions, container setup, drop accounting, and recovery details.
 
 ## Verification and dependencies
 
@@ -74,6 +75,7 @@ CI checks the workspace, formatting, Clippy, tests, wire compatibility, a collec
 1. Audit and stabilize the supported public API, defaults, errors, lifecycle, and delivery contract.
 2. Verify the final changes on supported platforms and the minimum Rust version, including overload, acknowledgment parsing, shutdown, spool recovery, and downstream Tokio integration.
 3. Finalize migration notes for breaking changes since 0.16 and keep examples aligned with the actual API.
-4. Set the shared version and exact internal dependency to 1.0.0, verify packages, publish `rolly` first and `rolly-tokio` second, then verify clean downstream consumption.
+4. Set the shared version and both exact internal pins to 1.0.0. [Verify the three archives and clean consumers](../verification-gaps.md#release-packages), then complete the [staging outage and rolling restart](../verification-gaps.md#staging-outage-and-rolling-restart--open-release-gate-65).
+5. After release approval, publish in order: `rolly` → `rolly-tracing` → `rolly-tokio`. Verify registry consumption before tagging.
 
 Do not publish the parked monoio crate in this release. Adding a blocking producer strategy, restoring monoio, adding gRPC, and restoring Tower middleware are not 1.0 requirements. Span links remain outside the current 1.0 scope. Internal source-layout work must preserve public import paths and stay separate from behavior changes.
