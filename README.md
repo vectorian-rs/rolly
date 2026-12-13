@@ -547,6 +547,9 @@ fn payment_headers(parent: Option<&str>, state: Option<&str>)
         })
     })
 }
+
+let incoming = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+let _outbound = payment_headers(Some(incoming), None);
 ```
 
 - Use `parent: None` even when middleware has already entered a span. Keep the closure to **one** span constructor: the first explicit root seen by the layer consumes the context. A local child inherits its local parent instead.
