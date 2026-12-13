@@ -303,6 +303,26 @@ latency.observe(0.042, &[("http.route", "/api/users")]);
 
 If no limit is set, the instrument uses the registry's default. Re-registering a name with different options keeps the original instrument and its settings.
 
+### Many writers updating one counter
+
+**Upgrading does not automatically make `counter.add(1, attrs)` faster.** Keep
+the ordinary counter unless profiling shows threads waiting to update the same
+counter. If many workers repeatedly record the same labels (for example,
+`route=/checkout`), enable `experimental-striped-counter` on `rolly` and
+[bind those labels once at startup](docs/benchmarks/binding-paths.md#how-to-use-the-opt-in).
+Each worker then calls `checkout.add(1)` on the cached handle: no label lookup
+on that path, and writers can update separate cells instead of waiting on one
+lock. Other routes need no handles. The exporter sums the cells and still emits
+**one cumulative point** for the checkout labels.
+
+**What got 21× faster?** Counter recording, not HTTP requests. On an M1 Max
+with eight writers, 256 routes, 80% of adds to one route and exemplars off, the
+ordinary and selectively striped paths on the **same build** recorded **8.9M
+and 190.0M adds/s**. The instrument used **4.2 KiB more heap**, and median
+collection plus encoding took **230.7 µs instead of 58.5 µs**. The separate
+loopback HTTP test showed no request speedup. See the [measurements and raw data](docs/benchmarks/binding-paths.md)
+before choosing this tradeoff for your service.
+
 ### Standalone metrics with Tokio
 
 Use an app-owned registry to export metrics without touching your tracing subscriber:

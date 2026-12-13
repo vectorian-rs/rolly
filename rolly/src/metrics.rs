@@ -5,6 +5,17 @@ mod exemplars;
 mod instruments;
 mod registry;
 pub(crate) mod snapshot;
+#[cfg(feature = "experimental-striped-counter")]
+mod striped;
+#[cfg(feature = "experimental-striped-counter")]
+pub use striped::{BindError, BoundCounter, RowStorage};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CounterMode {
+    Ordinary,
+    #[cfg(feature = "experimental-striped-counter")]
+    Rows(RowStorage),
+}
 
 use std::sync::{Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 

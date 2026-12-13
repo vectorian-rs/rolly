@@ -78,6 +78,20 @@ fn options_set_units_and_cardinality_for_all_instruments() {
 }
 
 #[test]
+fn registration_warnings_are_scoped_to_the_instrument() {
+    let registry = MetricsRegistry::new();
+    let a = registry.counter("a", "original");
+    let b = registry.counter("b", "original");
+    registry.counter("a", "conflict");
+    registry.counter("b", "original"); // matching metadata must not consume the warning
+    assert!(!a.meta().first_mismatch(), "a already reported a mismatch");
+    assert!(
+        b.meta().first_mismatch(),
+        "b's first mismatch must still be reportable"
+    );
+}
+
+#[test]
 fn empty_registry_collects_nothing() {
     let registry = MetricsRegistry::new();
     let _ = registry.counter("unused", "never incremented");

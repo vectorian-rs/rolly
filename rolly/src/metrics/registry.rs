@@ -5,7 +5,7 @@ use std::sync::{OnceLock, RwLock};
 
 use super::instruments::InstrumentMeta;
 use super::snapshot::MetricSnapshot;
-use super::{read_lock, write_lock, Counter, Gauge, Histogram, InstrumentOptions};
+use super::{read_lock, write_lock, Counter, CounterMode, Gauge, Histogram, InstrumentOptions};
 
 const DEFAULT_MAX_CARDINALITY: usize = 2000;
 
@@ -158,6 +158,41 @@ impl MetricsRegistry {
         description: &str,
         options: InstrumentOptions<'_>,
     ) -> Counter {
+        self.register_counter(name, description, options, CounterMode::Ordinary)
+    }
+
+    /// Opt in to stable series handles. The storage policy applies to newly
+    /// admitted label sets, including dynamic adds. First registration wins.
+    /// Bind known hot labels before any dynamic add to those labels: a later
+    /// request for different storage does not migrate a live point.
+    ///
+    /// ```
+    /// use rolly::{InstrumentOptions, MetricsRegistry, metrics::RowStorage};
+    /// let registry = MetricsRegistry::new();
+    /// let c = registry.bindable_counter("requests_total", "", InstrumentOptions::default(), RowStorage::Atomic);
+    /// let hot = c.bind_with_storage(&[("route", "/checkout")], RowStorage::Striped)?;
+    /// hot.add(1); // cache this handle instead of binding per request
+    /// c.add(1, &[("route", "/contact")]); // dynamic labels still work
+    /// # Ok::<(), rolly::metrics::BindError>(())
+    /// ```
+    #[cfg(feature = "experimental-striped-counter")]
+    pub fn bindable_counter(
+        &self,
+        name: &str,
+        description: &str,
+        options: InstrumentOptions<'_>,
+        storage: super::RowStorage,
+    ) -> Counter {
+        self.register_counter(name, description, options, CounterMode::Rows(storage))
+    }
+
+    fn register_counter(
+        &self,
+        name: &str,
+        description: &str,
+        options: InstrumentOptions<'_>,
+        mode: CounterMode,
+    ) -> Counter {
         let unit = options.unit;
         let max_cardinality = options
             .max_cardinality
@@ -166,8 +201,18 @@ impl MetricsRegistry {
             &self.counters,
             MetricKind::Counter,
             name,
-            |c| c.meta().mismatch(description, unit, max_cardinality),
-            || Counter::new(self.instrument_meta(name, description, unit, max_cardinality)),
+            |c| {
+                c.meta()
+                    .mismatch(description, unit, max_cardinality)
+                    .or_else(|| (c.mode() != mode).then_some("counter storage"))
+                    .filter(|_| c.meta().first_mismatch())
+            },
+            || {
+                Counter::new(
+                    self.instrument_meta(name, description, unit, max_cardinality),
+                    mode,
+                )
+            },
         )
     }
 
@@ -214,7 +259,11 @@ impl MetricsRegistry {
             &self.gauges,
             MetricKind::Gauge,
             name,
-            |g| g.meta().mismatch(description, unit, max_cardinality),
+            |g| {
+                g.meta()
+                    .mismatch(description, unit, max_cardinality)
+                    .filter(|_| g.meta().first_mismatch())
+            },
             || Gauge::new(self.instrument_meta(name, description, unit, max_cardinality)),
         )
     }
@@ -282,6 +331,7 @@ impl MetricsRegistry {
                         (!h.matches_boundaries(&normalize_boundaries(boundaries)))
                             .then_some("boundaries")
                     })
+                    .filter(|_| h.meta().first_mismatch())
             },
             || {
                 Histogram::new(
@@ -306,27 +356,24 @@ impl MetricsRegistry {
         mismatch: impl FnOnce(&I) -> Option<&'static str>,
         create: impl FnOnce() -> I,
     ) -> I {
-        if let Some(existing) = read_lock(instruments).get(name) {
-            if let Some(what) = mismatch(existing) {
-                // Lookups are frequent; report the first mismatch only.
-                static WARNED: std::sync::atomic::AtomicBool =
-                    std::sync::atomic::AtomicBool::new(false);
-                if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
-                    eprintln!(
-                        "rolly: metric {name:?}: {} re-registered with different {what}; \
-                         using the original (further mismatches are not reported)",
-                        kind.as_str()
-                    );
-                }
+        let existing = |instrument: &I| {
+            if let Some(what) = mismatch(instrument) {
+                eprintln!(
+                    "rolly: metric {name:?}: {} re-registered with different {what}; \
+                     using the original (further mismatches for this instrument are not reported)",
+                    kind.as_str()
+                );
             }
-            return existing.clone();
+            instrument.clone()
+        };
+        if let Some(instrument) = read_lock(instruments).get(name) {
+            return existing(instrument);
         }
-        // Slow path: write lock
         self.warn_cross_type_conflict(name, kind);
-        write_lock(instruments)
-            .entry(name.to_string())
-            .or_insert_with(create)
-            .clone()
+        match write_lock(instruments).entry(name.to_string()) {
+            std::collections::hash_map::Entry::Occupied(e) => existing(e.get()),
+            std::collections::hash_map::Entry::Vacant(e) => e.insert(create()).clone(),
+        }
     }
 
     fn instrument_meta(
