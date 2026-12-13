@@ -29,6 +29,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `production_path` benchmark: one instrumented request through `build_layer`, the Tokio exporter and HTTP to a local collector, with no rolly, metrics only, 1% sampled tracing and full tracing.
 
 ### Changed
+- The default-off binding API is [experimental](docs/migration-1.0.md#stability); `RowStorage` and `BindError` are non-exhaustive. Ordinary counter defaults are unchanged.
 - Recording span fields can safely update exemplar-enabled metrics, including with JSON stderr enabled. Statically unused OTLP events no longer evaluate fields unless another layer wants them.
 - `init` retains an existing `log` logger and returns a guard after installing a subscriber. `InitError::SubscriberAlreadySet` now holds `tracing::subscriber::SetGlobalDefaultError`.
 - Empty OTLP string and byte values retain their oneof type, including empty metric point labels. `ExporterConfig` debug output hides endpoint URLs as well as header values.
@@ -43,7 +44,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - String values longer than 32 KiB are now cut; raise `max_attribute_value_bytes` to keep longer ones.
 - Failed exports and replays are warned about at once, then at most once a minute per endpoint, with `not_reported` counting the failures between; failures still held back when the endpoint recovers are counted in its recovery event (`failures_not_reported`), or in one warning at shutdown. Before, an outage without a disk spool printed one warning per batch. All exporter diagnostics, including the oversized-snapshot warning, are now emitted by the worker.
 - **Breaking:** The `tracing` layer moved from `rolly` to `rolly-tracing`. `rolly` no longer depends on `tracing` or `tracing-subscriber`. Use `rolly_tracing::{build_layer, LayerConfig}`; `rolly-tokio` still re-exports them, so `rolly_tokio::build_layer` is unchanged.
-- **Breaking:** Metric registry warnings (an instrument registered as another type, options that differ from the first registration, a cardinality limit reached) go to stderr instead of being emitted as `tracing::warn!` events. A differing-options warning is printed once per process.
+- **Breaking:** Metric registry warnings (an instrument registered as another type, options that differ from the first registration, a cardinality limit reached) go to stderr instead of being emitted as `tracing::warn!` events. A differing-options warning is printed once per instrument.
 - **Breaking:** OTLP log records now default to `INFO`; set `otlp_log_level = LogLevel::Trace` to include application `DEBUG` and `TRACE` records again, or `LogLevel::Off` to disable log records. This does not change trace sampling, span events or stderr filtering.
 - **Breaking:** `init_global_once` and `try_init_global` are removed; use `init(config).await`. It returns an error instead of panicking, including when a global subscriber is already set.
 - **Breaking:** `TokioExporter::start`, `TokioExporter::start_with_limits` and `start_metrics` are `async` and check their endpoints the same way before starting. A collector that is down at startup is now an error.
@@ -69,6 +70,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Breaking:** `MetricsRegistry::collect` and raw snapshot types are internal. Custom OTLP exporters can use `collect_and_encode_registry`; benchmarks can use `rolly::bench::collect_metrics` with `_bench`. There is no public API for reading individual metric values; tests that need them can decode the encoded request. Tokio's `ExportMessage` is now exposed only through `rolly_tokio::bench` with `_bench`.
 
 ### Fixed
+- `Spool::consume` ignores stale and foreign acknowledgments, including after reopening an empty directory. No disk format change.
+- Cumulative OTLP histograms omit the optional sum once a series observes a negative value. Counts, buckets and extrema are unchanged.
+- The blocking CLI example reports warnings, partial rejections and unconfirmed responses without replaying HTTP 200 batches. A failed upload no longer ends `--loop` early.
 - Tokio exporter diagnostics now use structured, redacted `tracing` events under `rolly_tokio::diagnostics` instead of writing directly to stderr. The application subscriber controls the output; Rolly never sends these events through its own OTLP exporter.
 - Prevent HTTP transport diagnostics from feeding back into export. Suppress tracing while polling exporter HTTP work and exclude known transport targets from OTLP at every level, including bridged `log` records from detached HTTP tasks.
 - Trace ID and span ID generation returns `Option`; if randomness is unavailable, the tracing layer skips the affected spans rather than panicking. Random IDs now come from a per-thread generator seeded once from the operating system instead of a system call per trace ID. A process that forks after creating spans, without `exec`, produces the same IDs in parent and child on the forking thread.

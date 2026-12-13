@@ -1,4 +1,11 @@
 //! Metric instruments and registry.
+//!
+//! For fixed attributes, supply unique keys in ascending order to skip copying
+//! and sorting on each recording. Other orders work; duplicate keys keep the
+//! last value. First admission can still allocate.
+//!
+//! The default-off `experimental-striped-counter` feature and APIs available
+//! only with it may change in a minor release. Ordinary counters remain stable.
 
 mod attributes;
 mod exemplars;

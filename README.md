@@ -2,7 +2,15 @@
 
 Lightweight Rust observability. Hand-rolled OTLP protobuf over HTTP, with spans and events captured from [tracing](https://docs.rs/tracing).
 
-The core's normal dependency graph contains no `opentelemetry`, `tonic`, `prost`, logging library, or tracing library.
+## When to choose Rolly
+
+Choose Rolly if you want to send OTLP/HTTP Protobuf to an existing Collector and control how much work happens in your application:
+
+- **Metrics without a runtime.** Aggregate and encode with `rolly` alone. Its normal dependencies include no `opentelemetry`, `tonic`, `prost`, logging or tracing library. Add `rolly-tracing` for spans and logs or `rolly-tokio` for managed HTTP delivery.
+- **Bounded export during outages.** Set [queue, request and shutdown limits](#tokio-export-limits-and-delivery), watch drops, and optionally [buffer on disk](#tokio-disk-buffer-opt-in). Application threads never wait for the Tokio exporter to send HTTP. This trades possible loss for bounded buffering.
+- **Lower recording cost for repeated labels.** [Ordering fixed keys](#fixed-metric-attributes) took about 25–40% less time per counter add in two tested cases. For severe contention, [binding one hot series](#many-writers-updating-one-counter) raised recording throughput about 21× in an eight-writer test, at higher collection cost.
+
+These are comparisons between **Rolly configurations**, not application speedups. The [SDK comparison](docs/benchmarks/fixed-attributes.md) goes both ways. Profile your service before switching.
 
 **Switching from the SDK?** Rolly supports local span parenting and accepts an explicit trace ID. It does not accept a remote parent span ID or expose the generated span ID for injecting an outbound W3C `traceparent`. Matching trace IDs across services is not remote parent/child propagation. If your service needs that, Rolly 1.0 is not a drop-in replacement.
 
@@ -271,7 +279,9 @@ Counter, Gauge, and Histogram with client-side aggregation:
 use rolly::{counter, gauge, histogram};
 
 let req = counter("http.server.requests", "Total HTTP requests");
-req.add(1, &[("method", "GET"), ("status", "200")]);
+// Fixed keys in ascending order; the values can vary per request.
+let attrs = &[("method", "GET"), ("route", "/api/users"), ("status", "200")];
+req.add(1, attrs);
 
 let mem = gauge("process.memory.usage", "Memory usage in bytes");
 mem.set(1_048_576.0, &[("unit", "bytes")]);
@@ -281,8 +291,10 @@ let latency = histogram(
     "Request latency in seconds",
     &[0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0],
 );
-latency.observe(0.042, &[("method", "GET"), ("route", "/api/users")]);
+latency.observe(0.042, attrs);
 ```
+
+Histograms report counts, buckets and extrema even when the sum is unavailable. A negative observation suppresses the optional OTLP sum for that cumulative series, including later snapshots.
 
 Attribute order does not matter for unique keys. If a key occurs more than once in a metric observation, its last value is used before series lookup and export. Instruments in the global registry can capture an **exemplar** with `trace_id` + `span_id` from an active sampled rolly span.
 
@@ -303,7 +315,15 @@ latency.observe(0.042, &[("http.route", "/api/users")]);
 
 If no limit is set, the instrument uses the registry's default. Re-registering a name with different options keeps the original instrument and its settings.
 
+### Fixed metric attributes
+
+Write fixed keys once in **strictly ascending order** (e.g. `method, route, status` above). Counters, gauges and histograms can use that slice directly instead of copying and sorting it. Values need not be sorted. Avoid sorting on every request or reordering duplicates: the last value for a key wins. Keep route templates bounded; never use individual request IDs as metric labels.
+
+On one warmed counter with one writer, ordering five keys reduced recording time from **122 to 92 ns/add**; ordering sixteen reduced it from **505 to 302 ns/add**. No feature or new API is needed. See [measurements, controls and raw pairs](docs/benchmarks/fixed-attributes.md).
+
 ### Many writers updating one counter
+
+The default-off feature and binding APIs are [experimental](docs/migration-1.0.md#stability): they may change in a minor release.
 
 **Upgrading does not automatically make `counter.add(1, attrs)` faster.** Keep
 the ordinary counter unless profiling shows threads waiting to update the same

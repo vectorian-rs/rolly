@@ -9,7 +9,7 @@ Run commands below from the workspace root.
 | Location | Measures |
 |----------|----------|
 | `rolly/benches/proto_encoding.rs`, `otlp_encoding.rs`, `metrics_encoding.rs` | Core wire encoding |
-| `rolly/benches/comparison_otel.rs` | Metrics recording compared with the OpenTelemetry SDK test dependency |
+| `rolly/benches/comparison_otel.rs` | [Fixed key order and SDK comparison](benchmarks/fixed-attributes.md), plus other recording cases |
 | `rolly/benches/counter_storage_options.rs` | [Bound counter storage under contention](benchmarks/counter-storage-options.md): mutex vs shared atomic vs per-writer slots, not end-to-end recording |
 | `rolly/benches/counter_distribution.rs`, `counter_distribution_heap.rs` | [Hot vs mixed vs uniform requests](benchmarks/counter-distribution.md): real counter, label-hash sharding and writer stripes, with periodic collection and encoding |
 | `rolly/benches/allocation_scaling.rs` | Allocation behavior as workload size changes |

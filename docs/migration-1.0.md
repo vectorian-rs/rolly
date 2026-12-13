@@ -41,8 +41,9 @@ An explicit `trace_id` correlates local spans; it neither imports a remote paren
 
 - Inside Tokio, call `guard.shutdown().await` before stopping the runtime. `Drop` only schedules a best-effort drain. `ExporterLimits::shutdown_timeout` sets the whole drain budget (5 seconds by default); `export_timeout` is per upload. An acknowledged shutdown does not guarantee delivery.
 - Replace `ExporterConfig::channel_capacity` with `ExporterLimits::max_buffered_bytes`; it bounds queued and in-flight payloads, not the number of messages. Configure disk via `SpoolConfig::new(dir)`.
-- Replace numeric spool signal IDs with `rolly::spool::Signal`.
+- Replace numeric spool signal IDs with `rolly::spool::Signal`. Consume a chunk only on the open spool that read it. After reopening, read again; old acknowledgments are ignored.
 - Remove `MetricsExportConfig::start_time`; the registry supplies the start time. Global metrics default to 60 seconds; set `metrics_flush_interval` if you need the former 10-second cadence. App-owned registries opt into exemplars with `MetricsRegistry::with_exemplars()`.
+- Histogram queries must tolerate an absent sum after a negative observation. Counts, buckets, minimum and maximum remain available.
 - Use `collect_and_encode_registry` for custom OTLP metrics exporters; raw snapshots and test messages are not stable APIs. Set units and cardinality together with `InstrumentOptions`.
 - Trace sampling no longer suppresses OTLP log records. The default OTLP log level is now `INFO`; set `config.otlp_log_level = rolly_tokio::LogLevel::Trace` to include application `DEBUG` and `TRACE` again. This setting does not affect traces, span events or stderr.
 - Tokio exporter diagnostics now use your tracing subscriber under `rolly_tokio::diagnostics`, instead of always writing to stderr. Enable that target in your subscriber (or use Rolly’s built-in stderr output). Rolly does not send its own diagnostics through OTLP.
@@ -52,4 +53,8 @@ An explicit `trace_id` correlates local spans; it neither imports a remote paren
 - Rename queries for `deployment.environment` to `deployment.environment.name`. Add the old key as a separate resource attribute if dashboards still need it. The canonical custom key overrides the typed field.
 - To inspect the HTTP client error, use the standard error source chain. The public error no longer exposes a reqwest type.
 
-The public APIs of the core, tracing and Tokio crates follow SemVer. Exceptions: `_bench`, `rolly::__private`, and the default-off `experimental-striped-counter` feature and its feature-only APIs. Binding methods, `BoundCounter`, `RowStorage` and `BindError` may change in a minor release. Ordinary counters remain stable even when the feature is enabled. Match both experimental enums with a wildcard arm. Production deployments should test their Collector, credentials, spool settings and termination grace period before rolling out.
+## Stability
+
+The public APIs of the core, tracing and Tokio crates follow SemVer. Exceptions: `_bench`, `rolly::__private`, and the default-off `experimental-striped-counter` feature and its feature-only APIs. Binding methods, `BoundCounter`, `RowStorage` and `BindError` may change in a minor release. Ordinary counters remain stable even when the feature is enabled. Match both experimental enums with a wildcard arm.
+
+Production deployments should test their Collector, credentials, spool settings and termination grace period before rolling out.
