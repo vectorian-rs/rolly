@@ -16,10 +16,10 @@
 //! by all signals, so ordering by seq is age order, across signals too.
 //!
 //! Guarantees and limits:
-//! - Delivery is at-least-once. Records are marked sent only when the
-//!   caller calls [`Spool::consume`](crate::spool::Spool::consume), and only
-//!   in memory, so after a crash or restart a partly sent segment is
-//!   replayed from its start.
+//! - Bounded, best-effort buffering, not a delivery guarantee. Retention
+//!   limits can discard unsent records. [`Spool::consume`](crate::spool::Spool::consume)
+//!   tracks progress within a segment in memory, so after a restart a partly
+//!   consumed segment is replayed from its start and can duplicate records.
 //! - Durability is best effort: nothing is fsynced, like other telemetry
 //!   spools. A torn or corrupt tail is detected by the framing, never
 //!   returned, and reported in
@@ -42,6 +42,7 @@ use std::fs::{self as std_fs, File};
 use std::io::{self, BufReader, Seek, SeekFrom};
 use std::ops::AddAssign;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
 use self::fs::{
@@ -169,7 +170,21 @@ impl AddAssign for Discards {
     }
 }
 
+// Compare the allocation, not the unit value inside it. Keeping a strong
+// reference prevents identity reuse without retaining the directory lock.
+#[derive(Debug, Clone, Default)]
+struct SpoolId(Arc<()>);
+
+impl PartialEq for SpoolId {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for SpoolId {}
+
 /// Consecutive records of one segment, as returned by [`Spool::read`].
+/// Equality includes the open spool that issued the chunk.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Chunk {
     /// The signal these records belong to.
@@ -181,6 +196,7 @@ pub struct Chunk {
     pub items: u64,
     /// How many records were combined.
     pub records: usize,
+    owner: SpoolId,
     /// Seq of the segment the records came from.
     seq: u64,
     /// Byte range of the records in the segment file.
@@ -235,6 +251,9 @@ struct Active {
 #[derive(Debug)]
 pub struct Spool {
     config: SpoolConfig,
+    // Segment numbers can be reused on reopen. Each open gets a distinct
+    // allocation, even for an empty directory or a different path.
+    identity: SpoolId,
     /// Holds the directory lock; the OS releases it when the file closes.
     _lock: File,
     /// Every tracked segment, keyed and so ordered by seq: oldest first.
@@ -308,6 +327,7 @@ impl Spool {
         let segment_bytes = SEGMENT_BYTES.min(config.max_bytes / 8);
         let mut spool = Spool {
             config,
+            identity: SpoolId::default(),
             _lock: lock,
             segments: BTreeMap::new(),
             by_signal: Default::default(),
@@ -397,6 +417,7 @@ impl Spool {
             };
             file.seek(SeekFrom::Start(info.offset))?;
             let mut chunk = Chunk {
+                owner: self.identity.clone(),
                 signal,
                 // The rest of the segment, up to `max_bytes`; `read_records`
                 // grows it for a first record larger than that.
@@ -425,12 +446,16 @@ impl Spool {
 
     /// Mark the records of a chunk returned by [`Spool::read`] as sent, and
     /// delete their segment once all of it is. Ignored if the records were
-    /// deleted or consumed in the meantime.
+    /// deleted or consumed in the meantime, or the chunk came from another
+    /// spool, including a previous open of this directory.
     pub fn consume(&mut self, chunk: &Chunk) -> io::Result<()> {
+        if self.identity != chunk.owner {
+            return Ok(());
+        }
         let Some(info) = self.segments.get_mut(&chunk.seq) else {
             return Ok(());
         };
-        if info.offset != chunk.start {
+        if info.signal != chunk.signal || info.offset != chunk.start {
             return Ok(());
         }
         info.offset = chunk.end;

@@ -11,7 +11,9 @@ use tracing::{field::Empty, Span};
 pub type Result<T = ()> = std::result::Result<T, Box<dyn Error>>;
 
 pub const LOOP_JOBS: u32 = 10;
-pub const LOOP_PERIOD: Duration = Duration::from_secs(10);
+/// Paced jobs start this far apart, so a window lasts `LOOP_PERIOD`.
+pub const LOOP_SPACING: Duration = Duration::from_secs(1);
+pub const LOOP_PERIOD: Duration = LOOP_SPACING.saturating_mul(LOOP_JOBS);
 
 pub fn parse_loops(arg: Option<&OsStr>) -> Result<u32> {
     arg.and_then(OsStr::to_str)
@@ -22,7 +24,7 @@ pub fn parse_loops(arg: Option<&OsStr>) -> Result<u32> {
         })
 }
 
-/// Simulated work, identical for both binaries in paced mode.
+/// Simulated work, identical for both binaries.
 pub fn loop_work(id: u32) -> Duration {
     Duration::from_millis(20 + 20 * u64::from(id % 5))
 }
@@ -107,6 +109,12 @@ pub fn config(default_service: &str, version: &str) -> Result<TelemetryConfig> {
     config.otlp_log_level = LogLevel::Info;
     config.max_attribute_value_bytes = 65;
     Ok(config)
+}
+
+pub fn has_endpoint(config: &TelemetryConfig) -> bool {
+    config.otlp_traces_endpoint.is_some()
+        || config.otlp_logs_endpoint.is_some()
+        || config.otlp_metrics_endpoint.is_some()
 }
 
 pub fn metrics_config(config: &TelemetryConfig) -> MetricsExportConfig {

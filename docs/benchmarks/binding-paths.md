@@ -66,6 +66,8 @@ The shared atomic’s measured p99 was 218.5 µs with sparse clocks and 54.0 µs
 
 ## How to use the opt-in
 
+**Experimental:** the feature and its binding APIs may change in a minor release. See the [stability policy](../migration-1.0.md).
+
 **Enable the API, then opt in one instrument.** Add `features = ["experimental-striped-counter"]` to your existing `rolly` dependency, keeping its version or Git source. For a crate that inherits `rolly` from its workspace:
 
 ```toml

@@ -20,8 +20,8 @@ use rolly::{
     TelemetryConfig, TelemetrySink, UseMetricsState,
 };
 use rolly_example_support::{
-    config, loop_work, metrics_config, parse_loops, report_run, report_sample, Jobs, Result,
-    LOOP_JOBS, LOOP_PERIOD,
+    config, has_endpoint, loop_work, metrics_config, parse_loops, report_run, report_sample, Jobs,
+    Result, LOOP_JOBS, LOOP_PERIOD, LOOP_SPACING,
 };
 use rolly_tracing::{build_layer, LayerConfig};
 use tracing_subscriber::layer::SubscriberExt;
@@ -62,7 +62,9 @@ fn capture(
     ids: Range<u32>,
     window: Option<Instant>,
 ) -> Result<Vec<Duration>> {
-    let (tx, rx) = sync_channel(64); // sufficient for this fixed-size demo workload
+    // Each job sends two spans and one log, plus one metrics snapshot per
+    // window. Double that, so an added event is not silently dropped.
+    let (tx, rx) = sync_channel(2 * (3 * ids.len() + 1));
     let sink = Arc::new(Queue {
         tx,
         dropped: AtomicUsize::new(0),
@@ -90,13 +92,13 @@ fn capture(
         for (offset, id) in ids.enumerate() {
             if let Some(window) = window {
                 thread::sleep(
-                    (window + Duration::from_secs(offset as u64))
+                    (window + LOOP_SPACING * offset as u32)
                         .saturating_duration_since(Instant::now()),
                 );
             }
             latencies.push(Jobs::span(id).in_scope(|| {
                 let started = Instant::now();
-                thread::sleep(window.map_or(Duration::from_millis(30), |_| loop_work(id)));
+                thread::sleep(loop_work(id));
                 let elapsed = started.elapsed();
                 jobs.finish(id, elapsed, last - id);
                 elapsed
@@ -144,11 +146,15 @@ fn main() -> Result {
         return Err(usage.into());
     }
 
-    let config = config("rolly-demo-cli", env!("CARGO_PKG_VERSION"))?;
-    let has_endpoint = config.otlp_traces_endpoint.is_some()
-        || config.otlp_logs_endpoint.is_some()
-        || config.otlp_metrics_endpoint.is_some();
-    if replay_only && !has_endpoint {
+    let mut config = config("rolly-demo-cli", env!("CARGO_PKG_VERSION"))?;
+    // Keep the demo's five-second budget per attempt, including setup and TLS.
+    // Allow longer on slow links: a lost answer can cause duplicate delivery.
+    config.limits.export_timeout = Duration::from_secs(5);
+    let uploader = has_endpoint(&config).then(|| {
+        upload::install_tls_provider();
+        upload::Uploader::new(&config)
+    });
+    if replay_only && uploader.is_none() {
         return Err("set an OTEL_EXPORTER_OTLP_*ENDPOINT before replaying".into());
     }
 
@@ -156,22 +162,25 @@ fn main() -> Result {
     if spool.skipped_segments() != 0 {
         eprintln!("Spool skipped {} segments", spool.skipped_segments());
     }
-    let uploader = has_endpoint
-        .then(|| upload::Uploader::new(&config))
-        .transpose()?;
     if let Some(loops) = loops {
         let started = Instant::now();
+        let mut last_upload = Ok(());
         for window in 0..loops {
             let at = Instant::now();
             let first = window * LOOP_JOBS;
             let mut latencies = capture(&mut spool, &config, first..first + LOOP_JOBS, Some(at))?;
             if let Some(uploader) = &uploader {
-                uploader.replay(&mut spool)?;
+                // Unsent chunks stay in the spool, so the next window's replay retries them.
+                last_upload = uploader.replay(&mut spool);
+                if let Err(error) = &last_upload {
+                    eprintln!("Upload after sample {} failed: {error}", window + 1);
+                }
             }
             thread::sleep((at + LOOP_PERIOD).saturating_duration_since(Instant::now()));
             report_sample(window + 1, at.elapsed(), &mut latencies);
         }
         report_run(loops * LOOP_JOBS, started.elapsed());
+        last_upload?; // only the final replay decides the exit status
     } else {
         if !replay_only {
             capture(&mut spool, &config, 0..3, None)?;
@@ -180,7 +189,7 @@ fn main() -> Result {
             uploader.replay(&mut spool)?;
         }
     }
-    if !has_endpoint {
+    if uploader.is_none() {
         println!("Offline capture; set an OTLP endpoint and run with --replay to send");
     }
     Ok(())

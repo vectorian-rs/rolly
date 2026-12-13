@@ -382,20 +382,26 @@ fn histogram_with_exemplar_decodes_via_prost() {
 fn decode_histogram_point(
     values: &[f64],
 ) -> opentelemetry_proto::tonic::metrics::v1::HistogramDataPoint {
-    use opentelemetry_proto::tonic::metrics::v1::metric::Data;
-    use rolly::{collect_and_encode_registry, MetricsExportConfig, MetricsRegistry};
-
-    let registry = MetricsRegistry::new();
+    let registry = rolly::MetricsRegistry::new();
     let histogram = registry.histogram("h", "test", &[1.0]);
     for &value in values {
         histogram.observe(value, &[]);
     }
+    snapshot_histogram(&registry)
+}
+
+fn snapshot_histogram(
+    registry: &rolly::MetricsRegistry,
+) -> opentelemetry_proto::tonic::metrics::v1::HistogramDataPoint {
+    use opentelemetry_proto::tonic::metrics::v1::metric::Data;
+    use rolly::{collect_and_encode_registry, MetricsExportConfig};
+
     let mut config = MetricsExportConfig::new("app");
     config.service_version = "test".into();
     config.environment = "test".into();
     config.scope_name = "test".into();
     config.scope_version = "test".into();
-    let payload = collect_and_encode_registry(&registry, &config).unwrap();
+    let payload = collect_and_encode_registry(registry, &config).unwrap();
     let request = ExportMetricsServiceRequest::decode(payload.as_slice()).unwrap();
     match request.resource_metrics[0].scope_metrics[0].metrics[0]
         .data
@@ -403,6 +409,22 @@ fn decode_histogram_point(
     {
         Some(Data::Histogram(h)) => h.data_points[0].clone(),
         other => panic!("expected Histogram, got {:?}", other),
+    }
+}
+
+#[test]
+fn negative_observations_suppress_even_a_positive_cumulative_sum() {
+    let registry = rolly::MetricsRegistry::new();
+    let histogram = registry.histogram("h", "test", &[1.0]);
+    histogram.observe(5.0, &[]);
+    assert_eq!(snapshot_histogram(&registry).sum, Some(5.0));
+    for (value, count) in [(-2.0, 2), (1.0, 3)] {
+        histogram.observe(value, &[]);
+        let dp = snapshot_histogram(&registry);
+        assert_eq!(dp.sum, None);
+        assert_eq!(dp.count, count);
+        assert_eq!(dp.bucket_counts, vec![dp.count - 1, 1]);
+        assert_eq!((dp.min, dp.max), (Some(-2.0), Some(5.0)));
     }
 }
 

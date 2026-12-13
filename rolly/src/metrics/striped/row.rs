@@ -6,6 +6,7 @@ use crate::metrics::snapshot::ExemplarValue;
 
 /// Experimental recording strategy for a single admitted series.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[non_exhaustive]
 pub enum RowStorage {
     /// One saturating integer behind a per-series mutex.
     Mutex,
@@ -17,6 +18,7 @@ pub enum RowStorage {
 
 /// Why stable labels could not be bound.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[non_exhaustive]
 pub enum BindError {
     /// The name was first registered as an ordinary counter.
     OrdinaryCounter,

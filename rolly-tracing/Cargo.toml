@@ -20,7 +20,7 @@ _bench = ["rolly/_bench"]   # expose internals for benchmarks; not part of publi
 [dependencies]
 serde_json = "1"
 rolly.workspace = true
-tracing = "0.1"
+tracing.workspace = true
 tracing-subscriber.workspace = true
 
 [dev-dependencies]

@@ -1,108 +1,207 @@
 //! Example-owned blocking transport. Nothing in rolly performs this HTTP work.
+//!
+//! Split merged requests after a refusal (400/413) or lost answer. A lost
+//! answer never justifies deleting a record. HTTP 200 always ends retries.
 
 use std::{
-    io::{Read, Write},
-    time::Duration,
+    io::{ErrorKind, Read, Write},
+    result::Result as StdResult,
 };
 
 use flate2::{write::GzEncoder, Compression as GzipLevel};
 use rolly::{
-    spool::{Signal, Spool},
-    Compression, TelemetryConfig,
+    // Workspace-only decoder shared with rolly-tokio; not a stable application API.
+    __private::{parse_ack, Ack, MAX_RESPONSE_BYTES},
+    spool::{Chunk, Signal, Spool},
+    Compression,
+    TelemetryConfig,
 };
 use rolly_example_support::Result;
+
+/// Starting merge limit before gzip. A single larger record is sent whole,
+/// up to `max_request_bytes`.
+const CHUNK_BYTES: usize = 256 * 1024;
 
 pub struct Uploader<'a> {
     agent: ureq::Agent,
     config: &'a TelemetryConfig,
 }
 
+/// What the collector said about one request.
+enum Answer {
+    Ok(Ack),
+    Status(u16),
+    Unanswered,
+}
+
 impl<'a> Uploader<'a> {
-    pub fn new(config: &'a TelemetryConfig) -> Result<Self> {
-        // Match reqwest's provider and avoid adding a second TLS crypto backend.
-        #[allow(
-            deprecated,
-            reason = "this example uses ring, which does not provide post-quantum algorithms"
-        )]
-        rustls::crypto::ring::default_provider()
-            .install_default()
-            .map_err(|_| "a TLS crypto provider was already installed")?;
+    /// Call `install_tls_provider` first.
+    pub fn new(config: &'a TelemetryConfig) -> Self {
         let agent = ureq::config::Config::builder()
-            .timeout_global(Some(Duration::from_secs(5)))
+            .timeout_global(Some(config.limits.export_timeout))
             .max_redirects(0) // never forward the configured ingest key to a redirect
             .http_status_as_error(false)
             .build()
             .new_agent();
-        Ok(Self { agent, config })
+        Self { agent, config }
     }
 
+    /// One signal's failed request must not starve other signals.
     pub fn replay(&self, spool: &mut Spool) -> Result {
-        let config = self.config;
-        for (signal, endpoint) in [
-            (Signal::Traces, &config.otlp_traces_endpoint),
-            (Signal::Logs, &config.otlp_logs_endpoint),
-            (Signal::Metrics, &config.otlp_metrics_endpoint),
-        ] {
-            let Some(endpoint) = endpoint else { continue };
-            let url = endpoint.resolve(&format!("/v1/{}", signal.directory_name()));
-            loop {
-                let (chunk, discards) = spool.read(signal, 256 * 1024)?;
-                if discards != Default::default() {
-                    eprintln!("Spool read discards: {discards:?}");
-                }
-                let Some(chunk) = chunk else { break };
-                let mut request = self
-                    .agent
-                    .post(&url)
-                    .header("content-type", "application/x-protobuf");
-                for (name, value) in config.otlp_headers.iter() {
-                    request = request.header(name, value);
-                }
-                let compressed;
-                let body = if config.otlp_compression == Compression::Gzip {
-                    request = request.header("content-encoding", "gzip");
-                    let mut encoder = GzEncoder::new(Vec::new(), GzipLevel::default());
-                    encoder.write_all(&chunk.body)?;
-                    compressed = encoder.finish()?;
-                    &compressed
-                } else {
-                    &chunk.body
-                };
-
-                // Client errors may contain the configured URL or headers. Don't display them.
-                let mut response = request
-                    .send(&body[..])
-                    .map_err(|_| format!("{signal:?}: HTTP exchange failed; chunk kept on disk"))?;
-                if response.status() != 200 {
-                    return Err(format!(
-                        "{signal:?}: HTTP {}; chunk kept on disk",
-                        response.status()
-                    )
-                    .into());
-                }
-
-                // Recognize an empty response and an empty partial_success message
-                // (0a 00, emitted by the Collector). Leave anything else for the
-                // operator instead of trying to implement the Tokio exporter's parser.
-                let mut ack = Vec::with_capacity(3);
-                response
-                    .body_mut()
-                    .as_reader()
-                    .take(3)
-                    .read_to_end(&mut ack)
-                    .map_err(|_| {
-                        format!("{signal:?}: unreadable acknowledgment; chunk kept on disk")
-                    })?;
-                if !matches!(ack.as_slice(), [] | [0x0a, 0x00]) {
-                    return Err(format!(
-                        "{signal:?}: unrecognized acknowledgment; chunk kept on disk"
-                    )
-                    .into());
-                }
-                spool.consume(&chunk)?;
-                println!("Sent {} {signal:?} payloads (HTTP 200)", chunk.records);
+        let mut failures = Vec::new();
+        for &signal in Signal::ALL {
+            if let Err(why) = self.replay_signal(spool, signal) {
+                failures.push(format!("{signal:?}: {why}; data kept on disk"));
             }
         }
-        Ok(())
+        if failures.is_empty() {
+            Ok(())
+        } else {
+            Err(failures.join("; ").into())
+        }
     }
+
+    fn replay_signal(&self, spool: &mut Spool, signal: Signal) -> StdResult<(), String> {
+        let config = self.config;
+        let (endpoint, path) = match signal {
+            Signal::Traces => (&config.otlp_traces_endpoint, "/v1/traces"),
+            Signal::Logs => (&config.otlp_logs_endpoint, "/v1/logs"),
+            Signal::Metrics => (&config.otlp_metrics_endpoint, "/v1/metrics"),
+            // A signal added to rolly later: say so rather than leave it unnoticed.
+            _ if spool.has_data(signal) => return Err("this example cannot upload it".into()),
+            _ => return Ok(()),
+        };
+        let Some(endpoint) = endpoint else {
+            return Ok(());
+        };
+        let url = endpoint.resolve(path);
+        let limit = config.limits.max_request_bytes;
+        let mut max_bytes = CHUNK_BYTES.min(limit);
+        loop {
+            let (chunk, discards) = spool
+                .read(signal, max_bytes)
+                .map_err(|error| format!("spool read failed: {error}"))?;
+            if discards != Default::default() {
+                eprintln!("{signal:?} spool read discards: {discards:?}");
+            }
+            let Some(chunk) = chunk else { return Ok(()) };
+            if chunk.records == 1 && chunk.body.len() > limit {
+                drop_chunk(spool, &chunk, "larger than max_request_bytes")?;
+                continue;
+            }
+
+            let gzip = config.otlp_compression == Compression::Gzip;
+            let compressed;
+            let body = if gzip {
+                let mut encoder = GzEncoder::new(Vec::new(), GzipLevel::default());
+                compressed = encoder
+                    .write_all(&chunk.body)
+                    .and_then(|()| encoder.finish())
+                    .map_err(|error| format!("gzip failed: {error}"))?;
+                &compressed
+            } else {
+                &chunk.body
+            };
+            match self.post(&url, body, gzip)? {
+                Answer::Ok(ack) => {
+                    // A 200 ends retries even when delivery can't be confirmed.
+                    consume(spool, &chunk)?;
+                    let outcome = match ack {
+                        Ack::Accepted => "accepted".to_owned(),
+                        Ack::Warning => "accepted with warning".to_owned(),
+                        Ack::PartialRejection(n) => format!("rejected items: {n}"),
+                        Ack::Invalid => "delivery unconfirmed".to_owned(),
+                    };
+                    println!(
+                        "Sent {} {signal:?} payloads (HTTP 200: {outcome})",
+                        chunk.records
+                    );
+                }
+                // Retry a smaller prefix of whole records. Keep the smaller
+                // limit for this drain, even after a successful request.
+                Answer::Status(400 | 413) | Answer::Unanswered if chunk.records > 1 => {
+                    max_bytes = chunk.body.len() / 2;
+                }
+                Answer::Unanswered => return Err("no HTTP response".into()),
+                Answer::Status(status @ (400 | 413)) => {
+                    drop_chunk(spool, &chunk, &format!("refused with HTTP {status}"))?;
+                }
+                Answer::Status(status) => return Err(format!("HTTP {status}")),
+            }
+        }
+    }
+
+    /// Do not split on unrelated errors such as a DNS or certificate failure.
+    fn post(&self, url: &str, body: &[u8], gzip: bool) -> StdResult<Answer, &'static str> {
+        let mut request = self
+            .agent
+            .post(url)
+            .header("content-type", "application/x-protobuf");
+        if gzip {
+            request = request.header("content-encoding", "gzip");
+        }
+        for (name, value) in self.config.otlp_headers.iter() {
+            request = request.header(name, value);
+        }
+        // Client errors may contain the configured URL or headers. Don't display them.
+        let mut response = match request.send(body) {
+            Ok(response) => response,
+            Err(ureq::Error::Timeout(_)) => return Ok(Answer::Unanswered),
+            Err(ureq::Error::Io(error))
+                if matches!(
+                    error.kind(),
+                    ErrorKind::TimedOut
+                        | ErrorKind::ConnectionReset
+                        | ErrorKind::ConnectionAborted
+                        | ErrorKind::BrokenPipe
+                        | ErrorKind::UnexpectedEof
+                ) =>
+            {
+                return Ok(Answer::Unanswered)
+            }
+            Err(_) => return Err("HTTP exchange failed"),
+        };
+        if response.status() != 200 {
+            return Ok(Answer::Status(response.status().as_u16()));
+        }
+        // Bound the read and distinguish an oversized body from a complete
+        // response. A body read failure after 200 is not a transport retry.
+        let mut ack = Vec::new();
+        let read = response
+            .body_mut()
+            .as_reader()
+            .take(MAX_RESPONSE_BYTES as u64 + 1)
+            .read_to_end(&mut ack);
+        Ok(Answer::Ok(match read {
+            Ok(n) if n <= MAX_RESPONSE_BYTES => parse_ack(&ack),
+            _ => Ack::Invalid,
+        }))
+    }
+}
+
+/// Marks a chunk as handled. If this fails after an HTTP 200, the next
+/// replay sends the chunk again.
+fn consume(spool: &mut Spool, chunk: &Chunk) -> StdResult<(), String> {
+    spool.consume(chunk).map_err(|error| {
+        format!("handled, but spool acknowledgment failed ({error}); replay may duplicate data")
+    })
+}
+
+fn drop_chunk(spool: &mut Spool, chunk: &Chunk, why: &str) -> StdResult<(), String> {
+    consume(spool, chunk)?;
+    eprintln!(
+        "{:?}: dropped {} payloads ({why})",
+        chunk.signal, chunk.records
+    );
+    Ok(())
+}
+
+/// Uses ring, like the Tokio exporter, to avoid a second TLS crypto backend.
+/// A provider the application already installed is kept.
+pub fn install_tls_provider() {
+    #[allow(
+        deprecated,
+        reason = "this example uses ring, which does not provide post-quantum algorithms"
+    )]
+    let _ = rustls::crypto::ring::default_provider().install_default();
 }

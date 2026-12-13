@@ -6,6 +6,7 @@ Optional arguments: [output_directory] [http_port].
 """
 
 from concurrent.futures import ThreadPoolExecutor
+from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
 import os
 from pathlib import Path
@@ -36,9 +37,9 @@ def run(package, name, args=(), cargo_flags=(), status=0, **settings):
     return result.stdout
 
 
-def attrs(row, field="attributes"):
+def attrs(row):
     return {entry["key"]: next(iter(entry["value"].values()))
-            for entry in row.get(field, [])}
+            for entry in row.get("attributes", [])}
 
 
 def records(name, filename, group, scope, items):
@@ -118,15 +119,108 @@ def verify(name, count, *, traces=True, logs=True, periodic=False):
         assert {"process.cpu.utilization", "process.memory.usage"}.issubset(names)
 
 
+def check_cli_acknowledgments():
+    # The real Collector normally returns empty success. Exercise the other
+    # HTTP 200 outcomes with the same CLI binary and a real second replay.
+    responses = {
+        "/v1/traces": b"\x0a\x06\x12\x04warn",
+        "/v1/logs": b"\x0a\x02\x08\x01",
+        "/v1/metrics": b"\x0a",  # truncated response
+    }
+    requests = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            self.rfile.read(int(self.headers["Content-Length"]))
+            requests.append(self.path)
+            body = responses[self.path]
+            self.send_response(200)
+            self.send_header("Content-Type", "application/x-protobuf")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    with HTTPServer(("127.0.0.1", 0), Handler) as server, ThreadPoolExecutor(1) as pool:
+        pool.submit(server.serve_forever)
+        try:
+            with tempfile.TemporaryDirectory(dir=OUTPUT.resolve()) as spool:
+                endpoint = f"http://127.0.0.1:{server.server_port}"
+                run("cli", "acks", [spool])
+                output = run("cli", "acks", ["--replay", spool], OTEL_EXPORTER_OTLP_ENDPOINT=endpoint)
+                assert "accepted with warning" in output
+                assert "rejected items: 1" in output
+                assert "delivery unconfirmed" in output
+                assert sorted(requests) == sorted(responses), requests
+                requests.clear()
+                run("cli", "acks", ["--replay", spool], OTEL_EXPORTER_OTLP_ENDPOINT=endpoint)
+                assert not requests, requests
+        finally:
+            server.shutdown()
+
+
+def check_cli_disconnects():
+    # Drop the first merged trace request, then accept only smaller ones.
+    # Drop even single log records until the next replay. Metrics must pass.
+    traces = []
+    logs = []
+    metrics = []
+    recovering = False
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            body = self.rfile.read(int(self.headers["Content-Length"]))
+            if self.path == "/v1/traces":
+                traces.append(body)
+                if len(body) >= len(traces[0]):
+                    return
+            elif self.path == "/v1/logs":
+                logs.append(body)
+                if not recovering:
+                    return
+            else:
+                assert self.path == "/v1/metrics"
+                metrics.append(body)
+            self.send_response(200)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+    with HTTPServer(("127.0.0.1", 0), Handler) as server, ThreadPoolExecutor(1) as pool:
+        pool.submit(server.serve_forever)
+        try:
+            with tempfile.TemporaryDirectory(dir=OUTPUT.resolve()) as spool:
+                settings = dict(OTEL_EXPORTER_OTLP_ENDPOINT=f"http://127.0.0.1:{server.server_port}",
+                                OTEL_EXPORTER_OTLP_COMPRESSION="none")
+                run("cli", "disconnect", [spool])
+                run("cli", "disconnect", ["--replay", spool], status=1, **settings)
+                assert len(traces) >= 3 and b"".join(traces[1:]) == traces[0]
+                assert len(logs) >= 2 and len(logs[-1]) < len(logs[0])
+                assert len(metrics) == 1
+                recovering = True
+                original = logs[0]
+                logs.clear()
+                traces.clear()
+                run("cli", "disconnect", ["--replay", spool], **settings)
+                assert logs == [original] and not traces and len(metrics) == 1
+        finally:
+            server.shutdown()
+
+
 def main():
+    check_cli_disconnects()
+    check_cli_acknowledgments()
     collector = {"OTEL_EXPORTER_OTLP_ENDPOINT": ENDPOINT,
                  "OTEL_EXPORTER_OTLP_HEADERS": "x-rolly-test=examples"}
     # On macOS, the spool refuses symlink components such as /tmp.
     with tempfile.TemporaryDirectory(dir=OUTPUT.resolve()) as spool:
         run("cli", "cli", [spool])
-        run("cli", "cli", ["--replay", spool], status=1,
-            OTEL_EXPORTER_OTLP_TRACES_ENDPOINT=f"{ENDPOINT}/not-an-otlp-route")
-        run("cli", "cli", ["--replay", spool], **collector)
+        # A failing signal keeps its data on disk without blocking the others.
+        partial = run("cli", "cli", ["--replay", spool], status=1,
+                      OTEL_EXPORTER_OTLP_TRACES_ENDPOINT=f"{ENDPOINT}/not-an-otlp-route",
+                      **collector)
+        assert "Logs payloads" in partial and "Metrics payloads" in partial, "other signals blocked"
+        assert any((Path(spool) / "traces").iterdir()), "failed traces were not kept"
+        rest = run("cli", "cli", ["--replay", spool], **collector)
+        assert "Traces payloads" in rest and "Logs payloads" not in rest, "replay re-sent delivered data"
         for signal in ("traces", "logs", "metrics"):
             assert not any((Path(spool) / signal).iterdir()), f"replay left {signal} segments behind"
         assert "Sent" not in run("cli", "cli", ["--replay", spool], **collector)
