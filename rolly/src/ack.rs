@@ -12,9 +12,12 @@
 //! in proto3 and are rejected. Repeated fields follow protobuf rules: repeated
 //! messages merge and the last scalar wins.
 
+/// Maximum size of an OTLP success response body read by either transport.
+pub const MAX_RESPONSE_BYTES: usize = 64 * 1024;
+
 /// What the collector acknowledged in an HTTP 200 response.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Ack {
+pub enum Ack {
     /// Empty or clean acknowledgment: the whole batch was accepted.
     Accepted,
     /// The whole batch was accepted, with a warning. The text is not kept.
@@ -25,7 +28,8 @@ pub(crate) enum Ack {
     Invalid,
 }
 
-pub(crate) fn parse(body: &[u8]) -> Ack {
+/// Decode an OTLP success response without retaining collector messages.
+pub fn parse(body: &[u8]) -> Ack {
     let mut rejected = 0;
     let mut warning = false;
     let parsed = fields(body, |field, value| match (field, value) {

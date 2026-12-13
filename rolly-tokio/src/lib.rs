@@ -13,7 +13,6 @@
 
 #![warn(missing_docs)]
 
-mod ack;
 mod buffer;
 mod delivery;
 mod exporter;

@@ -8,7 +8,7 @@ Both applications process synthetic jobs, including intentional failures. They e
 | Delivery | Bounded app-owned queue, core disk spool, app-owned blocking HTTP/TLS | Built-in endpoint checks, batching, gzip, retry, acknowledgment handling, stats, and optional spill/replay |
 | Scheduling | The app polls process metrics, takes a snapshot, then drains the queue | `init` runs periodic collection and a final snapshot on shutdown |
 
-**Without Tokio:** Rolly can do everything needed to *produce* all three OTLP signals and spool the bytes. It does not provide a blocking exporter. The CLI uses `ureq` for HTTP and `flate2` for gzip; neither is pulled in by `rolly` or `rolly-tracing`. Rolly's layer calls a non-blocking `TelemetrySink`; in this CLI, disk and network work happens after the instrumented jobs finish. The CLI follows the Tokio exporter's delivery rules in a simple form. Data answered with HTTP 200 is never sent again; the CLI only recognizes the two empty success responses and reports any other 200 body (such as a partial rejection) without parsing it. A request refused with 400 or 413 is split, and a single record that is still refused is dropped and reported. Any other failure keeps the data on disk for the next replay (or the next `--loop` window); one signal's HTTP error does not stop the others, but no answer at all stops the remaining signals until then. It has no startup probe. Replaying a request whose outcome is unknown can duplicate data.
+**Without Tokio:** Rolly can do everything needed to *produce* all three OTLP signals and spool the bytes. It does not provide a blocking exporter. The CLI uses `ureq` for HTTP and `flate2` for gzip; neither is pulled in by `rolly` or `rolly-tracing`. Rolly's layer calls a non-blocking `TelemetrySink`; in this CLI, disk and network work happens after the instrumented jobs finish. The CLI follows the Tokio exporter's delivery rules in a simple form. An HTTP 200 ends retries for that batch. The CLI reports warnings, rejected item counts and unconfirmed delivery (including unreadable responses) separately, without printing collector text. It shares the workspace's internal acknowledgment decoder with Tokio; `rolly::__private` is not a stable API for downstream applications. A request refused with 400 or 413 is split, and a single record that is still refused is dropped and reported. Any other failure keeps the data on disk for the next replay (or the next `--loop` window); one signal's HTTP error does not stop the others, but no answer at all stops the remaining signals until then. It has no startup probe. Replaying a request whose outcome is unknown can duplicate data.
 
 ## Start here: capture offline, then use a local Collector
 
@@ -21,7 +21,7 @@ ROLLY_DEMO_RUN_ID=local-cli cargo run --locked -p rolly-example-cli -- "$spool"
 
 docker run -d --name rolly-example-collector --user "$(id -u):$(id -g)" \
   -p 127.0.0.1:14318:4318 -p 127.0.0.1:13133:13133 \
-  -v "$PWD/rolly/tests/otel-config.yaml:/etc/otelcol-contrib/config.yaml:ro" \
+  -v "$PWD/rolly-tokio/tests/fixtures/otel-config.yaml:/etc/otelcol-contrib/config.yaml:ro" \
   -v "$PWD/target/collector-output:/out" \
   otel/opentelemetry-collector-contrib:0.147.0
 curl -fsS http://127.0.0.1:13133 # wait until healthy

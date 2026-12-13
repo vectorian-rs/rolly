@@ -1,7 +1,6 @@
 //! Example-owned blocking transport. Nothing in rolly performs this HTTP work.
 //!
-//! The delivery rules follow rolly-tokio's: data answered with HTTP 200 is
-//! never sent again, a request refused as invalid or too large (400 or 413)
+//! The delivery rules follow rolly-tokio's: HTTP 200 ends retries, a request refused as invalid or too large (400 or 413)
 //! is split until a single refused record can be dropped, and every other
 //! failure keeps the data on disk for the next replay.
 
@@ -12,8 +11,11 @@ use std::{
 
 use flate2::{write::GzEncoder, Compression as GzipLevel};
 use rolly::{
+    // Workspace-only decoder shared with rolly-tokio; not a stable application API.
+    __private::{parse_ack, Ack, MAX_RESPONSE_BYTES},
     spool::{Chunk, Signal, Spool},
-    Compression, TelemetryConfig,
+    Compression,
+    TelemetryConfig,
 };
 use rolly_example_support::Result;
 
@@ -36,11 +38,7 @@ struct Stopped {
 
 /// What the collector said about one request.
 enum Answer {
-    /// HTTP 200 with an empty body or an empty `partial_success` message.
-    Accepted,
-    /// HTTP 200 with any other body, such as a warning or partial rejection.
-    /// This example does not parse it, but the data must not be sent again.
-    Unrecognized,
+    Ok(Ack),
     Status(u16),
 }
 
@@ -130,14 +128,17 @@ impl<'a> Uploader<'a> {
                 unreachable: true,
             })?;
             match answer {
-                Answer::Accepted => {
+                Answer::Ok(ack) => {
+                    // A 200 ends retries even when delivery can't be confirmed.
                     consume(spool, &chunk)?;
-                    println!("Sent {} {signal:?} payloads (HTTP 200)", chunk.records);
-                }
-                Answer::Unrecognized => {
-                    consume(spool, &chunk)?;
+                    let outcome = match ack {
+                        Ack::Accepted => "accepted".to_owned(),
+                        Ack::Warning => "accepted with warning".to_owned(),
+                        Ack::PartialRejection(n) => format!("rejected items: {n}"),
+                        Ack::Invalid => "delivery unconfirmed".to_owned(),
+                    };
                     println!(
-                        "Sent {} {signal:?} payloads (HTTP 200 with a response this example does not parse, such as a partial rejection)",
+                        "Sent {} {signal:?} payloads (HTTP 200: {outcome})",
                         chunk.records
                     );
                 }
@@ -170,20 +171,18 @@ impl<'a> Uploader<'a> {
         if response.status() != 200 {
             return Ok(Answer::Status(response.status().as_u16()));
         }
-        // Recognize an empty response and an empty partial_success message
-        // (0a 00, emitted by the Collector) instead of reimplementing the
-        // Tokio exporter's parser.
-        let mut ack = Vec::with_capacity(3);
-        response
+        // Bound the read and distinguish an oversized body from a complete
+        // response. A body read failure after 200 is not a transport retry.
+        let mut ack = Vec::new();
+        let read = response
             .body_mut()
             .as_reader()
-            .take(3)
-            .read_to_end(&mut ack)
-            .map_err(|_| "unreadable acknowledgment")?;
-        Ok(match ack.as_slice() {
-            [] | [0x0a, 0x00] => Answer::Accepted,
-            _ => Answer::Unrecognized,
-        })
+            .take(MAX_RESPONSE_BYTES as u64 + 1)
+            .read_to_end(&mut ack);
+        Ok(Answer::Ok(match read {
+            Ok(n) if n <= MAX_RESPONSE_BYTES => parse_ack(&ack),
+            _ => Ack::Invalid,
+        }))
     }
 }
 

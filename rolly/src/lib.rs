@@ -4,6 +4,7 @@
 
 #![warn(missing_docs)]
 
+mod ack;
 mod config;
 pub mod constants;
 mod envelope;
@@ -110,6 +111,7 @@ pub mod __private {
         DROPPED_TOTAL.fetch_add(count, Ordering::Relaxed);
     }
 
+    pub use crate::ack::{parse as parse_ack, Ack, MAX_RESPONSE_BYTES};
     pub use crate::config::DEFAULT_MAX_ATTRIBUTE_VALUE_BYTES;
     pub use crate::envelope::{merge_requests, Envelope};
     pub use crate::otlp_common::{AnyValue, KeyValue};

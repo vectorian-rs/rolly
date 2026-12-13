@@ -6,6 +6,7 @@ Optional arguments: [output_directory] [http_port].
 """
 
 from concurrent.futures import ThreadPoolExecutor
+from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
 import os
 from pathlib import Path
@@ -118,7 +119,47 @@ def verify(name, count, *, traces=True, logs=True, periodic=False):
         assert {"process.cpu.utilization", "process.memory.usage"}.issubset(names)
 
 
+def check_cli_acknowledgments():
+    # The real Collector normally returns empty success. Exercise the other
+    # HTTP 200 outcomes with the same CLI binary and a real second replay.
+    responses = {
+        "/v1/traces": b"\x0a\x06\x12\x04warn",
+        "/v1/logs": b"\x0a\x02\x08\x01",
+        "/v1/metrics": b"\x0a",  # truncated response
+    }
+    requests = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            self.rfile.read(int(self.headers["Content-Length"]))
+            requests.append(self.path)
+            body = responses[self.path]
+            self.send_response(200)
+            self.send_header("Content-Type", "application/x-protobuf")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    with HTTPServer(("127.0.0.1", 0), Handler) as server, ThreadPoolExecutor(1) as pool:
+        pool.submit(server.serve_forever)
+        try:
+            with tempfile.TemporaryDirectory(dir=OUTPUT.resolve()) as spool:
+                endpoint = f"http://127.0.0.1:{server.server_port}"
+                run("cli", "acks", [spool])
+                output = run("cli", "acks", ["--replay", spool], OTEL_EXPORTER_OTLP_ENDPOINT=endpoint)
+                assert "accepted with warning" in output
+                assert "rejected items: 1" in output
+                assert "delivery unconfirmed" in output
+                assert sorted(requests) == sorted(responses), requests
+                requests.clear()
+                run("cli", "acks", ["--replay", spool], OTEL_EXPORTER_OTLP_ENDPOINT=endpoint)
+                assert not requests, requests
+        finally:
+            server.shutdown()
+
+
 def main():
+    check_cli_acknowledgments()
     collector = {"OTEL_EXPORTER_OTLP_ENDPOINT": ENDPOINT,
                  "OTEL_EXPORTER_OTLP_HEADERS": "x-rolly-test=examples"}
     # On macOS, the spool refuses symlink components such as /tmp.

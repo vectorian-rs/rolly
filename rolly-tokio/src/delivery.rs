@@ -12,14 +12,13 @@ use tokio::time::{sleep, timeout_at, Instant};
 use tracing::dispatcher::{self, Dispatch};
 use tracing::instrument::WithSubscriber;
 
-use crate::ack::{self, Ack};
+use rolly::__private::{parse_ack, Ack, MAX_RESPONSE_BYTES};
 
 const BACKOFF: [Duration; 3] = [
     Duration::from_millis(100),
     Duration::from_millis(400),
     Duration::from_millis(1600),
 ];
-const MAX_RESPONSE_BYTES: usize = 64 * 1024;
 /// Longest server-requested wait honored before trying again.
 const RETRY_AFTER_MAX: Duration = Duration::from_secs(60 * 60);
 
@@ -309,7 +308,7 @@ async fn read_acknowledgment(mut response: reqwest::Response) -> Ack {
             Ok(Some(chunk)) if chunk.len() <= MAX_RESPONSE_BYTES - body.len() => {
                 body.extend_from_slice(&chunk);
             }
-            Ok(None) => return ack::parse(&body),
+            Ok(None) => return parse_ack(&body),
             _ => return Ack::Invalid,
         }
     }
