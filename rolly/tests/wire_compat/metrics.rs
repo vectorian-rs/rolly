@@ -407,6 +407,17 @@ fn decode_histogram_point(
 }
 
 #[test]
+fn negative_observations_suppress_even_a_positive_cumulative_sum() {
+    for values in [&[5.0, -2.0][..], &[5.0, -2.0, 1.0]] {
+        let dp = decode_histogram_point(values);
+        assert_eq!(dp.sum, None);
+        assert_eq!(dp.count, values.len() as u64);
+        assert_eq!(dp.bucket_counts, vec![dp.count - 1, 1]);
+        assert_eq!((dp.min, dp.max), (Some(-2.0), Some(5.0)));
+    }
+}
+
+#[test]
 fn overflowed_histogram_sum_is_omitted() {
     let dp = decode_histogram_point(&[f64::MAX, f64::MAX]);
     assert_eq!(dp.sum, None, "an infinite sum must not be exported");

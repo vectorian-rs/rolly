@@ -483,7 +483,9 @@ impl Histogram {
         })
     }
 
-    /// Record an observed value for the given attribute set.
+    /// Record an observed value for the given attribute set. Non-finite values
+    /// are ignored. After any negative observation the cumulative OTLP point
+    /// still reports counts, buckets and extrema but omits the optional sum.
     pub fn observe(&self, value: f64, attrs: &[(&str, &str)]) {
         if !value.is_finite() {
             return;
