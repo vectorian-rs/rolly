@@ -1,7 +1,7 @@
-# rolly — Current State and Path to 1.0
+# rolly — 1.0 scope and release requirements
 
 **Status:** Active direction; supersedes the release scope in the [v2 PRD](prd-rolly-v2.md).
-**Workspace version:** 1.0.0 (unreleased until published; see the [changelog](../../CHANGELOG.md)).
+**Workspace version:** [1.0.0](../../CHANGELOG.md).
 **License:** MIT.
 
 ## Supported scope
@@ -68,9 +68,9 @@ Verification combines wire-compatibility and acknowledgment-parser tests, proper
 
 CI checks the workspace, formatting, Clippy, tests, wire compatibility, a collector round trip, Windows spool behavior, and dependency policy. Fuzzing and formal-model tooling are separate verification activities, not all continuously run by workspace CI. The Rust baseline is **1.99.1** for the workspace minimum, development toolchain, and CI. The companion [toolchain update (#58)](https://github.com/vectorian-rs/rolly/pull/58) pins that version; do not lower the baseline to the earlier 1.89 spool requirement.
 
-## Path to 1.0
+## Release requirements
 
-[#43](https://github.com/vectorian-rs/rolly/issues/43) is the release checklist; [#1](https://github.com/vectorian-rs/rolly/issues/1) tracks broader readiness. Do not equate implemented functionality with a completed release gate.
+[#65](https://github.com/vectorian-rs/rolly/issues/65) tracks release verification; [#1](https://github.com/vectorian-rs/rolly/issues/1) tracks broader readiness.
 
 1. Audit and stabilize the supported public API, defaults, errors, lifecycle, and delivery contract.
 2. Verify the final changes on supported platforms and the minimum Rust version, including overload, acknowledgment parsing, shutdown, spool recovery, and downstream Tokio integration.

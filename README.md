@@ -10,9 +10,9 @@ Choose Rolly if you want to send OTLP/HTTP Protobuf to an existing Collector and
 - **Bounded export during outages.** Set [queue, request and shutdown limits](#tokio-export-limits-and-delivery), watch drops, and optionally [buffer on disk](#tokio-disk-buffer-opt-in). Application threads never wait for the Tokio exporter to send HTTP. This trades possible loss for bounded buffering.
 - **Lower recording cost for repeated labels.** [Ordering fixed keys](#fixed-metric-attributes) took about 25–40% less time per counter add in two tested cases. For severe contention, [binding one hot series](#many-writers-updating-one-counter) raised recording throughput about 21× in an eight-writer test, at higher collection cost.
 
-These are comparisons between **Rolly configurations**, not application speedups. The [SDK comparison](docs/benchmarks/fixed-attributes.md) goes both ways. Profile your service before switching.
+These are comparisons between **Rolly configurations**, not application speedups. The [SDK comparison](https://github.com/vectorian-rs/rolly/blob/main/docs/benchmarks/fixed-attributes.md) goes both ways. Profile your service before switching.
 
-**Switching from the SDK?** Rolly supports local span parenting and accepts an explicit trace ID. It does not accept a remote parent span ID or expose the generated span ID for injecting an outbound W3C `traceparent`. Matching trace IDs across services is not remote parent/child propagation. If your service needs that, Rolly 1.0 is not a drop-in replacement.
+**Switching from the SDK?** A shared trace ID lets you find related spans, but Rolly 1.0 cannot link a server span to its caller in another service. If you need a single call tree across services, [keep the SDK for tracing](#tracing-across-services).
 
 ## Crates
 
@@ -24,9 +24,11 @@ These are comparisons between **Rolly configurations**, not application speedups
 
 All three share a workspace version. Most applications add only `rolly-tokio`: it re-exports application-facing core APIs (configuration, instruments, registry and sink), but not the low-level spool or every core module. With its default `tracing` feature it also re-exports the `rolly-tracing` layer (`build_layer`, `LayerConfig`) and `init`. See [Transport only](#transport-only) for the exporter alone.
 
-Upgrading? See the [0.16 → 1.0 migration guide](docs/migration-1.0.md).
+Upgrading? See the [0.16 → 1.0 migration guide](https://github.com/vectorian-rs/rolly/blob/main/docs/migration-1.0.md).
 
-Try the [runnable CLI and Tokio applications](examples/README.md) to verify traces, logs, and metrics against Honeycomb or a local Collector.
+Try the [runnable CLI and Tokio applications](https://github.com/vectorian-rs/rolly/blob/main/examples/README.md) to verify traces, logs, and metrics against Honeycomb or a local Collector.
+
+Start with [core metrics](#metrics), [a tracing layer without Tokio](#cli--no-runtime), or the [Tokio quick start](#quick-start-tokio).
 
 ## Quick Start (tokio)
 
@@ -146,7 +148,7 @@ guard.shutdown().await;
 
 `TokioExporter` and standalone metrics take the same settings as `ExporterConfig::headers`/`compression` and `MetricsConfig::headers`/`compression`.
 
-Honeycomb rejects the Tokio exporter's empty startup probe. For Honeycomb, point the Tokio exporter at an OpenTelemetry Collector configured to forward to Honeycomb. See the [Honeycomb example setup](examples/README.md#send-to-honeycomb).
+Honeycomb rejects the Tokio exporter's empty startup probe. For Honeycomb, point the Tokio exporter at an OpenTelemetry Collector configured to forward to Honeycomb. See the [Honeycomb example setup](https://github.com/vectorian-rs/rolly/blob/main/examples/README.md#send-to-honeycomb).
 
 ### Loading settings from environment variables
 
@@ -191,7 +193,7 @@ config.service_version = env!("CARGO_PKG_VERSION").into(); // code can still ove
 let guard = rolly_tokio::init(config).await?;
 ```
 
-[`rolly-tokio/examples/config_from_env.rs`](rolly-tokio/examples/config_from_env.rs) is a complete version that also handles `OTEL_RESOURCE_ATTRIBUTES` and the logs and metrics endpoints. The OpenTelemetry spec percent-encodes list values; decode them if yours use it. The same pattern works for a config file or command-line flags: read your settings, assign the fields, call `init`.
+[`rolly-tokio/examples/config_from_env.rs`](https://github.com/vectorian-rs/rolly/blob/main/rolly-tokio/examples/config_from_env.rs) is a complete version that also handles `OTEL_RESOURCE_ATTRIBUTES` and the logs and metrics endpoints. The OpenTelemetry spec percent-encodes list values; decode them if yours use it. The same pattern works for a config file or command-line flags: read your settings, assign the fields, call `init`.
 
 ## Composable Setup (no global subscriber)
 
@@ -319,17 +321,17 @@ If no limit is set, the instrument uses the registry's default. Re-registering a
 
 Write fixed keys once in **strictly ascending order** (e.g. `method, route, status` above). Counters, gauges and histograms can use that slice directly instead of copying and sorting it. Values need not be sorted. Avoid sorting on every request or reordering duplicates: the last value for a key wins. Keep route templates bounded; never use individual request IDs as metric labels.
 
-On one warmed counter with one writer, ordering five keys reduced recording time from **122 to 92 ns/add**; ordering sixteen reduced it from **505 to 302 ns/add**. No feature or new API is needed. See [measurements, controls and raw pairs](docs/benchmarks/fixed-attributes.md).
+On one warmed counter with one writer, ordering five keys reduced recording time from **122 to 92 ns/add**; ordering sixteen reduced it from **505 to 302 ns/add**. No feature or new API is needed. See [measurements, controls and raw pairs](https://github.com/vectorian-rs/rolly/blob/main/docs/benchmarks/fixed-attributes.md).
 
 ### Many writers updating one counter
 
-The default-off feature and binding APIs are [experimental](docs/migration-1.0.md#stability): they may change in a minor release.
+The default-off feature and binding APIs are [experimental](https://github.com/vectorian-rs/rolly/blob/main/docs/migration-1.0.md#stability): they may change in a minor release.
 
 **Upgrading does not automatically make `counter.add(1, attrs)` faster.** Keep
 the ordinary counter unless profiling shows threads waiting to update the same
 counter. If many workers repeatedly record the same labels (for example,
 `route=/checkout`), enable `experimental-striped-counter` on `rolly` and
-[bind those labels once at startup](docs/benchmarks/binding-paths.md#how-to-use-the-opt-in).
+[bind those labels once at startup](https://github.com/vectorian-rs/rolly/blob/main/docs/benchmarks/binding-paths.md#how-to-use-the-opt-in).
 Each worker then calls `checkout.add(1)` on the cached handle: no label lookup
 on that path, and writers can update separate cells instead of waiting on one
 lock. Other routes need no handles. The exporter sums the cells and still emits
@@ -340,7 +342,7 @@ with eight writers, 256 routes, 80% of adds to one route and exemplars off, the
 ordinary and selectively striped paths on the **same build** recorded **8.9M
 and 190.0M adds/s**. The instrument used **4.2 KiB more heap**, and median
 collection plus encoding took **230.7 µs instead of 58.5 µs**. The separate
-loopback HTTP test showed no request speedup. See the [measurements and raw data](docs/benchmarks/binding-paths.md)
+loopback HTTP test showed no request speedup. See the [measurements and raw data](https://github.com/vectorian-rs/rolly/blob/main/docs/benchmarks/binding-paths.md)
 before choosing this tradeoff for your service.
 
 ### Standalone metrics with Tokio
@@ -515,9 +517,19 @@ span.record("otel.status_code", "ok");
 
 These fields are consumed by the layer and do **not** appear as span attributes in exported data.
 
+## Tracing across services
+
+Suppose checkout calls payments twice: the first attempt times out and the retry succeeds. A **trace ID** groups both attempts with the checkout request. A **parent span ID** tells you which attempt produced each payments span. Without that link, you cannot reliably tell which call was slow just by looking at the trace ID.
+
+With [W3C Trace Context](https://www.w3.org/TR/trace-context/#traceparent-header), each attempt sends a `traceparent` header with the same trace ID but a different client span ID. The receiving service uses that client span ID as the parent of its new server span.
+
+[OpenTelemetry instrumentation](https://opentelemetry.io/docs/concepts/context-propagation/) injects and extracts this context at the HTTP boundary. In Rust, you can also do this explicitly with [`TraceContextPropagator`](https://docs.rs/opentelemetry_sdk/latest/opentelemetry_sdk/propagation/struct.TraceContextPropagator.html) and set the extracted parent with [`OpenTelemetrySpanExt::set_parent`](https://docs.rs/tracing-opentelemetry/latest/tracing_opentelemetry/trait.OpenTelemetrySpanExt.html#tymethod.set_parent).
+
+Rolly 1.0 links local `tracing` spans. You can set `trace_id` on a root span to correlate services, but the layer cannot import a remote parent span ID or expose its generated span ID for outbound propagation. A Collector cannot recover the missing links from a trace ID alone. If you need those links, keep OpenTelemetry for traces; you can still use `rolly` for metrics.
+
 ## Sampling
 
-Trace sampling is **deterministic based on trace_id** — the same trace always gets the same decision across services.
+Rolly makes a deterministic decision for each root span from its trace ID and the configured sampling rate. Local children inherit that decision. Reusing a trace ID does not import the upstream `traceparent` sampled flag.
 
 - `Some(1.0)` or `None` — export all traces (default)
 - `Some(0.1)` — export 10% of traces
@@ -531,12 +543,12 @@ Random trace and span IDs come from a per-thread generator seeded once from the 
 
 Choose by signal support, propagation needs and workload. Rolly sends OTLP/HTTP without generated protobuf messages or a gRPC client. The SDK's dependency graph depends on its enabled exporters and features. Inspect the graph you actually deploy (for example, `cargo tree --locked -p rolly-tokio -e normal` with default tracing versus `--no-default-features`). Compare clean release builds of the **same application** on the same target with fresh target directories; a count or compile time from another feature set is not a switching estimate.
 
-The [recording comparison](docs/benchmark-methodology.md) measures warmed instruments, not HTTP delivery. Rolly can be competitive for a few labels and slower at higher label counts; neither that benchmark nor the loopback exporter benchmark establishes an end-to-end advantage over the SDK.
+The [recording comparison](https://github.com/vectorian-rs/rolly/blob/main/docs/benchmark-methodology.md) measures warmed instruments, not HTTP delivery. Rolly can be competitive for a few labels and slower at higher label counts; neither that benchmark nor the loopback exporter benchmark establishes an end-to-end advantage over the SDK.
 
 ## Verification
 
-- Kani harnesses for bounded encoder, ID and metric properties ([scope and toolchain requirements](rolly/verification/README.md))
-- 3 TLA+ specifications (byte-budgeted exporter/control, spool/replay, metrics registry concurrency); [bounded scopes and repeatable checks](rolly/verification/README.md)
+- Kani harnesses for bounded encoder, ID and metric properties ([scope and toolchain requirements](https://github.com/vectorian-rs/rolly/blob/main/rolly/verification/README.md))
+- 3 TLA+ specifications (byte-budgeted exporter/control, spool/replay, metrics registry concurrency); [bounded scopes and repeatable checks](https://github.com/vectorian-rs/rolly/blob/main/rolly/verification/README.md)
 - 3 cargo-fuzz targets for crash/panic freedom
 - Property tests for field encoding, trace-ID parsing and request merging
 - Wire-compatibility tests: rolly encodes, prost/opentelemetry-proto decodes
