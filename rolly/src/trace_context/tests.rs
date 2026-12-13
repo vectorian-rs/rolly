@@ -1,0 +1,91 @@
+use super::*;
+
+const HEADER: &str = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01";
+
+#[test]
+fn canonical_round_trip() {
+    let ctx = TraceContext::extract(HEADER, Some(" a=secret , , 1x@vendor=abc def\t")).unwrap();
+    assert!(ctx.is_sampled());
+    assert!(!format!("{ctx:?}").contains("secret"));
+    let mut headers = std::collections::BTreeMap::new();
+    ctx.inject(|key, value| {
+        headers.insert(key, value.to_owned());
+    });
+    assert_eq!(headers["traceparent"], HEADER);
+    assert_eq!(headers["tracestate"], "a=secret,1x@vendor=abc def");
+    assert_eq!(
+        TraceContext::extract(&headers["traceparent"], Some(&headers["tracestate"])),
+        Some(ctx)
+    );
+    let future = format!("01{}-extra", &HEADER[2..]);
+    assert_eq!(
+        TraceContext::extract(&future, None).unwrap().traceparent(),
+        HEADER
+    );
+    assert!(!TraceContext::extract(&HEADER.replace("-01", "-02"), None)
+        .unwrap()
+        .is_sampled());
+}
+
+#[test]
+fn invalid_parents_fail_closed() {
+    for bad in [
+        HEADER.to_uppercase(),
+        HEADER.replace('-', ":"),
+        HEADER[..54].into(),
+        format!("{HEADER}-a"),
+        format!("ff{}", &HEADER[2..]),
+        format!("01{}x", &HEADER[2..]),
+        HEADER.replace(&HEADER[3..35], &"0".repeat(32)),
+        HEADER.replace(&HEADER[36..52], &"0".repeat(16)),
+        "é".repeat(28),
+        format!("{HEADER},{HEADER}"),
+        "a".repeat(513),
+    ] {
+        assert_eq!(TraceContext::extract(&bad, Some("a=b")), None, "{bad}");
+    }
+    for i in 0..55 {
+        let mut bad = HEADER.to_owned();
+        bad.replace_range(i..=i, "G");
+        assert!(TraceContext::extract(&bad, None).is_none());
+    }
+}
+
+#[test]
+fn state_validation_is_independent_and_bounded() {
+    let members = |n| {
+        (0..n)
+            .map(|i| format!("a{i}=v"))
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+    let max = format!("{}={}", "a".repeat(255), "b".repeat(256));
+    for valid in [members(32), max.clone()] {
+        assert_eq!(
+            TraceContext::extract(HEADER, Some(&valid))
+                .unwrap()
+                .tracestate(),
+            Some(valid.as_str())
+        );
+    }
+    for bad in [
+        "1=x",
+        "v=x,v=y",
+        "A=x",
+        "a=x=y",
+        "a@1=b",
+        "a=x\r\nb=y",
+        "a=",
+        "a=é",
+        "a@toolongtoolongx=y",
+        &members(33),
+        &format!("v={}", "a".repeat(257)),
+        &format!("{max} "),
+    ] {
+        assert_eq!(
+            TraceContext::extract(HEADER, Some(bad)),
+            TraceContext::extract(HEADER, None),
+            "{bad}"
+        );
+    }
+}

@@ -22,6 +22,7 @@ mod resource;
 /// `rolly-tokio` uses this low-level storage API; applications normally configure
 /// it through [`ExporterLimits::disk`].
 pub mod spool;
+mod trace_context;
 mod trace_id;
 pub(crate) mod use_metrics;
 
@@ -36,6 +37,7 @@ pub use metrics_export::{
     collect_and_encode_metrics, collect_and_encode_registry, MetricsExportConfig,
 };
 
+pub use trace_context::TraceContext;
 pub use use_metrics::{collect_use_metrics, UseMetricsState};
 
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -118,6 +120,7 @@ pub mod __private {
     pub use crate::otlp_log::{LogData, SeverityNumber};
     pub use crate::otlp_trace::{SpanData, SpanEvent, SpanKind, SpanStatus, StatusCode};
     pub use crate::resource::{identity, resource_attributes};
+    pub use crate::trace_context::local_context;
     pub use crate::trace_id::{
         hex_to_bytes_16, now_nanos, random_bytes, random_span_id, random_trace_id, should_sample,
     };
