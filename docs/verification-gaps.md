@@ -19,6 +19,7 @@ The integrated release candidate instead records **zero allocations and zero byt
 Package only the three shipping crates. Workspace-wide packaging includes unpublished examples with path-only dependencies; `--no-verify` does not fix that.
 
 ```sh
+cargo check --locked --manifest-path rolly/verification/fuzz/Cargo.toml --bins
 cargo package --locked -p rolly -p rolly-tracing -p rolly-tokio
 shasum -a 256 target/package/rolly*-[0-9]*.crate
 ```
