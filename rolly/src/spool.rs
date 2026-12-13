@@ -16,10 +16,10 @@
 //! by all signals, so ordering by seq is age order, across signals too.
 //!
 //! Guarantees and limits:
-//! - Delivery is at-least-once. Records are marked sent only when the
-//!   caller calls [`Spool::consume`](crate::spool::Spool::consume), and only
-//!   in memory, so after a crash or restart a partly sent segment is
-//!   replayed from its start.
+//! - Bounded, best-effort buffering, not a delivery guarantee. Retention
+//!   limits can discard unsent records. [`Spool::consume`](crate::spool::Spool::consume)
+//!   tracks progress within a segment in memory, so after a restart a partly
+//!   consumed segment is replayed from its start and can duplicate records.
 //! - Durability is best effort: nothing is fsynced, like other telemetry
 //!   spools. A torn or corrupt tail is detected by the framing, never
 //!   returned, and reported in
