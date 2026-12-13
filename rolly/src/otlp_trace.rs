@@ -112,7 +112,7 @@ fn encode_span_event(buf: &mut Vec<u8>, event: &SpanEvent) {
 pub(crate) fn encode_span(buf: &mut Vec<u8>, span: &SpanData) {
     encode_bytes_field(buf, 1, &span.trace_id);
     encode_bytes_field(buf, 2, &span.span_id);
-    // field 3 = trace_state (skipped)
+    // The tracing envelope appends trace_state (3) and flags (16).
     if span.parent_span_id != [0u8; 8] {
         encode_bytes_field(buf, 4, &span.parent_span_id);
     }

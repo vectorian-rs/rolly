@@ -69,7 +69,8 @@ where
     // on_close/on_event check export_traces/export_logs and return early.
     // Spans the filter rejects get no SpanFields; their children and events
     // attach to the nearest exported ancestor.
-    let span_events = config.export_traces && sampling_rate > 0.0;
+    // A trusted sampled parent can enable events even at local root rate zero.
+    let span_events = config.export_traces;
     let log_level = if config.export_logs {
         log_filter(config.otlp_log_level)
     } else {

@@ -28,7 +28,8 @@ pub struct LayerConfig {
     /// Custom resource attributes. The last value for a key wins;
     /// custom values can override generated resource attributes.
     pub resource_attributes: Vec<(String, String)>,
-    /// Probabilistic trace sampling rate (0.0–1.0). Defaults to 1.0.
+    /// Sampling rate for local roots (0.0–1.0). Defaults to 1.0. Explicit
+    /// remote parents supply the sampling decision even at rate zero.
     /// Does not affect OTLP log export.
     pub sampling_rate: f64,
     /// Minimum severity for OTLP log records. Defaults to [`rolly::LogLevel::Info`].

@@ -141,7 +141,7 @@ where
             return;
         };
         // A span whose trace is not exported keeps only its trace context.
-        let exported = (self.export_traces && fields.sampled).then(|| {
+        let exported = (self.export_traces && fields.context.is_sampled()).then(|| {
             let mut visitor = FieldCollector::new(self.max_value, attrs.fields().len());
             attrs.record(&mut visitor);
             ExportedSpan {
@@ -233,9 +233,13 @@ where
         let (trace_id, span_id, sampled) = parent_span
             .as_ref()
             .and_then(|s| {
-                s.extensions()
-                    .get::<SpanFields>()
-                    .map(|f| (f.trace_id, f.span_id, f.sampled))
+                s.extensions().get::<SpanFields>().map(|f| {
+                    (
+                        f.context.trace_id(),
+                        f.context.span_id(),
+                        f.context.is_sampled(),
+                    )
+                })
             })
             .unwrap_or(([0u8; 16], [0u8; 8], true));
 
@@ -304,20 +308,16 @@ where
 
         let span = ctx.span(&id).expect("span not found");
         // The span is closing: move its data out instead of copying it.
-        let (exported, context) = {
+        let (exported, fields) = {
             let mut ext = span.extensions_mut();
             let Some(exported) = ext.remove::<ExportedSpan>() else {
                 return;
             };
-            let Some(fields) = ext.get_mut::<SpanFields>() else {
+            let Some(fields) = ext.remove::<SpanFields>() else {
                 return;
             };
-            (
-                exported,
-                (fields.trace_id, fields.span_id, fields.parent_span_id),
-            )
+            (exported, fields)
         };
-        let (trace_id, span_id, parent_span_id) = context;
         let status = match exported.status_code {
             StatusCode::Unset => None,
             code => Some(SpanStatus {
@@ -327,9 +327,9 @@ where
         };
 
         let span_data = SpanData {
-            trace_id,
-            span_id,
-            parent_span_id,
+            trace_id: fields.context.trace_id(),
+            span_id: fields.context.span_id(),
+            parent_span_id: fields.parent_span_id,
             name: Cow::Borrowed(span.name()),
             kind: exported.kind,
             start_time_unix_nano: exported.start_nanos,
@@ -340,7 +340,11 @@ where
             status,
         };
 
-        self.sink.send_traces(self.envelope.traces(&[span_data]));
+        self.sink.send_traces(self.envelope.trace_with_context(
+            &span_data,
+            &fields.context,
+            fields.remote_parent,
+        ));
     }
 }
 

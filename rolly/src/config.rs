@@ -101,9 +101,9 @@ pub struct TelemetryConfig {
     /// How often to flush aggregated metrics to the OTLP endpoint.
     /// Defaults to 60 seconds if None.
     pub metrics_flush_interval: Option<Duration>,
-    /// Probabilistic trace sampling rate: 1.0 = export all traces, 0.01 = export 1%.
-    /// Sampling is deterministic based on trace_id, so the same trace always gets the
-    /// same decision across services. Log and metric export are independent of this setting.
+    /// Deterministic sampling rate for local roots. Explicitly accepted remote
+    /// parents supply the sampling decision even at rate zero. Log and metric
+    /// export are independent of this setting.
     /// Defaults to 1.0 (no sampling) if None.
     pub sampling_rate: Option<f64>,
     /// Custom OTel resource attributes. The last value for a key wins;
