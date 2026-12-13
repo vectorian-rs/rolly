@@ -170,7 +170,21 @@ impl AddAssign for Discards {
     }
 }
 
+// Compare the allocation, not the unit value inside it. Keeping a strong
+// reference prevents identity reuse without retaining the directory lock.
+#[derive(Debug, Clone, Default)]
+struct SpoolId(Arc<()>);
+
+impl PartialEq for SpoolId {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for SpoolId {}
+
 /// Consecutive records of one segment, as returned by [`Spool::read`].
+/// Equality includes the open spool that issued the chunk.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Chunk {
     /// The signal these records belong to.
@@ -182,8 +196,7 @@ pub struct Chunk {
     pub items: u64,
     /// How many records were combined.
     pub records: usize,
-    // Retain the identity, not the directory lock, until the last clone is dropped.
-    owner: Arc<()>,
+    owner: SpoolId,
     /// Seq of the segment the records came from.
     seq: u64,
     /// Byte range of the records in the segment file.
@@ -240,7 +253,7 @@ pub struct Spool {
     config: SpoolConfig,
     // Segment numbers can be reused on reopen. Each open gets a distinct
     // allocation, even for an empty directory or a different path.
-    identity: Arc<()>,
+    identity: SpoolId,
     /// Holds the directory lock; the OS releases it when the file closes.
     _lock: File,
     /// Every tracked segment, keyed and so ordered by seq: oldest first.
@@ -314,7 +327,7 @@ impl Spool {
         let segment_bytes = SEGMENT_BYTES.min(config.max_bytes / 8);
         let mut spool = Spool {
             config,
-            identity: Arc::new(()),
+            identity: SpoolId::default(),
             _lock: lock,
             segments: BTreeMap::new(),
             by_signal: Default::default(),
@@ -404,7 +417,7 @@ impl Spool {
             };
             file.seek(SeekFrom::Start(info.offset))?;
             let mut chunk = Chunk {
-                owner: Arc::clone(&self.identity),
+                owner: self.identity.clone(),
                 signal,
                 // The rest of the segment, up to `max_bytes`; `read_records`
                 // grows it for a first record larger than that.
@@ -436,7 +449,7 @@ impl Spool {
     /// deleted or consumed in the meantime, or the chunk came from another
     /// spool, including a previous open of this directory.
     pub fn consume(&mut self, chunk: &Chunk) -> io::Result<()> {
-        if !Arc::ptr_eq(&self.identity, &chunk.owner) {
+        if self.identity != chunk.owner {
             return Ok(());
         }
         let Some(info) = self.segments.get_mut(&chunk.seq) else {

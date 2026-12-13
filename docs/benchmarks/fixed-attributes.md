@@ -17,7 +17,7 @@ One writer, one warmed ordinary Rolly counter, no exemplars, no collection. Medi
 
 ## Comparing both orders with the SDK
 
-The permanent [Criterion fixture](../../rolly/benches/comparison_otel.rs) at `2849593` measures both orders for both libraries with prebuilt inputs and warmed instruments. Same implementation as that revision; subsequent documentation edits do not affect recording. One run, 20 samples per case. Central estimates in ns/add, **not** per-request latencies.
+The [Criterion fixture at `2849593`](https://github.com/vectorian-rs/rolly/blob/2849593/rolly/benches/comparison_otel.rs) measures both orders for both libraries with prebuilt inputs and warmed instruments. Same implementation as that revision; subsequent documentation edits do not affect recording. One run, 20 samples per case. Central estimates in ns/add, **not** per-request latencies.
 
 | Keys | Rolly original | SDK original | Rolly ascending | SDK ascending |
 |---:|---:|---:|---:|---:|
@@ -29,6 +29,8 @@ The permanent [Criterion fixture](../../rolly/benches/comparison_otel.rs) at `28
 **Allocations:** the warmed unsorted three-key counter, gauge and histogram each used zero allocations and zero bytes at 100, 1,000 and 10,000 recordings. The [regression test](../../rolly/tests/metric_attribute_allocations.rs) also checks ordered keys at 5, 16 and 32. First admissions can allocate; unsorted or duplicate inputs above 16 keys require heap scratch space. Zero allocation does not mean zero normalization time.
 
 ## Reproduce the permanent checks
+
+For the exact historical timing fixture use `2849593`. The same filter also works on the [consolidated comparison](otel-comparison.md), which uses separate fresh instruments for each order and covers all three instrument types.
 
 Apple M1 Max (8 performance and 2 efficiency cores), 32 GiB, macOS 15.7.7 arm64, rustc 1.99.1, AC power, no pinning or fixed frequency. Optimized Cargo bench profile, `_bench` enabled, striped counters disabled. Run sequentially without competing builds:
 

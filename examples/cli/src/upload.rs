@@ -1,11 +1,10 @@
 //! Example-owned blocking transport. Nothing in rolly performs this HTTP work.
 //!
-//! The delivery rules follow rolly-tokio's: HTTP 200 ends retries, a request refused as invalid or too large (400 or 413)
-//! is split until a single refused record can be dropped, and every other
-//! failure keeps the data on disk for the next replay.
+//! Split merged requests after a refusal (400/413) or lost answer. A lost
+//! answer never justifies deleting a record. HTTP 200 always ends retries.
 
 use std::{
-    io::{Read, Write},
+    io::{ErrorKind, Read, Write},
     result::Result as StdResult,
 };
 
@@ -19,9 +18,8 @@ use rolly::{
 };
 use rolly_example_support::Result;
 
-/// Preferred request size, so one blocking request finishes within the
-/// timeout on a slow link. A single larger record is still sent whole, up to
-/// `max_request_bytes`.
+/// Starting merge limit before gzip. A single larger record is sent whole,
+/// up to `max_request_bytes`.
 const CHUNK_BYTES: usize = 256 * 1024;
 
 pub struct Uploader<'a> {
@@ -29,17 +27,11 @@ pub struct Uploader<'a> {
     config: &'a TelemetryConfig,
 }
 
-/// Why a signal stopped before its spool was empty.
-struct Stopped {
-    message: String,
-    /// The collector did not answer, so later signals are not tried either.
-    unreachable: bool,
-}
-
 /// What the collector said about one request.
 enum Answer {
     Ok(Ack),
     Status(u16),
+    Unanswered,
 }
 
 impl<'a> Uploader<'a> {
@@ -54,17 +46,12 @@ impl<'a> Uploader<'a> {
         Self { agent, config }
     }
 
-    /// Sends every configured signal. An HTTP error stops only its own signal.
-    /// No answer at all stops the later signals too, rather than waiting out
-    /// the timeout once per signal. Unsent data stays on disk either way.
+    /// One signal's failed request must not starve other signals.
     pub fn replay(&self, spool: &mut Spool) -> Result {
         let mut failures = Vec::new();
         for &signal in Signal::ALL {
-            if let Err(stopped) = self.replay_signal(spool, signal) {
-                failures.push(stopped.message);
-                if stopped.unreachable {
-                    break;
-                }
+            if let Err(why) = self.replay_signal(spool, signal) {
+                failures.push(format!("{signal:?}: {why}; data kept on disk"));
             }
         }
         if failures.is_empty() {
@@ -74,20 +61,14 @@ impl<'a> Uploader<'a> {
         }
     }
 
-    fn replay_signal(&self, spool: &mut Spool, signal: Signal) -> StdResult<(), Stopped> {
+    fn replay_signal(&self, spool: &mut Spool, signal: Signal) -> StdResult<(), String> {
         let config = self.config;
-        let failed = |why: String| Stopped {
-            message: format!("{signal:?}: {why}; data kept on disk"),
-            unreachable: false,
-        };
         let (endpoint, path) = match signal {
             Signal::Traces => (&config.otlp_traces_endpoint, "/v1/traces"),
             Signal::Logs => (&config.otlp_logs_endpoint, "/v1/logs"),
             Signal::Metrics => (&config.otlp_metrics_endpoint, "/v1/metrics"),
             // A signal added to rolly later: say so rather than leave it unnoticed.
-            _ if spool.has_data(signal) => {
-                return Err(failed("this example cannot upload it".into()))
-            }
+            _ if spool.has_data(signal) => return Err("this example cannot upload it".into()),
             _ => return Ok(()),
         };
         let Some(endpoint) = endpoint else {
@@ -99,7 +80,7 @@ impl<'a> Uploader<'a> {
         loop {
             let (chunk, discards) = spool
                 .read(signal, max_bytes)
-                .map_err(|error| failed(format!("spool read failed: {error}")))?;
+                .map_err(|error| format!("spool read failed: {error}"))?;
             if discards != Default::default() {
                 eprintln!("{signal:?} spool read discards: {discards:?}");
             }
@@ -116,18 +97,12 @@ impl<'a> Uploader<'a> {
                 compressed = encoder
                     .write_all(&chunk.body)
                     .and_then(|()| encoder.finish())
-                    .map_err(|error| failed(format!("gzip failed: {error}")))?;
+                    .map_err(|error| format!("gzip failed: {error}"))?;
                 &compressed
             } else {
                 &chunk.body
             };
-            let answer = self.post(&url, body, gzip).map_err(|why| Stopped {
-                message: format!(
-                    "{signal:?}: {why}; data kept on disk, later signals wait for the next replay"
-                ),
-                unreachable: true,
-            })?;
-            match answer {
+            match self.post(&url, body, gzip)? {
                 Answer::Ok(ack) => {
                     // A 200 ends retries even when delivery can't be confirmed.
                     consume(spool, &chunk)?;
@@ -142,19 +117,21 @@ impl<'a> Uploader<'a> {
                         chunk.records
                     );
                 }
-                // A merged request says nothing about each record: retry smaller.
-                Answer::Status(400 | 413) if chunk.records > 1 => {
-                    max_bytes = (chunk.body.len() / 2).max(1);
+                // Retry a smaller prefix of whole records. Keep the smaller
+                // limit for this drain, even after a successful request.
+                Answer::Status(400 | 413) | Answer::Unanswered if chunk.records > 1 => {
+                    max_bytes = chunk.body.len() / 2;
                 }
+                Answer::Unanswered => return Err("no HTTP response".into()),
                 Answer::Status(status @ (400 | 413)) => {
                     drop_chunk(spool, &chunk, &format!("refused with HTTP {status}"))?;
                 }
-                Answer::Status(status) => return Err(failed(format!("HTTP {status}"))),
+                Answer::Status(status) => return Err(format!("HTTP {status}")),
             }
         }
     }
 
-    /// `Err` means no usable answer, so the outcome is unknown.
+    /// Do not split on unrelated errors such as a DNS or certificate failure.
     fn post(&self, url: &str, body: &[u8], gzip: bool) -> StdResult<Answer, &'static str> {
         let mut request = self
             .agent
@@ -167,7 +144,23 @@ impl<'a> Uploader<'a> {
             request = request.header(name, value);
         }
         // Client errors may contain the configured URL or headers. Don't display them.
-        let mut response = request.send(body).map_err(|_| "HTTP exchange failed")?;
+        let mut response = match request.send(body) {
+            Ok(response) => response,
+            Err(ureq::Error::Timeout(_)) => return Ok(Answer::Unanswered),
+            Err(ureq::Error::Io(error))
+                if matches!(
+                    error.kind(),
+                    ErrorKind::TimedOut
+                        | ErrorKind::ConnectionReset
+                        | ErrorKind::ConnectionAborted
+                        | ErrorKind::BrokenPipe
+                        | ErrorKind::UnexpectedEof
+                ) =>
+            {
+                return Ok(Answer::Unanswered)
+            }
+            Err(_) => return Err("HTTP exchange failed"),
+        };
         if response.status() != 200 {
             return Ok(Answer::Status(response.status().as_u16()));
         }
@@ -188,17 +181,13 @@ impl<'a> Uploader<'a> {
 
 /// Marks a chunk as handled. If this fails after an HTTP 200, the next
 /// replay sends the chunk again.
-fn consume(spool: &mut Spool, chunk: &Chunk) -> StdResult<(), Stopped> {
-    spool.consume(chunk).map_err(|error| Stopped {
-        message: format!(
-            "{:?}: handled, but could not remove it from the spool ({error}); it will be sent again",
-            chunk.signal
-        ),
-        unreachable: false,
+fn consume(spool: &mut Spool, chunk: &Chunk) -> StdResult<(), String> {
+    spool.consume(chunk).map_err(|error| {
+        format!("handled, but spool acknowledgment failed ({error}); replay may duplicate data")
     })
 }
 
-fn drop_chunk(spool: &mut Spool, chunk: &Chunk, why: &str) -> StdResult<(), Stopped> {
+fn drop_chunk(spool: &mut Spool, chunk: &Chunk, why: &str) -> StdResult<(), String> {
     consume(spool, chunk)?;
     eprintln!(
         "{:?}: dropped {} payloads ({why})",

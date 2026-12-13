@@ -4,6 +4,7 @@
 
 - [Project README](../README.md): supported crates, setup examples, metrics, and Tokio delivery/disk-buffer semantics.
 - [1.0 release findings](1.0-release-findings.md): reproduced failures, fixes and remaining gates.
+- [Rolly vs OpenTelemetry SDK](benchmarks/otel-comparison.md): matched counters, gauges and histograms, raw samples and reproducible commands.
 - [Fixed attribute order](benchmarks/fixed-attributes.md) and [contended counters](benchmarks/binding-paths.md): what to optimize, measurements and tradeoffs.
 - [Current state and path to 1.0](prds/prd-rolly-v3.md): supported scope, architecture, and release gates.
 - [Verification gaps and optional release checks](verification-gaps.md): warmed allocation regression check, staging gate, Vector runbook, and current exporter model scope.

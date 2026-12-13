@@ -147,8 +147,8 @@ fn main() -> Result {
     }
 
     let mut config = config("rolly-demo-cli", env!("CARGO_PKG_VERSION"))?;
-    // One blocking call covers connecting, TLS, upload and the answer. A short
-    // timeout on a slow link loses the answer, and the replay sends a duplicate.
+    // Keep the demo's five-second budget per attempt, including setup and TLS.
+    // Allow longer on slow links: a lost answer can cause duplicate delivery.
     config.limits.export_timeout = Duration::from_secs(5);
     let uploader = has_endpoint(&config).then(|| {
         upload::install_tls_provider();
