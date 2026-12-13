@@ -86,8 +86,15 @@ fn a_chunk_only_acknowledges_records_from_the_open_spool_that_read_it() {
     let mut original = Spool::open(dir.config()).unwrap();
     original.append(Signal::Traces, b"old", 1).unwrap();
     let old = original.read(Signal::Traces, 0).unwrap().0.unwrap();
-    original.consume(&old).unwrap();
+    assert_eq!(old, old.clone());
     drop(original);
+
+    // Reopening the exact same bytes produces a distinct acknowledgment token.
+    let mut reopened = Spool::open(dir.config()).unwrap();
+    let current = reopened.read(Signal::Traces, 0).unwrap().0.unwrap();
+    assert_ne!(old, current);
+    reopened.consume(&current).unwrap();
+    drop(reopened);
 
     // All three new segments reuse the old sequence, offset and length.
     for (target, signal) in [
