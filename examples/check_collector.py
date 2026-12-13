@@ -158,7 +158,55 @@ def check_cli_acknowledgments():
             server.shutdown()
 
 
+def check_cli_disconnects():
+    # Drop the first merged trace request, then accept only smaller ones.
+    # Drop even single log records until the next replay. Metrics must pass.
+    traces = []
+    logs = []
+    metrics = []
+    recovering = False
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            body = self.rfile.read(int(self.headers["Content-Length"]))
+            if self.path == "/v1/traces":
+                traces.append(body)
+                if len(body) >= len(traces[0]):
+                    return
+            elif self.path == "/v1/logs":
+                logs.append(body)
+                if not recovering:
+                    return
+            else:
+                assert self.path == "/v1/metrics"
+                metrics.append(body)
+            self.send_response(200)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+    with HTTPServer(("127.0.0.1", 0), Handler) as server, ThreadPoolExecutor(1) as pool:
+        pool.submit(server.serve_forever)
+        try:
+            with tempfile.TemporaryDirectory(dir=OUTPUT.resolve()) as spool:
+                settings = dict(OTEL_EXPORTER_OTLP_ENDPOINT=f"http://127.0.0.1:{server.server_port}",
+                                OTEL_EXPORTER_OTLP_COMPRESSION="none")
+                run("cli", "disconnect", [spool])
+                run("cli", "disconnect", ["--replay", spool], status=1, **settings)
+                assert len(traces) >= 3 and b"".join(traces[1:]) == traces[0]
+                assert len(logs) >= 2 and len(logs[-1]) < len(logs[0])
+                assert len(metrics) == 1
+                recovering = True
+                original = logs[0]
+                logs.clear()
+                traces.clear()
+                run("cli", "disconnect", ["--replay", spool], **settings)
+                assert logs == [original] and not traces and len(metrics) == 1
+        finally:
+            server.shutdown()
+
+
 def main():
+    check_cli_disconnects()
     check_cli_acknowledgments()
     collector = {"OTEL_EXPORTER_OTLP_ENDPOINT": ENDPOINT,
                  "OTEL_EXPORTER_OTLP_HEADERS": "x-rolly-test=examples"}
