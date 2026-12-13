@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- W3C `traceparent` and `tracestate` propagation via `TraceContext`, `with_remote_parent` and `current_trace_context`. Explicitly accepted remote parents supply the sampling decision even at a local root sampling rate of zero. With trace export enabled, span events can therefore evaluate fields even at rate zero.
 - `rolly-tracing`, a new crate with `build_layer` and `LayerConfig`. The core is logging-independent; the Tokio transport still uses `tracing` for diagnostics and HTTP suppression.
 - `rolly::metrics::set_trace_context_source` tells metric exemplars how to find the current trace context. `rolly-tracing` sets it when it builds its layer.
 - `rolly-tokio` has a default `tracing` feature for `init` and the re-exported layer. Disabling it leaves the exporter, standalone metrics, and transport diagnostics available.

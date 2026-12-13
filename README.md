@@ -12,7 +12,7 @@ Choose Rolly if you want to send OTLP/HTTP Protobuf to an existing Collector and
 
 These are comparisons between **Rolly configurations**, not application speedups. The [SDK comparison](docs/benchmarks/fixed-attributes.md) goes both ways. Profile your service before switching.
 
-**Switching from the SDK?** Rolly supports local span parenting and accepts an explicit trace ID. It does not accept a remote parent span ID or expose the generated span ID for injecting an outbound W3C `traceparent`. Matching trace IDs across services is not remote parent/child propagation. If your service needs that, Rolly 1.0 is not a drop-in replacement.
+**Switching from the SDK?** Rolly can [connect traces across services](#tracing-across-services) with W3C `traceparent` and `tracestate`. You instrument the client and server; Rolly does not install HTTP middleware or propagate baggage.
 
 ## Crates
 
@@ -515,13 +515,52 @@ span.record("otel.status_code", "ok");
 
 These fields are consumed by the layer and do **not** appear as span attributes in exported data.
 
+## Tracing across services
+
+When checkout retries a payment, both attempts share a trace ID. Each attempt needs its own client span ID so payments can identify **which attempt** called it. An explicit `trace_id` alone cannot provide that link.
+
+With the Rolly layer installed, extract a **trusted** caller's [W3C Trace Context](https://www.w3.org/TR/trace-context/) before creating the server span. Create a client span for each outbound attempt. Inject **inside** that span, not from its parent. The same helpers are available from `rolly_tracing` without Tokio.
+
+```rust
+use rolly_tokio::{current_trace_context, with_remote_parent, TraceContext};
+use tracing::info_span;
+
+// Your HTTP adapter supplies one traceparent and comma-joined tracestate.
+fn payment_headers(parent: Option<&str>, state: Option<&str>)
+    -> std::collections::HashMap<String, String>
+{
+    let remote = parent.and_then(|p| TraceContext::extract(p, state));
+    let request = with_remote_parent(remote, || {
+        info_span!(parent: None, "checkout", otel.kind = "server")
+    });
+    request.in_scope(|| {
+        let attempt = info_span!("call payments", otel.kind = "client");
+        attempt.in_scope(|| {
+            let mut headers = std::collections::HashMap::new();
+            if let Some(cx) = current_trace_context() {
+                cx.inject(|name, value| {
+                    headers.insert(name.to_owned(), value.to_owned());
+                });
+            }
+            // In a real client, also make the request inside this span.
+            headers
+        })
+    })
+}
+```
+
+- Use `parent: None` even when middleware has already entered a span. Keep the closure to **one** span constructor: the first explicit root seen by the layer consumes the context. A local child inherits its local parent instead.
+- For async work use `tracing::Instrument` to instrument the future, including the actual send. Do not hold an entered span guard across `.await`. A newly spawned task does not automatically inherit its caller's span.
+- Reject duplicate parent headers. Missing or invalid parents start a local root; invalid state alone is dropped. Use fresh outbound headers or clear both old headers first. Do not forward vendor state across a trust boundary.
+- Do not accept arbitrary public headers: an upstream sampled bit can override local root sampling. Pass `None` for untrusted callers. Context is not authentication.
+
 ## Sampling
 
-Trace sampling is **deterministic based on trace_id** — the same trace always gets the same decision across services.
+**Local roots** sample deterministically from the trace ID and configured rate. Children inherit their parent's decision. Explicitly accepted remote parents supply the sampled bit **even at local rate zero**. Disable trace export separately if you must not export spans. An unsampled span can still inject context downstream.
 
-- `Some(1.0)` or `None` — export all traces (default)
-- `Some(0.1)` — export 10% of traces
-- `Some(0.0)` — export no traces
+- `Some(1.0)` or `None` — sample all local roots (default)
+- `Some(0.1)` — sample about 10% of local roots
+- `Some(0.0)` — sample no local roots
 
 Child spans and span events within a sampled-out trace are suppressed. OTLP logs are exported independently of trace sampling and keep their correlation IDs, even if the corresponding trace was not exported. Metrics are never sampled.
 
