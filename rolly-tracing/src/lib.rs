@@ -13,6 +13,7 @@
 mod config;
 mod exemplars;
 pub(crate) mod otlp_layer;
+mod stderr;
 mod subscriber;
 
 pub use config::LayerConfig;

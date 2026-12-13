@@ -1,4 +1,5 @@
 use super::*;
+use crate::otlp_common::AnyValue;
 use std::sync::Arc;
 
 #[test]
@@ -20,7 +21,7 @@ fn encode_counter_metric_is_nonempty() {
     let bytes = encode_export_metrics_request(
         &[KeyValue {
             key: "service.name".into(),
-            value: crate::otlp_trace::AnyValue::String("test-svc".to_string()),
+            value: AnyValue::String("test-svc".to_string()),
         }],
         "rolly",
         "0.3.0",
@@ -56,7 +57,7 @@ fn encode_gauge_metric_is_nonempty() {
     let bytes = encode_export_metrics_request(
         &[KeyValue {
             key: "service.name".into(),
-            value: crate::otlp_trace::AnyValue::String("test-svc".to_string()),
+            value: AnyValue::String("test-svc".to_string()),
         }],
         "rolly",
         "0.3.0",
@@ -196,7 +197,7 @@ fn encode_histogram_metric_is_nonempty() {
     let bytes = encode_export_metrics_request(
         &[KeyValue {
             key: "service.name".into(),
-            value: crate::otlp_trace::AnyValue::String("test-svc".to_string()),
+            value: AnyValue::String("test-svc".to_string()),
         }],
         "rolly",
         "0.3.0",

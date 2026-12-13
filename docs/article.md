@@ -281,7 +281,7 @@ Unit tests and proofs verify components in isolation. The e2e test verifies the 
 We use [Vector](https://vector.dev/) as the OTLP collector. Vector receives OTLP over HTTP, and writes traces, logs, and metrics as newline-delimited JSON to files. The test reads those files and asserts on content.
 
 ```yaml
-# tests/vector-e2e.yaml
+# rolly-tokio/tests/fixtures/vector-e2e.yaml
 sources:
   otel:
     type: opentelemetry

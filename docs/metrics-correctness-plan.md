@@ -1,6 +1,6 @@
 # Metrics correctness follow-up
 
-Status: implemented in [#62](https://github.com/vectorian-rs/rolly/pull/62), on top of the refactor re-landed in [#64](https://github.com/vectorian-rs/rolly/pull/64). Each section keeps its finding, plan and regression criteria; the regression tests live in `rolly/src/metrics/tests.rs` and `rolly/tests/wire_compat.rs`, and the bucket proofs in `rolly/src/metrics/kani_proofs.rs`. Public metric types and OTLP compatibility are unchanged apart from the behavior changes below.
+Status: implemented in [#62](https://github.com/vectorian-rs/rolly/pull/62), on top of the refactor re-landed in [#64](https://github.com/vectorian-rs/rolly/pull/64). Each section keeps its finding, plan and regression criteria; the regression tests live in [`rolly/src/metrics/test_*.rs`](../rolly/src/metrics/) and [`rolly/tests/wire_compat/metrics.rs`](../rolly/tests/wire_compat/metrics.rs), and the bucket proofs in `rolly/src/metrics/kani_proofs.rs`. Public metric types and OTLP compatibility are unchanged apart from the behavior changes below.
 
 ## 1. Don’t attach exemplars to locally unsampled spans
 

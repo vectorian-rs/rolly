@@ -1,0 +1,17 @@
+series,mode,handles,retained_bytes
+1,ordinary,0,903
+1,lookup,0,2127
+1,bm,1,1167
+1,ba,1,1167
+1,bs,1,2191
+1,select-all,1,2191
+1,select-hot,1,2191
+1,stripe-hot,1,2191
+256,ordinary,0,77512
+256,lookup,0,342856
+256,bm,256,84808
+256,ba,256,84808
+256,bs,256,346952
+256,select-all,256,85832
+256,select-hot,1,81800
+256,stripe-hot,1,342920

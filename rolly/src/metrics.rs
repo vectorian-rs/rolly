@@ -1,10 +1,28 @@
 //! Metric instruments and registry.
+//!
+//! For fixed attributes, supply unique keys in ascending order to skip copying
+//! and sorting on each recording. Other orders work; duplicate keys keep the
+//! last value. First admission can still allocate.
+//!
+//! The default-off `experimental-striped-counter` feature and APIs available
+//! only with it may change in a minor release. Ordinary counters remain stable.
 
 mod attributes;
 mod exemplars;
 mod instruments;
 mod registry;
 pub(crate) mod snapshot;
+#[cfg(feature = "experimental-striped-counter")]
+mod striped;
+#[cfg(feature = "experimental-striped-counter")]
+pub use striped::{BindError, BoundCounter, RowStorage};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CounterMode {
+    Ordinary,
+    #[cfg(feature = "experimental-striped-counter")]
+    Rows(RowStorage),
+}
 
 use std::sync::{Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
@@ -70,7 +88,15 @@ pub fn histogram(name: &str, description: &str, boundaries: &[f64]) -> Histogram
 }
 
 #[cfg(test)]
-mod tests;
+mod test_cardinality;
+#[cfg(test)]
+mod test_exemplars;
+#[cfg(test)]
+mod test_instruments;
+#[cfg(test)]
+mod test_registry;
+#[cfg(test)]
+mod test_series_identity;
 
 #[cfg(kani)]
 mod kani_proofs;

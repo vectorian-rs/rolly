@@ -1,0 +1,287 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1080" height="920" viewBox="0 0 1080 920" role="img" aria-labelledby="title desc">
+<title id="title">Counter contention: one hot route versus many routes</title>
+<desc id="desc">Throughput, sampled add p99, and collection time at one, four, and eight writers. Bottom bars show live allocated heap by series count.</desc>
+<rect width="100%" height="100%" fill="white"/>
+<g font-family="system-ui,sans-serif" fill="#192a40">
+<text x="26" y="42" text-anchor="start" font-size="29" font-weight="700">Where should a shared counter split its writes?</text>
+<text x="26" y="71" text-anchor="start" font-size="16" font-weight="400">Rolly • Apple M1 Max • warmed two-label series • collection active • medians of four rounds</text>
+<line x1="26.00" x2="45.00" y1="103.00" y2="103.00" stroke="#334155" stroke-width="2"/>
+<circle cx="35.00" cy="103.00" r="5" fill="#334155"/>
+<text x="53" y="108" text-anchor="start" font-size="15" font-weight="700">Current mutex</text>
+<line x1="208.00" x2="227.00" y1="103.00" y2="103.00" stroke="#b74708" stroke-width="2"/>
+<rect x="213.50" y="99.50" width="7" height="7" fill="#b74708"/>
+<text x="235" y="108" text-anchor="start" font-size="15" font-weight="700">8 label shards</text>
+<line x1="390.00" x2="409.00" y1="103.00" y2="103.00" stroke="#007779" stroke-width="2"/>
+<path d="M 399.00 99.00 l 4 7 h -8 Z" fill="#007779"/>
+<text x="417" y="108" text-anchor="start" font-size="15" font-weight="700">8 writer stripes</text>
+<text x="22" y="233" text-anchor="start" font-size="15" font-weight="700">Aggregate writes</text>
+<text x="22" y="255" text-anchor="start" font-size="13" font-weight="400">M updates/s ↑</text>
+<text x="301" y="164" text-anchor="middle" font-size="16" font-weight="700">One hot series</text>
+<line x1="195.00" x2="413.00" y1="288.00" y2="288.00" stroke="#dbe2e8" stroke-width="1"/>
+<text x="190" y="292.0" text-anchor="end" font-size="12" font-weight="400">0</text>
+<line x1="195.00" x2="413.00" y1="238.00" y2="238.00" stroke="#dbe2e8" stroke-width="1"/>
+<text x="190" y="242.0" text-anchor="end" font-size="12" font-weight="400">100</text>
+<line x1="195.00" x2="413.00" y1="188.00" y2="188.00" stroke="#dbe2e8" stroke-width="1"/>
+<text x="190" y="192.0" text-anchor="end" font-size="12" font-weight="400">200</text>
+<line x1="200.00" x2="304.00" y1="277.64" y2="284.18" stroke="#334155" stroke-width="2"/>
+<line x1="304.00" x2="408.00" y1="284.18" y2="283.68" stroke="#334155" stroke-width="2"/>
+<circle cx="200.00" cy="277.64" r="5" fill="#334155"/>
+<circle cx="304.00" cy="284.18" r="5" fill="#334155"/>
+<circle cx="408.00" cy="283.68" r="5" fill="#334155"/>
+<line x1="200.00" x2="304.00" y1="277.91" y2="284.31" stroke="#b74708" stroke-width="2"/>
+<line x1="304.00" x2="408.00" y1="284.31" y2="283.89" stroke="#b74708" stroke-width="2"/>
+<rect x="196.50" y="274.41" width="7" height="7" fill="#b74708"/>
+<rect x="300.50" y="280.81" width="7" height="7" fill="#b74708"/>
+<rect x="404.50" y="280.39" width="7" height="7" fill="#b74708"/>
+<line x1="200.00" x2="304.00" y1="275.51" y2="239.04" stroke="#007779" stroke-width="2"/>
+<line x1="304.00" x2="408.00" y1="239.04" y2="198.68" stroke="#007779" stroke-width="2"/>
+<path d="M 200.00 271.51 l 4 7 h -8 Z" fill="#007779"/>
+<path d="M 304.00 235.04 l 4 7 h -8 Z" fill="#007779"/>
+<path d="M 408.00 194.68 l 4 7 h -8 Z" fill="#007779"/>
+<text x="200" y="309" text-anchor="middle" font-size="12" font-weight="400">1</text>
+<text x="304" y="309" text-anchor="middle" font-size="12" font-weight="400">4</text>
+<text x="408" y="309" text-anchor="middle" font-size="12" font-weight="400">8</text>
+<text x="591" y="164" text-anchor="middle" font-size="16" font-weight="700">80% hot + 255 other routes</text>
+<line x1="485.00" x2="703.00" y1="288.00" y2="288.00" stroke="#dbe2e8" stroke-width="1"/>
+<text x="480" y="292.0" text-anchor="end" font-size="12" font-weight="400">0</text>
+<line x1="485.00" x2="703.00" y1="238.00" y2="238.00" stroke="#dbe2e8" stroke-width="1"/>
+<text x="480" y="242.0" text-anchor="end" font-size="12" font-weight="400">100</text>
+<line x1="485.00" x2="703.00" y1="188.00" y2="188.00" stroke="#dbe2e8" stroke-width="1"/>
+<text x="480" y="192.0" text-anchor="end" font-size="12" font-weight="400">200</text>
+<line x1="490.00" x2="594.00" y1="277.87" y2="283.86" stroke="#334155" stroke-width="2"/>
+<line x1="594.00" x2="698.00" y1="283.86" y2="284.26" stroke="#334155" stroke-width="2"/>
+<circle cx="490.00" cy="277.87" r="5" fill="#334155"/>
+<circle cx="594.00" cy="283.86" r="5" fill="#334155"/>
+<circle cx="698.00" cy="284.26" r="5" fill="#334155"/>
+<line x1="490.00" x2="594.00" y1="278.90" y2="283.55" stroke="#b74708" stroke-width="2"/>
+<line x1="594.00" x2="698.00" y1="283.55" y2="284.81" stroke="#b74708" stroke-width="2"/>
+<rect x="486.50" y="275.40" width="7" height="7" fill="#b74708"/>
+<rect x="590.50" y="280.05" width="7" height="7" fill="#b74708"/>
+<rect x="694.50" y="281.31" width="7" height="7" fill="#b74708"/>
+<line x1="490.00" x2="594.00" y1="275.67" y2="240.76" stroke="#007779" stroke-width="2"/>
+<line x1="594.00" x2="698.00" y1="240.76" y2="218.19" stroke="#007779" stroke-width="2"/>
+<path d="M 490.00 271.67 l 4 7 h -8 Z" fill="#007779"/>
+<path d="M 594.00 236.76 l 4 7 h -8 Z" fill="#007779"/>
+<path d="M 698.00 214.19 l 4 7 h -8 Z" fill="#007779"/>
+<text x="490" y="309" text-anchor="middle" font-size="12" font-weight="400">1</text>
+<text x="594" y="309" text-anchor="middle" font-size="12" font-weight="400">4</text>
+<text x="698" y="309" text-anchor="middle" font-size="12" font-weight="400">8</text>
+<text x="881" y="164" text-anchor="middle" font-size="16" font-weight="700">Uniform over 256 routes</text>
+<line x1="775.00" x2="993.00" y1="288.00" y2="288.00" stroke="#dbe2e8" stroke-width="1"/>
+<text x="770" y="292.0" text-anchor="end" font-size="12" font-weight="400">0</text>
+<line x1="775.00" x2="993.00" y1="238.00" y2="238.00" stroke="#dbe2e8" stroke-width="1"/>
+<text x="770" y="242.0" text-anchor="end" font-size="12" font-weight="400">100</text>
+<line x1="775.00" x2="993.00" y1="188.00" y2="188.00" stroke="#dbe2e8" stroke-width="1"/>
+<text x="770" y="192.0" text-anchor="end" font-size="12" font-weight="400">200</text>
+<line x1="780.00" x2="884.00" y1="277.61" y2="284.12" stroke="#334155" stroke-width="2"/>
+<line x1="884.00" x2="988.00" y1="284.12" y2="285.00" stroke="#334155" stroke-width="2"/>
+<circle cx="780.00" cy="277.61" r="5" fill="#334155"/>
+<circle cx="884.00" cy="284.12" r="5" fill="#334155"/>
+<circle cx="988.00" cy="285.00" r="5" fill="#334155"/>
+<line x1="780.00" x2="884.00" y1="279.55" y2="278.80" stroke="#b74708" stroke-width="2"/>
+<line x1="884.00" x2="988.00" y1="278.80" y2="284.45" stroke="#b74708" stroke-width="2"/>
+<rect x="776.50" y="276.05" width="7" height="7" fill="#b74708"/>
+<rect x="880.50" y="275.30" width="7" height="7" fill="#b74708"/>
+<rect x="984.50" y="280.95" width="7" height="7" fill="#b74708"/>
+<line x1="780.00" x2="884.00" y1="275.73" y2="247.26" stroke="#007779" stroke-width="2"/>
+<line x1="884.00" x2="988.00" y1="247.26" y2="221.25" stroke="#007779" stroke-width="2"/>
+<path d="M 780.00 271.73 l 4 7 h -8 Z" fill="#007779"/>
+<path d="M 884.00 243.26 l 4 7 h -8 Z" fill="#007779"/>
+<path d="M 988.00 217.25 l 4 7 h -8 Z" fill="#007779"/>
+<text x="780" y="309" text-anchor="middle" font-size="12" font-weight="400">1</text>
+<text x="884" y="309" text-anchor="middle" font-size="12" font-weight="400">4</text>
+<text x="988" y="309" text-anchor="middle" font-size="12" font-weight="400">8</text>
+<text x="22" y="398" text-anchor="start" font-size="15" font-weight="700">Sampled add p99</text>
+<text x="22" y="420" text-anchor="start" font-size="13" font-weight="400">µs ↓ • log scale</text>
+<line x1="195.00" x2="413.00" y1="453.00" y2="453.00" stroke="#dbe2e8" stroke-width="1"/>
+<text x="190" y="457.0" text-anchor="end" font-size="12" font-weight="400">0.01</text>
+<line x1="195.00" x2="413.00" y1="428.00" y2="428.00" stroke="#dbe2e8" stroke-width="1"/>
+<text x="190" y="432.0" text-anchor="end" font-size="12" font-weight="400">0.1</text>
+<line x1="195.00" x2="413.00" y1="403.00" y2="403.00" stroke="#dbe2e8" stroke-width="1"/>
+<text x="190" y="407.0" text-anchor="end" font-size="12" font-weight="400">1</text>
+<line x1="195.00" x2="413.00" y1="378.00" y2="378.00" stroke="#dbe2e8" stroke-width="1"/>
+<text x="190" y="382.0" text-anchor="end" font-size="12" font-weight="400">10</text>
+<line x1="195.00" x2="413.00" y1="353.00" y2="353.00" stroke="#dbe2e8" stroke-width="1"/>
+<text x="190" y="357.0" text-anchor="end" font-size="12" font-weight="400">100</text>
+<line x1="200.00" x2="304.00" y1="429.89" y2="370.85" stroke="#334155" stroke-width="2"/>
+<line x1="304.00" x2="408.00" y1="370.85" y2="363.84" stroke="#334155" stroke-width="2"/>
+<circle cx="200.00" cy="429.89" r="5" fill="#334155"/>
+<circle cx="304.00" cy="370.85" r="5" fill="#334155"/>
+<circle cx="408.00" cy="363.84" r="5" fill="#334155"/>
+<line x1="200.00" x2="304.00" y1="429.89" y2="370.70" stroke="#b74708" stroke-width="2"/>
+<line x1="304.00" x2="408.00" y1="370.70" y2="364.05" stroke="#b74708" stroke-width="2"/>
+<rect x="196.50" y="426.39" width="7" height="7" fill="#b74708"/>
+<rect x="300.50" y="367.20" width="7" height="7" fill="#b74708"/>
+<rect x="404.50" y="360.55" width="7" height="7" fill="#b74708"/>
+<line x1="200.00" x2="304.00" y1="429.89" y2="429.89" stroke="#007779" stroke-width="2"/>
+<line x1="304.00" x2="408.00" y1="429.89" y2="422.43" stroke="#007779" stroke-width="2"/>
+<path d="M 200.00 425.89 l 4 7 h -8 Z" fill="#007779"/>
+<path d="M 304.00 425.89 l 4 7 h -8 Z" fill="#007779"/>
+<path d="M 408.00 418.43 l 4 7 h -8 Z" fill="#007779"/>
+<text x="200" y="474" text-anchor="middle" font-size="12" font-weight="400">1</text>
+<text x="304" y="474" text-anchor="middle" font-size="12" font-weight="400">4</text>
+<text x="408" y="474" text-anchor="middle" font-size="12" font-weight="400">8</text>
+<line x1="485.00" x2="703.00" y1="453.00" y2="453.00" stroke="#dbe2e8" stroke-width="1"/>
+<text x="480" y="457.0" text-anchor="end" font-size="12" font-weight="400">0.01</text>
+<line x1="485.00" x2="703.00" y1="428.00" y2="428.00" stroke="#dbe2e8" stroke-width="1"/>
+<text x="480" y="432.0" text-anchor="end" font-size="12" font-weight="400">0.1</text>
+<line x1="485.00" x2="703.00" y1="403.00" y2="403.00" stroke="#dbe2e8" stroke-width="1"/>
+<text x="480" y="407.0" text-anchor="end" font-size="12" font-weight="400">1</text>
+<line x1="485.00" x2="703.00" y1="378.00" y2="378.00" stroke="#dbe2e8" stroke-width="1"/>
+<text x="480" y="382.0" text-anchor="end" font-size="12" font-weight="400">10</text>
+<line x1="485.00" x2="703.00" y1="353.00" y2="353.00" stroke="#dbe2e8" stroke-width="1"/>
+<text x="480" y="357.0" text-anchor="end" font-size="12" font-weight="400">100</text>
+<line x1="490.00" x2="594.00" y1="429.89" y2="374.17" stroke="#334155" stroke-width="2"/>
+<line x1="594.00" x2="698.00" y1="374.17" y2="363.09" stroke="#334155" stroke-width="2"/>
+<circle cx="490.00" cy="429.89" r="5" fill="#334155"/>
+<circle cx="594.00" cy="374.17" r="5" fill="#334155"/>
+<circle cx="698.00" cy="363.09" r="5" fill="#334155"/>
+<line x1="490.00" x2="594.00" y1="427.52" y2="377.56" stroke="#b74708" stroke-width="2"/>
+<line x1="594.00" x2="698.00" y1="377.56" y2="363.65" stroke="#b74708" stroke-width="2"/>
+<rect x="486.50" y="424.02" width="7" height="7" fill="#b74708"/>
+<rect x="590.50" y="374.06" width="7" height="7" fill="#b74708"/>
+<rect x="694.50" y="360.15" width="7" height="7" fill="#b74708"/>
+<line x1="490.00" x2="594.00" y1="429.89" y2="425.58" stroke="#007779" stroke-width="2"/>
+<line x1="594.00" x2="698.00" y1="425.58" y2="418.05" stroke="#007779" stroke-width="2"/>
+<path d="M 490.00 425.89 l 4 7 h -8 Z" fill="#007779"/>
+<path d="M 594.00 421.58 l 4 7 h -8 Z" fill="#007779"/>
+<path d="M 698.00 414.05 l 4 7 h -8 Z" fill="#007779"/>
+<text x="490" y="474" text-anchor="middle" font-size="12" font-weight="400">1</text>
+<text x="594" y="474" text-anchor="middle" font-size="12" font-weight="400">4</text>
+<text x="698" y="474" text-anchor="middle" font-size="12" font-weight="400">8</text>
+<line x1="775.00" x2="993.00" y1="453.00" y2="453.00" stroke="#dbe2e8" stroke-width="1"/>
+<text x="770" y="457.0" text-anchor="end" font-size="12" font-weight="400">0.01</text>
+<line x1="775.00" x2="993.00" y1="428.00" y2="428.00" stroke="#dbe2e8" stroke-width="1"/>
+<text x="770" y="432.0" text-anchor="end" font-size="12" font-weight="400">0.1</text>
+<line x1="775.00" x2="993.00" y1="403.00" y2="403.00" stroke="#dbe2e8" stroke-width="1"/>
+<text x="770" y="407.0" text-anchor="end" font-size="12" font-weight="400">1</text>
+<line x1="775.00" x2="993.00" y1="378.00" y2="378.00" stroke="#dbe2e8" stroke-width="1"/>
+<text x="770" y="382.0" text-anchor="end" font-size="12" font-weight="400">10</text>
+<line x1="775.00" x2="993.00" y1="353.00" y2="353.00" stroke="#dbe2e8" stroke-width="1"/>
+<text x="770" y="357.0" text-anchor="end" font-size="12" font-weight="400">100</text>
+<line x1="780.00" x2="884.00" y1="429.89" y2="374.89" stroke="#334155" stroke-width="2"/>
+<line x1="884.00" x2="988.00" y1="374.89" y2="362.25" stroke="#334155" stroke-width="2"/>
+<circle cx="780.00" cy="429.89" r="5" fill="#334155"/>
+<circle cx="884.00" cy="374.89" r="5" fill="#334155"/>
+<circle cx="988.00" cy="362.25" r="5" fill="#334155"/>
+<line x1="780.00" x2="884.00" y1="425.58" y2="388.12" stroke="#b74708" stroke-width="2"/>
+<line x1="884.00" x2="988.00" y1="388.12" y2="371.24" stroke="#b74708" stroke-width="2"/>
+<rect x="776.50" y="422.08" width="7" height="7" fill="#b74708"/>
+<rect x="880.50" y="384.62" width="7" height="7" fill="#b74708"/>
+<rect x="984.50" y="367.74" width="7" height="7" fill="#b74708"/>
+<line x1="780.00" x2="884.00" y1="429.89" y2="422.43" stroke="#007779" stroke-width="2"/>
+<line x1="884.00" x2="988.00" y1="422.43" y2="420.02" stroke="#007779" stroke-width="2"/>
+<path d="M 780.00 425.89 l 4 7 h -8 Z" fill="#007779"/>
+<path d="M 884.00 418.43 l 4 7 h -8 Z" fill="#007779"/>
+<path d="M 988.00 416.02 l 4 7 h -8 Z" fill="#007779"/>
+<text x="780" y="474" text-anchor="middle" font-size="12" font-weight="400">1</text>
+<text x="884" y="474" text-anchor="middle" font-size="12" font-weight="400">4</text>
+<text x="988" y="474" text-anchor="middle" font-size="12" font-weight="400">8</text>
+<text x="22" y="563" text-anchor="start" font-size="15" font-weight="700">Collect + encode</text>
+<text x="22" y="585" text-anchor="start" font-size="13" font-weight="400">p50 µs ↓ • log scale</text>
+<line x1="195.00" x2="413.00" y1="618.00" y2="618.00" stroke="#dbe2e8" stroke-width="1"/>
+<text x="190" y="622.0" text-anchor="end" font-size="12" font-weight="400">1</text>
+<line x1="195.00" x2="413.00" y1="584.67" y2="584.67" stroke="#dbe2e8" stroke-width="1"/>
+<text x="190" y="588.6666666666666" text-anchor="end" font-size="12" font-weight="400">10</text>
+<line x1="195.00" x2="413.00" y1="551.33" y2="551.33" stroke="#dbe2e8" stroke-width="1"/>
+<text x="190" y="555.3333333333334" text-anchor="end" font-size="12" font-weight="400">100</text>
+<line x1="195.00" x2="413.00" y1="518.00" y2="518.00" stroke="#dbe2e8" stroke-width="1"/>
+<text x="190" y="522.0" text-anchor="end" font-size="12" font-weight="400">1000</text>
+<line x1="200.00" x2="304.00" y1="591.81" y2="595.57" stroke="#334155" stroke-width="2"/>
+<line x1="304.00" x2="408.00" y1="595.57" y2="585.83" stroke="#334155" stroke-width="2"/>
+<circle cx="200.00" cy="591.81" r="5" fill="#334155"/>
+<circle cx="304.00" cy="595.57" r="5" fill="#334155"/>
+<circle cx="408.00" cy="585.83" r="5" fill="#334155"/>
+<line x1="200.00" x2="304.00" y1="592.11" y2="594.58" stroke="#b74708" stroke-width="2"/>
+<line x1="304.00" x2="408.00" y1="594.58" y2="587.97" stroke="#b74708" stroke-width="2"/>
+<rect x="196.50" y="588.61" width="7" height="7" fill="#b74708"/>
+<rect x="300.50" y="591.08" width="7" height="7" fill="#b74708"/>
+<rect x="404.50" y="584.47" width="7" height="7" fill="#b74708"/>
+<line x1="200.00" x2="304.00" y1="606.53" y2="605.10" stroke="#007779" stroke-width="2"/>
+<line x1="304.00" x2="408.00" y1="605.10" y2="591.37" stroke="#007779" stroke-width="2"/>
+<path d="M 200.00 602.53 l 4 7 h -8 Z" fill="#007779"/>
+<path d="M 304.00 601.10 l 4 7 h -8 Z" fill="#007779"/>
+<path d="M 408.00 587.37 l 4 7 h -8 Z" fill="#007779"/>
+<text x="200" y="639" text-anchor="middle" font-size="12" font-weight="400">1</text>
+<text x="304" y="639" text-anchor="middle" font-size="12" font-weight="400">4</text>
+<text x="408" y="639" text-anchor="middle" font-size="12" font-weight="400">8</text>
+<text x="304" y="660" text-anchor="middle" font-size="12" font-weight="400">concurrent writers</text>
+<line x1="485.00" x2="703.00" y1="618.00" y2="618.00" stroke="#dbe2e8" stroke-width="1"/>
+<text x="480" y="622.0" text-anchor="end" font-size="12" font-weight="400">1</text>
+<line x1="485.00" x2="703.00" y1="584.67" y2="584.67" stroke="#dbe2e8" stroke-width="1"/>
+<text x="480" y="588.6666666666666" text-anchor="end" font-size="12" font-weight="400">10</text>
+<line x1="485.00" x2="703.00" y1="551.33" y2="551.33" stroke="#dbe2e8" stroke-width="1"/>
+<text x="480" y="555.3333333333334" text-anchor="end" font-size="12" font-weight="400">100</text>
+<line x1="485.00" x2="703.00" y1="518.00" y2="518.00" stroke="#dbe2e8" stroke-width="1"/>
+<text x="480" y="522.0" text-anchor="end" font-size="12" font-weight="400">1000</text>
+<line x1="490.00" x2="594.00" y1="566.66" y2="567.21" stroke="#334155" stroke-width="2"/>
+<line x1="594.00" x2="698.00" y1="567.21" y2="565.16" stroke="#334155" stroke-width="2"/>
+<circle cx="490.00" cy="566.66" r="5" fill="#334155"/>
+<circle cx="594.00" cy="567.21" r="5" fill="#334155"/>
+<circle cx="698.00" cy="565.16" r="5" fill="#334155"/>
+<line x1="490.00" x2="594.00" y1="564.53" y2="568.15" stroke="#b74708" stroke-width="2"/>
+<line x1="594.00" x2="698.00" y1="568.15" y2="564.37" stroke="#b74708" stroke-width="2"/>
+<rect x="486.50" y="561.03" width="7" height="7" fill="#b74708"/>
+<rect x="590.50" y="564.65" width="7" height="7" fill="#b74708"/>
+<rect x="694.50" y="560.87" width="7" height="7" fill="#b74708"/>
+<line x1="490.00" x2="594.00" y1="568.34" y2="562.96" stroke="#007779" stroke-width="2"/>
+<line x1="594.00" x2="698.00" y1="562.96" y2="549.81" stroke="#007779" stroke-width="2"/>
+<path d="M 490.00 564.34 l 4 7 h -8 Z" fill="#007779"/>
+<path d="M 594.00 558.96 l 4 7 h -8 Z" fill="#007779"/>
+<path d="M 698.00 545.81 l 4 7 h -8 Z" fill="#007779"/>
+<text x="490" y="639" text-anchor="middle" font-size="12" font-weight="400">1</text>
+<text x="594" y="639" text-anchor="middle" font-size="12" font-weight="400">4</text>
+<text x="698" y="639" text-anchor="middle" font-size="12" font-weight="400">8</text>
+<text x="594" y="660" text-anchor="middle" font-size="12" font-weight="400">concurrent writers</text>
+<line x1="775.00" x2="993.00" y1="618.00" y2="618.00" stroke="#dbe2e8" stroke-width="1"/>
+<text x="770" y="622.0" text-anchor="end" font-size="12" font-weight="400">1</text>
+<line x1="775.00" x2="993.00" y1="584.67" y2="584.67" stroke="#dbe2e8" stroke-width="1"/>
+<text x="770" y="588.6666666666666" text-anchor="end" font-size="12" font-weight="400">10</text>
+<line x1="775.00" x2="993.00" y1="551.33" y2="551.33" stroke="#dbe2e8" stroke-width="1"/>
+<text x="770" y="555.3333333333334" text-anchor="end" font-size="12" font-weight="400">100</text>
+<line x1="775.00" x2="993.00" y1="518.00" y2="518.00" stroke="#dbe2e8" stroke-width="1"/>
+<text x="770" y="522.0" text-anchor="end" font-size="12" font-weight="400">1000</text>
+<line x1="780.00" x2="884.00" y1="568.42" y2="567.42" stroke="#334155" stroke-width="2"/>
+<line x1="884.00" x2="988.00" y1="567.42" y2="563.23" stroke="#334155" stroke-width="2"/>
+<circle cx="780.00" cy="568.42" r="5" fill="#334155"/>
+<circle cx="884.00" cy="567.42" r="5" fill="#334155"/>
+<circle cx="988.00" cy="563.23" r="5" fill="#334155"/>
+<line x1="780.00" x2="884.00" y1="567.96" y2="563.32" stroke="#b74708" stroke-width="2"/>
+<line x1="884.00" x2="988.00" y1="563.32" y2="555.36" stroke="#b74708" stroke-width="2"/>
+<rect x="776.50" y="564.46" width="7" height="7" fill="#b74708"/>
+<rect x="880.50" y="559.82" width="7" height="7" fill="#b74708"/>
+<rect x="984.50" y="551.86" width="7" height="7" fill="#b74708"/>
+<line x1="780.00" x2="884.00" y1="569.55" y2="562.53" stroke="#007779" stroke-width="2"/>
+<line x1="884.00" x2="988.00" y1="562.53" y2="549.83" stroke="#007779" stroke-width="2"/>
+<path d="M 780.00 565.55 l 4 7 h -8 Z" fill="#007779"/>
+<path d="M 884.00 558.53 l 4 7 h -8 Z" fill="#007779"/>
+<path d="M 988.00 545.83 l 4 7 h -8 Z" fill="#007779"/>
+<text x="780" y="639" text-anchor="middle" font-size="12" font-weight="400">1</text>
+<text x="884" y="639" text-anchor="middle" font-size="12" font-weight="400">4</text>
+<text x="988" y="639" text-anchor="middle" font-size="12" font-weight="400">8</text>
+<text x="884" y="660" text-anchor="middle" font-size="12" font-weight="400">concurrent writers</text>
+<line x1="24.00" x2="1055.00" y1="682.00" y2="682.00" stroke="#dbe2e8" stroke-width="1"/>
+<text x="24" y="716" text-anchor="start" font-size="21" font-weight="700">Retained heap after warming</text>
+<text x="24" y="740" text-anchor="start" font-size="14" font-weight="400">KiB requested, not RSS. Each panel has its own scale.</text>
+<text x="28" y="773" text-anchor="start" font-size="15" font-weight="700">1 series</text>
+<text x="28" y="799" text-anchor="start" font-size="13" font-weight="400">Current mutex</text>
+<line x1="148.00" x2="332.44" y1="795.00" y2="795.00" stroke="#334155" stroke-width="8"/>
+<text x="343.44108761329306" y="799" text-anchor="start" font-size="13" font-weight="400">1.07</text>
+<text x="28" y="824" text-anchor="start" font-size="13" font-weight="400">8 label shards</text>
+<line x1="148.00" x2="364.63" y1="820.00" y2="820.00" stroke="#b74708" stroke-width="8"/>
+<text x="375.63444108761325" y="824" text-anchor="start" font-size="13" font-weight="400">1.26</text>
+<text x="28" y="849" text-anchor="start" font-size="13" font-weight="400">8 writer stripes</text>
+<line x1="148.00" x2="370.00" y1="845.00" y2="845.00" stroke="#007779" stroke-width="8"/>
+<text x="381.0" y="849" text-anchor="start" font-size="13" font-weight="400">1.29</text>
+<text x="551" y="773" text-anchor="start" font-size="15" font-weight="700">256 series</text>
+<text x="551" y="799" text-anchor="start" font-size="13" font-weight="400">Current mutex</text>
+<line x1="671.00" x2="726.50" y1="795.00" y2="795.00" stroke="#334155" stroke-width="8"/>
+<text x="737.4985946876661" y="799" text-anchor="start" font-size="13" font-weight="400">77.13</text>
+<text x="551" y="824" text-anchor="start" font-size="13" font-weight="400">8 label shards</text>
+<line x1="671.00" x2="709.54" y1="820.00" y2="820.00" stroke="#b74708" stroke-width="8"/>
+<text x="720.5392854429899" y="824" text-anchor="start" font-size="13" font-weight="400">53.56</text>
+<text x="551" y="849" text-anchor="start" font-size="13" font-weight="400">8 writer stripes</text>
+<line x1="671.00" x2="893.00" y1="845.00" y2="845.00" stroke="#007779" stroke-width="8"/>
+<text x="904.0" y="849" text-anchor="start" font-size="13" font-weight="400">308.54</text>
+<text x="24" y="896" text-anchor="start" font-size="14" font-weight="400">Striped writes use a frozen label directory and distinct stripes in these runs; see the CSV for the one-cell control.</text>
+</g></svg>

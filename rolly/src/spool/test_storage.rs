@@ -80,6 +80,36 @@ fn age_rotation_starts_new_segment() {
 }
 
 #[test]
+fn a_chunk_only_acknowledges_records_from_the_open_spool_that_read_it() {
+    let dir = TestDir::new("reopen");
+    let other = TestDir::new("foreign");
+    let mut original = Spool::open(dir.config()).unwrap();
+    original.append(Signal::Traces, b"old", 1).unwrap();
+    let old = original.read(Signal::Traces, 0).unwrap().0.unwrap();
+    original.consume(&old).unwrap();
+    drop(original);
+
+    // All three new segments reuse the old sequence, offset and length.
+    for (target, signal) in [
+        (&dir, Signal::Traces),
+        (&dir, Signal::Logs),
+        (&other, Signal::Traces),
+    ] {
+        let mut spool = Spool::open(target.config()).unwrap();
+        spool.append(signal, b"new", 1).unwrap();
+        spool.consume(&old).unwrap();
+        let fresh = spool.read(signal, 0).unwrap().0.unwrap();
+        assert_eq!(fresh.body, b"new");
+        let mut wrong_signal = fresh.clone();
+        wrong_signal.signal = Signal::Metrics;
+        spool.consume(&wrong_signal).unwrap();
+        assert!(spool.has_data(signal));
+        spool.consume(&fresh).unwrap();
+        assert!(!spool.has_data(signal));
+    }
+}
+
+#[test]
 fn read_limits_chunks_and_resumes_after_consume() {
     let dir = TestDir::new("chunks");
     let mut spool = Spool::open(dir.config()).unwrap();

@@ -3,3 +3,6 @@
 # Beads and agent prompts
 .beads/
 .agent-prompts/
+
+# Python bytecode from the example scripts
+__pycache__/

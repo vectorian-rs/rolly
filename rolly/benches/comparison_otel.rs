@@ -97,47 +97,37 @@ fn bench_counter_3_attrs(c: &mut Criterion) {
 }
 
 fn bench_counter_5_attrs(c: &mut Criterion) {
-    let mut group = c.benchmark_group("comparison_counter_5_attrs");
-
-    let attrs_rolly: &[(&str, &str)] = &[
+    let attrs = &[
         ("method", "GET"),
         ("status", "200"),
         ("region", "us-east-1"),
         ("host", "api.example.com"),
         ("path", "/api/v1/users"),
     ];
+    bench_counter_order(c, attrs);
+}
 
-    let attrs_otel = [
-        KeyValue::new("method", "GET"),
-        KeyValue::new("status", "200"),
-        KeyValue::new("region", "us-east-1"),
-        KeyValue::new("host", "api.example.com"),
-        KeyValue::new("path", "/api/v1/users"),
-    ];
-
-    // rolly
-    let r_reg = rolly_registry();
-    let r_ctr = r_reg.counter("requests", "total requests");
-    r_ctr.add(1, attrs_rolly);
-
-    group.bench_function("rolly", |b| {
-        b.iter(|| {
-            r_ctr.add(black_box(1), black_box(attrs_rolly));
+// Keep both orderings and both libraries on identical prebuilt labels. Sorting
+// is done once, not as part of the measured recording call.
+fn bench_counter_order(c: &mut Criterion, attrs: &[(&'static str, &'static str)]) {
+    let mut group = c.benchmark_group(format!("comparison_counter_{}_attrs", attrs.len()));
+    let registry = rolly_registry();
+    let counter = registry.counter("requests", "total requests");
+    let provider = otel_provider();
+    let sdk = otel_meter(&provider).u64_counter("requests").build();
+    let mut sorted = attrs.to_vec();
+    sorted.sort_by_key(|pair| pair.0);
+    for (suffix, labels) in [("", attrs), ("_sorted", sorted.as_slice())] {
+        let sdk_labels: Vec<_> = labels.iter().map(|&(k, v)| KeyValue::new(k, v)).collect();
+        counter.add(1, labels);
+        sdk.add(1, &sdk_labels);
+        group.bench_function(format!("rolly{suffix}"), |b| {
+            b.iter(|| counter.add(black_box(1), black_box(labels)));
         });
-    });
-
-    // OTel SDK
-    let o_provider = otel_provider();
-    let o_meter = otel_meter(&o_provider);
-    let o_ctr = o_meter.u64_counter("requests").build();
-    o_ctr.add(1, &attrs_otel);
-
-    group.bench_function("otel_sdk", |b| {
-        b.iter(|| {
-            o_ctr.add(black_box(1), black_box(&attrs_otel));
+        group.bench_function(format!("otel_sdk{suffix}"), |b| {
+            b.iter(|| sdk.add(black_box(1), black_box(sdk_labels.as_slice())));
         });
-    });
-
+    }
     group.finish();
 }
 
@@ -638,9 +628,7 @@ fn bench_histogram_10_attrs(c: &mut Criterion) {
 // ---------------------------------------------------------------------------
 
 fn bench_counter_16_attrs(c: &mut Criterion) {
-    let mut group = c.benchmark_group("comparison_counter_16_attrs");
-
-    let attrs_rolly: &[(&str, &str)] = &[
+    let attrs = &[
         ("method", "GET"),
         ("status", "200"),
         ("region", "us-east-1"),
@@ -658,48 +646,7 @@ fn bench_counter_16_attrs(c: &mut Criterion) {
         ("replica", "2"),
         ("instance_type", "m5.xlarge"),
     ];
-
-    let attrs_otel = [
-        KeyValue::new("method", "GET"),
-        KeyValue::new("status", "200"),
-        KeyValue::new("region", "us-east-1"),
-        KeyValue::new("host", "api.example.com"),
-        KeyValue::new("path", "/api/v1/users"),
-        KeyValue::new("service", "user-service"),
-        KeyValue::new("version", "1.4.2"),
-        KeyValue::new("environment", "production"),
-        KeyValue::new("cluster", "main-cluster"),
-        KeyValue::new("availability_zone", "us-east-1a"),
-        KeyValue::new("namespace", "default"),
-        KeyValue::new("deployment", "user-service-v1"),
-        KeyValue::new("pod_name", "user-service-v1-7b9f4"),
-        KeyValue::new("container_id", "a1b2c3d4e5f6"),
-        KeyValue::new("replica", "2"),
-        KeyValue::new("instance_type", "m5.xlarge"),
-    ];
-
-    let r_reg = rolly_registry();
-    let r_ctr = r_reg.counter("requests", "total requests");
-    r_ctr.add(1, attrs_rolly);
-
-    group.bench_function("rolly", |b| {
-        b.iter(|| {
-            r_ctr.add(black_box(1), black_box(attrs_rolly));
-        });
-    });
-
-    let o_provider = otel_provider();
-    let o_meter = otel_meter(&o_provider);
-    let o_ctr = o_meter.u64_counter("requests").build();
-    o_ctr.add(1, &attrs_otel);
-
-    group.bench_function("otel_sdk", |b| {
-        b.iter(|| {
-            o_ctr.add(black_box(1), black_box(&attrs_otel));
-        });
-    });
-
-    group.finish();
+    bench_counter_order(c, attrs);
 }
 
 fn bench_histogram_16_attrs(c: &mut Criterion) {

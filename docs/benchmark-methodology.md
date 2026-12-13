@@ -9,22 +9,34 @@ Run commands below from the workspace root.
 | Location | Measures |
 |----------|----------|
 | `rolly/benches/proto_encoding.rs`, `otlp_encoding.rs`, `metrics_encoding.rs` | Core wire encoding |
-| `rolly/benches/comparison_otel.rs` | Metrics recording compared with the OpenTelemetry SDK test dependency |
+| `rolly/benches/comparison_otel.rs` | [Fixed key order and SDK comparison](benchmarks/fixed-attributes.md), plus other recording cases |
+| `rolly/benches/counter_storage_options.rs` | [Bound counter storage under contention](benchmarks/counter-storage-options.md): mutex vs shared atomic vs per-writer slots, not end-to-end recording |
+| `rolly/benches/counter_distribution.rs`, `counter_distribution_heap.rs` | [Hot vs mixed vs uniform requests](benchmarks/counter-distribution.md): real counter, label-hash sharding and writer stripes, with periodic collection and encoding |
 | `rolly/benches/allocation_scaling.rs` | Allocation behavior as workload size changes |
+| `rolly/benches/binding_paths.rs`, `binding_heap.rs` | [Bound counter storage, selective striping, cell layout and timer bias](benchmarks/binding-paths.md) |
 | `rolly-tracing/benches/scaling.rs` | [Spool, resource and span scaling: elapsed time and allocations](benchmarks/quadratic-followups.md) |
 | `rolly-tokio/benches/hot_path.rs` | Tracing/export submission overhead |
-| `rolly-tokio/benches/exporter_throughput.rs` | Tokio exporter throughput |
+| `rolly-tokio/benches/exporter_throughput.rs` | Test-channel submission and in-memory batch concatenation (not HTTP throughput) |
+| `rolly-tokio/benches/producer_admission.rs` | Production byte-queue admission with the worker parked: sampled p99 and producer speed ratio, with and without eviction |
+| `rolly/benches/mutex_contention.rs` | Shared instrument, same vs distinct two-label series per writer, with and without periodic collect-and-encode |
+| `rolly-tokio/benches/production_path.rs` | Application-thread cost and delivered bytes on loopback; `full_global` does not export metric snapshots or write JSON stderr |
 | `rolly-tokio/benches/realistic_scenario.rs` | Mixed application operations, attribute dimensions, and sustained load |
 | `rolly-tokio/benches/generate_flamecharts.rs` | Profiling and comparison-image generation (macOS `sample`) |
 
+Earlier striped-counter [loopback HTTP](benchmarks/striped-http.md) and [lookup/retry controls](benchmarks/counter-factors.md) are historical; their reports pin worktrees for reproducing the measurements without keeping diagnostic code in the library.
+
 The `_bench` feature exposes internals for measurement. It is not a supported application API.
 
-**Known failure:** the allocation-scaling benchmark currently fails its zero-allocation assertions for unsorted attributes, and subsequently hits a package-relative SVG output-path panic. See [verification gaps](verification-gaps.md#unsorted-attribute-allocation-failure-open) and [#72](https://github.com/vectorian-rs/rolly/issues/72) for reproduction, observed counts, and resolution criteria. Do not treat the command below or the historical SVG as a passing current release check.
+The [warmed, unsorted allocation check](verification-gaps.md#unsorted-attribute-allocation-regression-check) passed on the integrated candidate. It checks existing small attribute sets, not first inserts or arbitrary widths. SVG generation is optional; the historical chart is not release evidence.
 
 ```sh
 # Core recording comparison and allocation scaling
 cargo bench -p rolly --features _bench --bench comparison_otel
 cargo bench -p rolly --features _bench --bench allocation_scaling
+
+# Multi-producer contention and admission (default features, optimized)
+cargo bench --locked -p rolly --bench mutex_contention
+cargo bench --locked -p rolly-tokio --bench producer_admission
 
 # Tokio application workload and submission overhead
 cargo bench -p rolly-tokio --features _bench --bench realistic_scenario
@@ -35,6 +47,8 @@ cargo bench -p rolly-tokio --features _bench --bench realistic_scenario -- ecomm
 ```
 
 Use explicit packages and benchmark targets rather than the old root-level `benches/` commands. Inspect each benchmark's setup before interpreting the result: an in-memory sink isolates CPU overhead, while a live exporter includes scheduling, backpressure, and transport effects.
+
+For a measured example and the limits of the results, see the [shared-instrument and producer-admission comparison](benchmarks/producer-contention.md).
 
 ## Reproducible runs
 

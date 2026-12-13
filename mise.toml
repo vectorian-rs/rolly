@@ -17,3 +17,8 @@ run = "cargo build"
 [tasks.verify]
 description = "Full verification (lint + tests)"
 run = "cargo clippy -- -D warnings && cargo test"
+
+[tasks.kani]
+description = "Check rolly's bounded proof harnesses"
+tools = { "cargo:kani-verifier" = "0.68.0" }
+run = "cargo kani -p rolly"

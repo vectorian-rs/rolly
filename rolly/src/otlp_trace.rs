@@ -1,34 +1,11 @@
-//! Encode OTLP spans, events and the common attribute value types.
+//! Encode OTLP spans and their events.
 
 use std::borrow::Cow;
 
+use crate::otlp_common::{encode_key_value, KeyValue};
 use crate::proto::*;
 
 // --- Data types ---
-
-/// Scalar OTLP attribute or log body.
-#[derive(Debug, Clone)]
-pub enum AnyValue {
-    /// UTF-8 text.
-    String(String),
-    /// Signed 64-bit integer.
-    Int(i64),
-    /// Boolean flag.
-    Bool(bool),
-    /// Double-precision floating-point number.
-    Double(f64),
-    /// Opaque byte sequence.
-    Bytes(Vec<u8>),
-}
-
-/// Named OTLP attribute.
-#[derive(Debug, Clone)]
-pub struct KeyValue {
-    /// Usually a `tracing` field name, which is static.
-    pub key: Cow<'static, str>,
-    /// Attribute value.
-    pub value: AnyValue,
-}
 
 /// Role of a span in the traced operation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -110,44 +87,6 @@ pub struct SpanData {
 }
 
 // --- Encoding ---
-
-/// Encode an AnyValue into a protobuf AnyValue message.
-/// AnyValue proto: oneof value { string_value=1, bool_value=2, int_value=3, double_value=4, bytes_value=7 }
-///
-/// Uses `_always` variants because zero/false/0.0 are valid attribute values
-/// that must be encoded (they're inside a oneof, not default scalars).
-pub(crate) fn encode_any_value(buf: &mut Vec<u8>, val: &AnyValue) {
-    match val {
-        AnyValue::String(s) => encode_string_field(buf, 1, s),
-        AnyValue::Bool(b) => encode_varint_field_always(buf, 2, *b as u64),
-        AnyValue::Int(i) => encode_varint_field_always(buf, 3, i.cast_unsigned()),
-        AnyValue::Double(d) => encode_fixed64_field_always(buf, 4, d.to_bits()),
-        AnyValue::Bytes(b) => encode_bytes_field(buf, 7, b),
-    }
-}
-
-/// Encode a KeyValue: field 1 = key (string), field 2 = AnyValue (message).
-pub fn encode_key_value(buf: &mut Vec<u8>, kv: &KeyValue) {
-    encode_string_field(buf, 1, &kv.key);
-    encode_message_field_in_place(buf, 2, |buf| {
-        encode_any_value(buf, &kv.value);
-    });
-}
-
-/// Encode a Resource: field 1 = repeated KeyValue (attributes).
-pub fn encode_resource(buf: &mut Vec<u8>, attrs: &[KeyValue]) {
-    for kv in attrs {
-        encode_message_field_in_place(buf, 1, |buf| {
-            encode_key_value(buf, kv);
-        });
-    }
-}
-
-/// Encode an InstrumentationScope: field 1 = name, field 2 = version.
-pub(crate) fn encode_scope(buf: &mut Vec<u8>, name: &str, version: &str) {
-    encode_string_field(buf, 1, name);
-    encode_string_field(buf, 2, version);
-}
 
 /// Encode a Status message: field 2 = message, field 3 = code.
 fn encode_status(buf: &mut Vec<u8>, status: &SpanStatus) {

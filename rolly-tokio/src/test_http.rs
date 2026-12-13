@@ -1,8 +1,10 @@
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+#[path = "../tests/common/http.rs"]
+mod http;
+pub(crate) use http::{gunzip, header};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::time::{timeout, Duration};
 
-pub(crate) const OK: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+pub(crate) const OK: &[u8] = http::OK.as_bytes();
 
 /// An HTTP response with extra `headers` (each ending in CRLF) and `body`.
 pub(crate) fn reply(status: &str, headers: &str, body: &[u8]) -> Vec<u8> {
@@ -23,50 +25,10 @@ pub(crate) async fn read_request(stream: &mut TcpStream) -> (String, Vec<u8>) {
 pub(crate) async fn read_request_with_headers(
     stream: &mut TcpStream,
 ) -> (String, Vec<(String, String)>, Vec<u8>) {
-    timeout(Duration::from_secs(2), async {
-        let mut reader = BufReader::new(stream);
-        let mut line = String::new();
-        reader.read_line(&mut line).await.unwrap();
-        let path = line.split_whitespace().nth(1).unwrap().to_string();
-        let mut len = 0;
-        let mut headers = Vec::new();
-        loop {
-            line.clear();
-            assert_ne!(reader.read_line(&mut line).await.unwrap(), 0);
-            if line == "\r\n" {
-                break;
-            }
-            if let Some((name, value)) = line.split_once(':') {
-                let (name, value) = (name.to_ascii_lowercase(), value.trim().to_string());
-                if name == "content-length" {
-                    len = value.parse().unwrap();
-                }
-                headers.push((name, value));
-            }
-        }
-        let mut body = vec![0; len];
-        reader.read_exact(&mut body).await.unwrap();
-        (path, headers, body)
-    })
-    .await
-    .expect("timed out reading OTLP request")
-}
-
-/// The value of header `name` (lowercase), if the request has exactly one.
-pub(crate) fn header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
-    let mut values = headers.iter().filter(|(n, _)| n == name);
-    let (_, value) = values.next()?;
-    values.next().is_none().then_some(value.as_str())
-}
-
-/// Decompress a gzip request body.
-pub(crate) fn gunzip(body: &[u8]) -> Vec<u8> {
-    use std::io::Read;
-    let mut decoded = Vec::new();
-    flate2::read::GzDecoder::new(body)
-        .read_to_end(&mut decoded)
-        .expect("valid gzip body");
-    decoded
+    timeout(Duration::from_secs(2), http::read_http_request(stream))
+        .await
+        .expect("timed out reading OTLP request")
+        .expect("incomplete OTLP request")
 }
 
 /// Accept the next connection and read one request from it.

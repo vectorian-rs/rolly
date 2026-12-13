@@ -194,7 +194,7 @@ Report(s) ==
           consumed, chunkSegment, chunkStart, result, diskOn, mode, restarts,
           observedTaken, duplicateSeen, authorized, badConsume, badRead, badDrain>>
 
-(* Disk::finished clears probe/merge limits whenever has_data is false.
+(* DiskReplay::finished clears probe/merge limits whenever has_data is false.
  * This can occur on ANY joined job, not just this signal's replay. *)
 ResetEmpty(s) ==
     /\ diskOn /\ ForSignal(s) = {}
