@@ -20,7 +20,7 @@ fn encode_tag(buf: &mut Vec<u8>, field_number: u32, wire_type: u8) {
     encode_varint(buf, ((field_number as u64) << 3) | wire_type as u64);
 }
 
-/// Encode an OTLP flags field.
+/// Encode a fixed32 field: the protobuf tag followed by four little-endian bytes.
 pub(crate) fn encode_fixed32_field(buf: &mut Vec<u8>, field: u32, value: u32) {
     encode_tag(buf, field, WIRE_TYPE_FIXED32);
     buf.extend_from_slice(&value.to_le_bytes());

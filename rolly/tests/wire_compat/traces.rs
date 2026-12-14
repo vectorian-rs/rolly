@@ -12,6 +12,8 @@ fn trace_request_decodes_via_prost() {
         trace_id: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16],
         span_id: [0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0xA6, 0xA7, 0xA8],
         parent_span_id: [0xB1, 0xB2, 0xB3, 0xB4, 0xB5, 0xB6, 0xB7, 0xB8],
+        trace_state: Some("vendor=first,other=second"),
+        flags: 0x301,
         name: "my-span".into(),
         kind: SpanKind::Server,
         start_time_unix_nano: 1_000_000_000,
@@ -90,6 +92,8 @@ fn trace_request_decodes_via_prost() {
         s.parent_span_id,
         vec![0xB1, 0xB2, 0xB3, 0xB4, 0xB5, 0xB6, 0xB7, 0xB8]
     );
+    assert_eq!(s.trace_state, "vendor=first,other=second");
+    assert_eq!(s.flags, 0x301);
     assert_eq!(s.name, "my-span");
     assert_eq!(s.kind, 2); // SPAN_KIND_SERVER
     assert_eq!(s.start_time_unix_nano, 1_000_000_000);
@@ -143,6 +147,8 @@ fn trace_empty_attributes_decode() {
         trace_id: [0xAA; 16],
         span_id: [0xBB; 8],
         parent_span_id: [0; 8],
+        trace_state: None,
+        flags: 0,
         name: "no-attrs".into(),
         kind: SpanKind::Internal,
         start_time_unix_nano: 100,
@@ -157,6 +163,8 @@ fn trace_empty_attributes_decode() {
     let req = ExportTraceServiceRequest::decode(bytes.as_slice()).expect("decode failed");
 
     let s = &req.resource_spans[0].scope_spans[0].spans[0];
+    assert!(s.trace_state.is_empty());
+    assert_eq!(s.flags, 0);
     assert_eq!(s.name, "no-attrs");
     assert!(s.attributes.is_empty());
 }
@@ -168,6 +176,8 @@ fn trace_multiple_spans_decode() {
             trace_id: [i as u8; 16],
             span_id: [i as u8 + 10; 8],
             parent_span_id: [0; 8],
+            trace_state: None,
+            flags: 0,
             name: format!("span-{}", i).into(),
             kind: SpanKind::Client,
             start_time_unix_nano: 1000 * (i as u64 + 1),

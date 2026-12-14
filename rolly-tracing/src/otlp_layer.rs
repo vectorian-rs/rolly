@@ -335,7 +335,17 @@ where
             }),
         };
 
+        // OTLP SpanFlags bits 8/9: parent locality known / remote.
+        let locality = if fields.remote_parent {
+            0x300
+        } else if fields.parent_span_id != [0; 8] {
+            0x100
+        } else {
+            0
+        };
         let span_data = SpanData {
+            trace_state: fields.context.tracestate(),
+            flags: locality | u32::from(fields.context.is_sampled()),
             trace_id: fields.context.trace_id(),
             span_id: fields.context.span_id(),
             parent_span_id: fields.parent_span_id,
@@ -349,11 +359,7 @@ where
             status,
         };
 
-        self.sink.send_traces(self.envelope.trace_with_context(
-            &span_data,
-            &fields.context,
-            fields.remote_parent,
-        ));
+        self.sink.send_traces(self.envelope.traces(&[span_data]));
     }
 }
 

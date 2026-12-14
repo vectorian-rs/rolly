@@ -14,11 +14,13 @@ fn attrs(service: &str) -> Vec<KeyValue> {
     }]
 }
 
-fn span(n: u8) -> SpanData {
+fn span(n: u8) -> SpanData<'static> {
     SpanData {
         trace_id: [n; 16],
         span_id: [n; 8],
         parent_span_id: [0; 8],
+        trace_state: None,
+        flags: 0,
         name: format!("span-{n}").into(),
         kind: SpanKind::Internal,
         start_time_unix_nano: 1,

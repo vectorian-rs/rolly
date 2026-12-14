@@ -44,32 +44,8 @@ impl Envelope {
     }
 
     /// An `ExportTraceServiceRequest` holding `spans`.
-    pub fn traces(&self, spans: &[SpanData]) -> Vec<u8> {
+    pub fn traces(&self, spans: &[SpanData<'_>]) -> Vec<u8> {
         self.request(spans, encode_span)
-    }
-
-    /// One tracing-layer span with W3C state and OTLP parent locality.
-    pub fn trace_with_context(
-        &self,
-        span: &SpanData,
-        context: &crate::TraceContext,
-        remote_parent: bool,
-    ) -> Vec<u8> {
-        self.request(std::slice::from_ref(span), |buf, span| {
-            encode_span(buf, span);
-            if let Some(state) = context.tracestate() {
-                crate::proto::encode_string_field(buf, 3, state);
-            }
-            // OTLP SpanFlags: bits 8/9 say whether parent locality is known/remote.
-            let locality = if remote_parent {
-                0x300
-            } else if span.parent_span_id != [0; 8] {
-                0x100
-            } else {
-                0
-            };
-            crate::proto::encode_fixed32_field(buf, 16, locality | u32::from(context.is_sampled()));
-        })
     }
 
     /// An `ExportLogsServiceRequest` holding `logs`.
