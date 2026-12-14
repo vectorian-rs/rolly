@@ -22,7 +22,7 @@ These are comparisons between **Rolly configurations**, not application speedups
 | [`rolly-tracing`](https://crates.io/crates/rolly-tracing) | The `tracing` layer: spans and events become OTLP traces and logs. |
 | [`rolly-tokio`](https://crates.io/crates/rolly-tokio) | Tokio transport: batching HTTP exporter via reqwest, and `init`. |
 
-All three share a workspace version. Most applications add only `rolly-tokio`: it re-exports application-facing core APIs (configuration, instruments, registry and sink), but not the low-level spool or every core module. With its default `tracing` feature it also re-exports the `rolly-tracing` layer (`build_layer`, `LayerConfig`) and `init`. See [Transport only](#transport-only) for the exporter alone.
+All three share a workspace version and require **Rust 1.99.1 or newer**. For a Tokio service that owns its subscriber, start with [`rolly_tokio::init`](#quick-start-tokio). If your application already installs a subscriber, [compose the Rolly layer](#composable-setup-no-global-subscriber) instead. Use `rolly` alone to record and encode metrics without a runtime, or see [Transport only](#transport-only) if you need HTTP delivery without a tracing layer.
 
 Upgrading? See the [0.16 → 1.0 migration guide](docs/migration-1.0.md).
 
@@ -30,45 +30,65 @@ Try the [runnable CLI and Tokio applications](examples/README.md) to verify trac
 
 ## Quick Start (tokio)
 
-```toml
-[dependencies]
-rolly-tokio = "0.16"
-tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
-tracing = "0.1"
+Start a local OpenTelemetry Collector with Docker. Run this from a directory Docker can bind-mount (for example, under your home directory). These commands create a fresh Cargo project and write Collector output to `collector-output/`:
+
+```sh
+cargo new rolly-quickstart
+cd rolly-quickstart
+mkdir -p collector-output
+curl -fsSLo collector.yaml https://raw.githubusercontent.com/vectorian-rs/rolly/c2faefc8d82ca15b0b569daadf259927847ea954/rolly-tokio/tests/fixtures/otel-config.yaml
+docker run -d --name rolly-quickstart-collector --user "$(id -u):$(id -g)" \
+  -p 127.0.0.1:14318:4318 -p 127.0.0.1:13133:13133 \
+  --mount "type=bind,src=$PWD/collector.yaml,dst=/etc/otelcol-contrib/config.yaml,readonly" \
+  --mount "type=bind,src=$PWD/collector-output,dst=/out" \
+  otel/opentelemetry-collector-contrib:0.147.0
+curl -fsS --retry 10 --retry-all-errors --retry-delay 1 http://127.0.0.1:13133/
+
+# Use the pre-release code until 1.0 is published.
+cargo add rolly-tokio --git https://github.com/vectorian-rs/rolly.git --rev c2faefc8d82ca15b0b569daadf259927847ea954
+cargo add tokio@1 --features macros,rt-multi-thread
+cargo add tracing@0.1
 ```
 
+Replace `src/main.rs` with:
+
 ```rust
-use rolly_tokio::{init, OtlpEndpoint, TelemetryConfig};
-use std::time::Duration;
+use rolly_tokio::{counter, init, OtlpEndpoint, TelemetryConfig};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut config = TelemetryConfig::default();
-    config.service_name = "my-service".into();
-    config.service_version = env!("CARGO_PKG_VERSION").into();
-    config.environment = "prod".into();
-    // A base URL: rolly appends /v1/traces, /v1/logs and /v1/metrics.
-    let collector = OtlpEndpoint::try_base("http://collector:4318")?;
+    config.service_name = "rolly-quickstart".into();
+    // A base URL: Rolly appends /v1/traces, /v1/logs and /v1/metrics.
+    let collector = OtlpEndpoint::try_base("http://127.0.0.1:14318")?;
     config.otlp_traces_endpoint = Some(collector.clone());
     config.otlp_logs_endpoint = Some(collector.clone());
     config.otlp_metrics_endpoint = Some(collector);
-    config.use_metrics_interval = Some(Duration::from_secs(30));
 
-    // Checks every endpoint before installing anything; see below.
     let guard = init(config).await?;
-
-    // Enabled signals are exported as OTLP/HTTP Protobuf.
     tracing::info_span!("process_job", job_id = 42).in_scope(|| {
+        counter("jobs_completed", "Jobs completed").add(1, &[]);
         tracing::info!("job completed");
     });
 
-    // Wait for pending export attempts before the Tokio runtime exits.
+    // Collect the last metrics snapshot and drain while Tokio is running.
     guard.shutdown().await;
     Ok(())
 }
 ```
 
-Call `guard.shutdown().await` while the Tokio runtime is still running. Inside Tokio, dropping the guard only schedules a best-effort drain; runtime teardown can cancel it. Outside Tokio, dropping the guard waits up to the configured shutdown deadline.
+Run the program and check each signal. If the Collector hasn't flushed its output yet, wait a moment and retry the `grep` commands.
+
+```sh
+cargo run
+grep -F 'process_job' collector-output/traces.json
+grep -F 'job completed' collector-output/logs.json
+grep -F 'jobs_completed' collector-output/metrics.json
+```
+
+When you're done with the Collector, stop and remove it with `docker rm -f rolly-quickstart-collector`. Leave it running if you're trying the [async propagation example](#tracing-across-services) below.
+
+Call `guard.shutdown().await` while the Tokio runtime is still running. Dropping the guard inside Tokio only schedules a best-effort drain; runtime teardown can cancel it. See [shutdown behavior](#tokio-export-limits-and-delivery) for deadlines and disk I/O.
 
 ### How configuration works
 
@@ -96,7 +116,9 @@ The config says where each signal goes:
 An existing `log` logger remains installed. When no logger is installed, `init` also bridges `log` records into tracing. `init` returns an error if the configuration is invalid (including an endpoint that is not an absolute `http://` or `https://` URL), a global tracing subscriber is already set, or a configured endpoint fails its startup checks:
 
 1. A connection opens, directly or through a proxy, and for `https`, the TLS handshake completes.
-2. An empty OTLP export, sent with your headers and compression, is answered with HTTP 200, as every export must be. This proves that the path, the credentials and the protocol are right; an empty export adds no data.
+2. The endpoint returns HTTP 200 for an empty OTLP/HTTP Protobuf export sent with your headers and compression. The probe checks the HTTP status, not the response acknowledgment or acceptance of nonempty payloads. Verify actual delivery with a smoke test.
+
+**Using Honeycomb?** Its endpoint rejects the Tokio exporter's empty startup probe. Send from Rolly to a local or reachable Collector configured to forward to Honeycomb; see the [Honeycomb setup](examples/README.md#send-to-honeycomb).
 
 Connection failures (including a host name that does not resolve), timeouts and HTTP 429, 502, 503 and 504 are retried with backoff until `config.limits.startup_timeout` (default 10 seconds), so a collector that starts a moment after your service is still found. TLS failures and other statuses, such as 401, 404 or 204, fail at once. The error names the signal and the failed check, never the URL:
 
@@ -106,20 +128,27 @@ Connection failures (including a host name that does not resolve), timeouts and 
 # let config = rolly_tokio::TelemetryConfig::default();
 use rolly_tokio::{init, InitError, StartError};
 
-match init(config).await {
-    Ok(guard) => {
-        // Run your application, then drain before stopping Tokio.
-        guard.shutdown().await;
-    }
+// App policy: keep serving with stderr logging if the startup probe fails.
+let guard = match init(config.clone()).await {
+    Ok(guard) => guard,
     Err(InitError::Exporter(StartError::Unreachable(error))) => {
-        // e.g. "logs endpoint: answered an empty OTLP export with HTTP 401"
-        eprintln!("telemetry disabled: {error}");
+        eprintln!("OTLP export disabled: {error}");
+        let mut local = config;
+        local.otlp_traces_endpoint = None;
+        local.otlp_logs_endpoint = None;
+        local.otlp_metrics_endpoint = None;
+        local.log_to_stderr = true;
+        init(local).await?
     }
-    Err(error) => eprintln!("telemetry disabled: {error}"),
-}
+    Err(error) => return Err(error.into()),
+};
+// Run your application, then drain before stopping Tokio.
+guard.shutdown().await;
 # Ok(())
 # }
 ```
+
+This fallback also covers permanent probe failures such as bad credentials. Alert on the error or narrow the match to your retryable cases. The fallback installs a local-only global subscriber; it does not reconnect or enable OTLP when the Collector returns. If telemetry is required for readiness, keep the checked startup failure instead.
 
 Config structs are `#[non_exhaustive]`. When migrating from a struct literal (even one with `..Default::default()`), start with the config's default or constructor, then set the public fields you need. Use `SpoolConfig::new(dir)` for a disk spool or `MetricsExportConfig::new(service_name)` if you encode metrics in a custom transport.
 
@@ -146,8 +175,6 @@ guard.shutdown().await;
 ```
 
 `TokioExporter` and standalone metrics take the same settings as `ExporterConfig::headers`/`compression` and `MetricsConfig::headers`/`compression`.
-
-Honeycomb rejects the Tokio exporter's empty startup probe. For Honeycomb, point the Tokio exporter at an OpenTelemetry Collector configured to forward to Honeycomb. See the [Honeycomb example setup](examples/README.md#send-to-honeycomb).
 
 ### Loading settings from environment variables
 
@@ -255,9 +282,8 @@ tracing_subscriber::registry().with(layer).init();
 
 Turn off `rolly-tokio`'s default `tracing` feature to omit `rolly-tracing`, `tracing-subscriber`, and the `init` and `build_layer` APIs. The exporter and standalone metrics still work. The transport uses `tracing` to emit diagnostics and suppress instrumentation around its own HTTP work; it does not install a subscriber. The `rolly` core itself has no logging or tracing dependencies.
 
-```toml
-[dependencies]
-rolly-tokio = { version = "0.16", default-features = false }
+```sh
+cargo add rolly-tokio --no-default-features --git https://github.com/vectorian-rs/rolly.git --rev c2faefc8d82ca15b0b569daadf259927847ea954
 ```
 
 `TokioExporter` accepts encoded OTLP requests through `TelemetrySink`, and `start_metrics` exports an app-owned `MetricsRegistry`. Metric exemplars read the current trace context through `rolly::metrics::set_trace_context_source`; `rolly-tracing` registers its source when it builds its layer.
@@ -423,7 +449,9 @@ if let Some(stats) = guard.exporter_stats() {
 
 Rolly suppresses instrumentation while polling its own HTTP operations. To catch events from detached HTTP tasks as well, OTLP excludes the targets `h2`, `hyper`, `hyper_rustls`, `hyper_util`, `reqwest`, `rustls`, `tokio_rustls`, `want` and their module targets at every level, including when those libraries are used by the app. This backstop does not filter other subscriber outputs.
 
-**Shutdown:** `ExporterLimits::shutdown_timeout` defaults to **5 seconds** for the whole shutdown, independent of upload queue depth. Inside Tokio, `Drop` only schedules a best-effort drain. Call and await `shutdown()` before stopping the runtime. Under Kubernetes’ default 30-second termination grace period, a 5-second drain leaves 25 seconds for the rest of the application’s shutdown if started promptly. At expiry the exporter cancels unfinished network work and counts abandoned live payloads as drops. Previously spooled data stays available for replay; blocking disk operations already in progress may still finish, and until they do they keep the spool directory locked. An exporter started again in the same process on the same directory right after such a shutdown may therefore not acquire it, and then runs without the disk buffer. A timed-out upload may already have reached the receiver.
+**Shutdown:** `ExporterLimits::shutdown_timeout` defaults to **5 seconds** for the async drain, independent of upload queue depth. Inside Tokio, `Drop` only schedules a best-effort drain. Call and await `shutdown()` before stopping the runtime. At expiry the exporter cancels unfinished network work and counts abandoned live payloads as drops. A timed-out upload may already have reached the receiver.
+
+The drain deadline is **not a process-exit deadline**. Tokio cannot cancel already running blocking work, such as a stalled spool write, and normal runtime teardown can still wait for it. A running disk operation can also keep the spool directory locked after the async drain returns; a new exporter in the same process may then start without disk buffering. Previously spooled data remains available for replay. Test time from termination signal to actual process exit on your deployment volume, within your real termination grace period.
 
 ### Tokio disk buffer (opt-in)
 
@@ -522,35 +550,42 @@ When checkout retries a payment, both attempts share a trace ID. Each attempt ne
 
 With the Rolly layer installed, extract a **trusted** caller's [W3C Trace Context](https://www.w3.org/TR/trace-context/) before creating the server span. Create a client span for each outbound attempt. Inject **inside** that span, not from its parent. The same helpers are available from `rolly_tracing` without Tokio.
 
+For async HTTP, create and instrument the server span around the handler future. Inside it, create a new client span on each retry and instrument the future that both injects the headers and sends the request:
+
 ```rust
-use rolly_tokio::{current_trace_context, with_remote_parent, TraceContext};
-use tracing::info_span;
+# fn main() { let _ = send_attempt; }
+use reqwest::{header::{HeaderName, HeaderValue}, Client, Request, Response};
+use rolly_tokio::current_trace_context;
+use tracing::{info_span, Instrument};
 
-// Your HTTP adapter supplies one traceparent and comma-joined tracestate.
-fn payment_headers(parent: Option<&str>, state: Option<&str>)
-    -> std::collections::HashMap<String, String>
-{
-    let remote = parent.and_then(|p| TraceContext::extract(p, state));
-    let request = with_remote_parent(remote, || {
-        info_span!(parent: None, "checkout", otel.kind = "server")
-    });
-    request.in_scope(|| {
-        let attempt = info_span!("call payments", otel.kind = "client");
-        attempt.in_scope(|| {
-            let mut headers = std::collections::HashMap::new();
-            if let Some(cx) = current_trace_context() {
-                cx.inject(|name, value| {
-                    headers.insert(name.to_owned(), value.to_owned());
-                });
-            }
-            // In a real client, also make the request inside this span.
-            headers
-        })
-    })
+async fn send_attempt(
+    client: &Client,
+    mut request: Request,
+    attempt: u8,
+) -> Result<Response, reqwest::Error> {
+    async {
+        let headers = request.headers_mut();
+        headers.remove("traceparent");
+        headers.remove("tracestate");
+        if let Some(context) = current_trace_context() {
+            context.inject(|name, value| {
+                headers.insert(
+                    HeaderName::from_static(name),
+                    HeaderValue::from_str(value).expect("validated W3C header value"),
+                );
+            });
+        }
+        client.execute(request).await
+    }
+    .instrument(info_span!("payment_attempt", otel.kind = "client", attempt))
+    .await
 }
+```
 
-let incoming = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
-let _outbound = payment_headers(Some(incoming), None);
+The runnable [async propagation example](rolly-tokio/examples/async_propagation.rs) also shows trusted extraction, bounded multi-header `tracestate` handling, and a single retry on HTTP 503. With the Quick Start Collector running, use a second terminal to start `python3 -m http.server 8080 --bind 127.0.0.1`. Then run this from a checkout of Rolly:
+
+```sh
+cargo run --locked -p rolly-tokio --example async_propagation -- http://127.0.0.1:8080/
 ```
 
 - Prefer `parent: None` for request boundaries. With ordinary contextual syntax (`info_span!("request")`), a local ancestor visible to Rolly (for example, middleware) wins. Keep the closure to **one** constructor: the first root seen by Rolly consumes the context, and disabled or filtered spans do not consume it.

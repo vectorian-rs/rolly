@@ -64,7 +64,9 @@ impl TelemetryGuard {
     }
 
     /// Attempt a final metrics collection and drain within
-    /// [`crate::ExporterLimits::shutdown_timeout`]. This does not guarantee delivery.
+    /// [`crate::ExporterLimits::shutdown_timeout`]. This does not guarantee delivery
+    /// or bound process exit: runtime teardown may still wait for already running
+    /// blocking work, such as a spool write.
     pub async fn shutdown(mut self) {
         self.abort_tasks();
         if let Some(exporter) = self.exporter.take() {
