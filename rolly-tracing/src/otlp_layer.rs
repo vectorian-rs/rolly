@@ -2,6 +2,7 @@
 
 use std::borrow::Cow;
 use std::collections::HashMap;
+use std::sync::Arc;
 mod fields;
 mod trace_context;
 use self::fields::FieldCollector;
@@ -13,8 +14,6 @@ use tracing::Subscriber;
 use tracing_subscriber::layer::Context;
 use tracing_subscriber::registry::LookupSpan;
 use tracing_subscriber::Layer;
-
-use std::sync::Arc;
 
 use rolly::__private::{
     now_nanos, random_bytes, resource_attributes, AnyValue, Envelope, KeyValue, LogData,
@@ -88,6 +87,7 @@ pub struct OtlpLayer {
     export_traces: bool,
     export_logs: bool,
     log_level: LevelFilter,
+    event_level: LevelFilter,
     /// Longest string value exported from application fields.
     max_value: usize,
     /// Sampling rate: 1.0 = all, 0.0 = none. Deterministic based on trace_id.
@@ -113,6 +113,7 @@ impl OtlpLayer {
             export_traces: config.export_traces,
             export_logs: config.export_logs,
             log_level: LevelFilter::INFO,
+            event_level: LevelFilter::TRACE,
             max_value: rolly::__private::DEFAULT_MAX_ATTRIBUTE_VALUE_BYTES,
             sampling_rate: config.sampling_rate,
             fill_id: random_bytes,
@@ -121,6 +122,11 @@ impl OtlpLayer {
 
     pub(crate) fn with_log_level(mut self, log_level: LevelFilter) -> Self {
         self.log_level = log_level;
+        self
+    }
+
+    pub(crate) fn with_event_level(mut self, event_level: LevelFilter) -> Self {
+        self.event_level = event_level;
         self
     }
 
@@ -214,7 +220,8 @@ where
 
     fn on_event(&self, event: &tracing::Event<'_>, ctx: Context<'_, S>) {
         let need_log = self.export_logs && *event.metadata().level() <= self.log_level;
-        if !need_log && !self.export_traces {
+        let span_event = self.export_traces && *event.metadata().level() <= self.event_level;
+        if !need_log && !span_event {
             return;
         }
 
@@ -230,6 +237,8 @@ where
             ctx.lookup_current()
         };
 
+        // Copy just the IDs and decision. Do not hold an extensions read lock
+        // across application formatting, sink calls or the later write lock.
         let (trace_id, span_id, sampled) = parent_span
             .as_ref()
             .and_then(|s| {
@@ -243,7 +252,7 @@ where
             })
             .unwrap_or(([0u8; 16], [0u8; 8], true));
 
-        let need_span_event = self.export_traces && sampled && parent_span.is_some();
+        let need_span_event = span_event && sampled && parent_span.is_some();
         if !need_log && !need_span_event {
             return;
         }

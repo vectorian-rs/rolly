@@ -88,7 +88,8 @@ The config says where each signal goes:
 | `otlp_traces_endpoint`, `otlp_logs_endpoint`, `otlp_metrics_endpoint` | `Some(OtlpEndpoint::base(url))`: rolly appends `/v1/traces`, `/v1/logs` or `/v1/metrics` to the URL's path, before any query. `Some(OtlpEndpoint::full(url))`: the complete URL, used as-is. `None`: the signal is not exported. |
 | `otlp_headers` | HTTP headers sent with every request, such as an API key. |
 | `otlp_compression` | `Compression::Gzip` or `Compression::None` (default). |
-| `otlp_log_level` | Minimum severity for OTLP log records (`LogLevel::Info` by default). Set `LogLevel::Trace` for every application log level or `LogLevel::Off` to disable log records. Does not affect stderr, traces or span events. |
+| `otlp_log_level` | Minimum severity for OTLP log records (`LogLevel::Info` by default). Set `LogLevel::Trace` for every application log level or `LogLevel::Off` to disable log records. Does not affect stderr or span sampling. |
+| `span_event_level` | Optional minimum severity for events attached to sampled spans. Defaults to all levels except at local sampling rate zero, where only events enabled for OTLP logs are considered. |
 | `max_attribute_value_bytes` | Longest exported string from application fields: attribute values, log bodies, span event names and status messages (32 KiB by default). Longer values are cut at a character boundary. |
 | `limits` | Startup timeout, memory budgets, export deadline and the opt-in disk spool. |
 
@@ -564,6 +565,8 @@ let _outbound = payment_headers(Some(incoming), None);
 - `Some(1.0)` or `None` — sample all local roots (default)
 - `Some(0.1)` — sample about 10% of local roots
 - `Some(0.0)` — sample no local roots
+
+At local rate zero, Rolly still exports spans for a sampled remote parent. By default it only attaches events already enabled for OTLP logs, so a service with INFO logs need not evaluate expensive DEBUG or TRACE fields. Set `config.span_event_level = Some(rolly_tokio::LogLevel::Trace)` to capture all span events without increasing log volume. This enables field evaluation even outside sampled spans: `tracing` checks callsite interest before it supplies an event's parent. Other layers (including stderr) can independently enable fields.
 
 Child spans and span events within a sampled-out trace are suppressed. OTLP logs are exported independently of trace sampling and keep their correlation IDs, even if the corresponding trace was not exported. Metrics are never sampled.
 

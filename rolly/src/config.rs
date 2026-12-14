@@ -115,8 +115,14 @@ pub struct TelemetryConfig {
     /// Compression for OTLP request bodies. Defaults to none.
     pub otlp_compression: Compression,
     /// Minimum severity for OTLP log records. Defaults to [`LogLevel::Info`].
-    /// Does not affect stderr, traces, or events attached to spans.
+    /// Does not change stderr output or span sampling.
     pub otlp_log_level: LogLevel,
+    /// Minimum severity for events attached to sampled spans, independent of
+    /// log export. By default capture all levels, except at local sampling rate
+    /// zero where only events enabled for OTLP logs are considered. Set to
+    /// `Some(LogLevel::Trace)` for all remote span events even at zero rate;
+    /// this enables field evaluation even outside sampled spans.
+    pub span_event_level: Option<LogLevel>,
     /// Longest string value exported from application fields, in bytes:
     /// attribute values, log bodies, span event names and status messages.
     /// Longer values are cut at a character boundary. Defaults to 32 KiB.
@@ -143,6 +149,7 @@ impl Default for TelemetryConfig {
             otlp_headers: OtlpHeaders::new(),
             otlp_compression: Compression::None,
             otlp_log_level: LogLevel::Info,
+            span_event_level: None,
             max_attribute_value_bytes: DEFAULT_MAX_ATTRIBUTE_VALUE_BYTES,
             limits: ExporterLimits::default(),
         }

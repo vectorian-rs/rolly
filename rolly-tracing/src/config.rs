@@ -33,8 +33,14 @@ pub struct LayerConfig {
     /// Does not affect OTLP log export.
     pub sampling_rate: f64,
     /// Minimum severity for OTLP log records. Defaults to [`rolly::LogLevel::Info`].
-    /// Does not affect stderr, traces, or events attached to spans.
+    /// Does not change stderr output or span sampling.
     pub otlp_log_level: rolly::LogLevel,
+    /// Minimum severity for events attached to sampled spans, independent of
+    /// log export. By default capture all levels, except at local sampling rate
+    /// zero where only events enabled for OTLP logs are considered. Set to
+    /// `Some(rolly::LogLevel::Trace)` for all remote span events even at zero rate;
+    /// this enables field evaluation even outside sampled spans.
+    pub span_event_level: Option<rolly::LogLevel>,
     /// Maximum bytes of a string exported from application fields, default 32 KiB.
     /// Values are cut at a UTF-8 character boundary. Numeric fields are unchanged.
     pub max_attribute_value_bytes: usize,
@@ -70,6 +76,7 @@ impl Default for LayerConfig {
             resource_attributes: Vec::new(),
             sampling_rate: 1.0,
             otlp_log_level: rolly::LogLevel::Info,
+            span_event_level: None,
             max_attribute_value_bytes: rolly::__private::DEFAULT_MAX_ATTRIBUTE_VALUE_BYTES,
             scope_name: rolly::constants::scope::DEFAULT_NAME.to_string(),
             scope_version: rolly::constants::scope::DEFAULT_VERSION.to_string(),

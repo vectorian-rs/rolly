@@ -52,6 +52,7 @@ fn service(name: &str, sink: Arc<Captured>, rate: f64) -> impl tracing::Subscrib
     config.service_name = name.to_owned();
     config.log_to_stderr = false;
     config.sampling_rate = rate;
+    config.span_event_level = Some(rolly::LogLevel::Trace);
     tracing_subscriber::registry().with(build_layer(&config, sink))
 }
 
@@ -82,6 +83,9 @@ fn payment(stream: &mut TcpStream, attempt: usize) -> TraceContext {
     // No ambient parent in this handler. Exercise both ways to create a root:
     // checkout uses explicit parent: None; payments uses contextual syntax.
     let request = with_remote_parent(Some(parent), || info_span!("payment", otel.kind = "server"));
+    // An explicit event parent need not be entered. A current-span-only
+    // interest check would silently drop this event at local rate zero.
+    tracing::debug!(parent: &request, "accepted request");
     let next = request.in_scope(|| {
         info_span!("database").in_scope(|| {
             tracing::info!("query");
@@ -199,6 +203,8 @@ fn exchange(sampled: bool) {
         assert_eq!(client.span_id, callers[i].span_id());
         assert_eq!(client.parent_span_id, root.span_id);
         assert_eq!(server.parent_span_id, client.span_id);
+        assert_eq!(server.events.len(), 1);
+        assert_eq!(server.events[0].name, "accepted request");
         assert_eq!(database.parent_span_id, server.span_id);
         assert_eq!(database.span_id, downstream[i].span_id());
     }

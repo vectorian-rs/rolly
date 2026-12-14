@@ -132,6 +132,38 @@ fn log_threshold_does_not_change_traces_or_span_events() {
 }
 
 #[test]
+fn remote_span_events_respect_the_threshold_even_with_another_layer() {
+    for (level, expected) in [
+        (None, vec!["info"]),
+        (Some(LogLevel::Off), vec![]),
+        (Some(LogLevel::Debug), vec!["debug", "info"]),
+    ] {
+        let sink = Arc::new(Captured::default());
+        let mut config = LayerConfig::default();
+        config.sampling_rate = 0.0;
+        config.span_event_level = level;
+        let local = LocalTargets::default();
+        let subscriber = tracing_subscriber::registry()
+            .with(local.clone())
+            .with(build_layer(&config, sink.clone()));
+        tracing::subscriber::with_default(subscriber, || {
+            let remote = rolly::TraceContext::extract(
+                "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+                None,
+            );
+            let target =
+                rolly_tracing::with_remote_parent(remote, || tracing::info_span!("request"));
+            let _guard = tracing::info_span!(parent: None, "unsampled").entered();
+            tracing::debug!(parent: &target, "debug");
+            tracing::info!(parent: &target, "info");
+        });
+        assert_eq!(local.0.lock().unwrap().len(), 2);
+        assert_eq!(sink.log_bodies(), ["info"]);
+        assert_eq!(sink.spans()[0].events, expected);
+    }
+}
+
+#[test]
 fn exporter_crates_are_never_exported() {
     let sink = capture(Some(LogLevel::Trace), || {
         tracing::error!(target: "hyper_util::client::legacy", "hidden hyper_util");
