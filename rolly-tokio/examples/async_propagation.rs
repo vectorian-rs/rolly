@@ -11,10 +11,7 @@ use rolly_tokio::{
 };
 use tracing::{info_span, Instrument};
 
-fn trusted_parent(inbound: &HeaderMap, trusted: bool) -> Option<TraceContext> {
-    if !trusted {
-        return None;
-    }
+fn parse_parent(inbound: &HeaderMap) -> Option<TraceContext> {
     let mut parents = inbound.get_all("traceparent").iter();
     let parent = parents.next()?.to_str().ok()?;
     if parents.next().is_some() {
@@ -26,16 +23,19 @@ fn trusted_parent(inbound: &HeaderMap, trusted: bool) -> Option<TraceContext> {
 }
 
 fn joined_state(headers: &HeaderMap) -> Option<String> {
-    let mut joined = String::new();
-    for (index, value) in headers.get_all("tracestate").iter().enumerate() {
+    const MAX_STATE_BYTES: usize = 512;
+    let mut values = headers.get_all("tracestate").iter();
+    let first = values.next()?.to_str().ok()?;
+    if first.len() > MAX_STATE_BYTES {
+        return None;
+    }
+    let mut joined = first.to_owned();
+    for value in values {
         let value = value.to_str().ok()?;
-        let separator = usize::from(index != 0);
-        if value.len().saturating_add(separator) > 512 - joined.len() {
+        if joined.len() + 1 + value.len() > MAX_STATE_BYTES {
             return None;
         }
-        if index != 0 {
-            joined.push(',');
-        }
+        joined.push(',');
         joined.push_str(value);
     }
     Some(joined)
@@ -71,7 +71,7 @@ async fn checkout(
     inbound: &HeaderMap,
     trusted: bool,
 ) -> Result<Response, reqwest::Error> {
-    let remote = trusted_parent(inbound, trusted);
+    let remote = if trusted { parse_parent(inbound) } else { None };
     let request = with_remote_parent(
         remote,
         || info_span!(parent: None, "checkout", otel.kind = "server"),
@@ -81,6 +81,7 @@ async fn checkout(
         if first.status() != StatusCode::SERVICE_UNAVAILABLE {
             return Ok(first);
         }
+        // Release the response body before opening the retry.
         drop(first);
         send_attempt(client, client.get(payments_url).build()?, 2).await
     }
