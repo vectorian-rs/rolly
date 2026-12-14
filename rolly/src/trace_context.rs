@@ -74,18 +74,28 @@ impl TraceContext {
 
     /// Format the outbound version 00 `traceparent`. Only the sampled bit is emitted.
     pub fn traceparent(&self) -> String {
-        format!(
-            "00-{:032x}-{:016x}-{:02x}",
-            u128::from_be_bytes(self.trace_id),
-            u64::from_be_bytes(self.span_id),
-            u8::from(self.sampled)
-        )
+        self.with_traceparent(str::to_owned)
+    }
+
+    fn with_traceparent<T>(&self, f: impl FnOnce(&str) -> T) -> T {
+        fn encode(bytes: &[u8], dest: &mut [u8]) {
+            const HEX: &[u8; 16] = b"0123456789abcdef";
+            for (&byte, pair) in bytes.iter().zip(dest.chunks_exact_mut(2)) {
+                pair[0] = HEX[usize::from(byte >> 4)];
+                pair[1] = HEX[usize::from(byte & 15)];
+            }
+        }
+        let mut header = *b"00-00000000000000000000000000000000-0000000000000000-00";
+        encode(&self.trace_id, &mut header[3..35]);
+        encode(&self.span_id, &mut header[36..52]);
+        header[54] += u8::from(self.sampled);
+        f(str::from_utf8(&header).expect("ASCII traceparent"))
     }
 
     /// Set propagation headers on a fresh carrier. If reusing a request,
     /// remove any old `traceparent` and `tracestate` before calling this.
     pub fn inject(&self, mut set: impl FnMut(&'static str, &str)) {
-        set("traceparent", &self.traceparent());
+        self.with_traceparent(|header| set("traceparent", header));
         if let Some(state) = self.tracestate() {
             set("tracestate", state);
         }

@@ -36,6 +36,30 @@ fn canonical_round_trip() {
 }
 
 #[test]
+fn injected_header_matches_owned_format_for_every_byte() {
+    for i in 0..=u8::MAX {
+        let trace_id = std::array::from_fn(|j| i.wrapping_add(j as u8));
+        let span_id = std::array::from_fn(|j| i.wrapping_sub(j as u8));
+        let cx = local_context(trace_id, span_id, i & 1 != 0, None);
+        let expected = format!(
+            "00-{:032x}-{:016x}-0{}",
+            u128::from_be_bytes(trace_id),
+            u64::from_be_bytes(span_id),
+            i & 1
+        );
+        assert_eq!(cx.traceparent(), expected);
+        let mut calls = 0;
+        cx.inject(|key, value| {
+            calls += 1;
+            assert_eq!(key, "traceparent");
+            assert_eq!(value, expected);
+            assert_eq!(TraceContext::extract(value, None).as_ref(), Some(&cx));
+        });
+        assert_eq!(calls, 1);
+    }
+}
+
+#[test]
 fn invalid_parents_fail_closed() {
     for bad in [
         HEADER.to_uppercase(),
