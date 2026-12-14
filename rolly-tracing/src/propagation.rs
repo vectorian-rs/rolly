@@ -9,10 +9,14 @@ thread_local! {
 }
 
 /// Create one request root under a trusted remote parent, before sampling.
-/// The first root seen by the layer in `make_span` consumes the context; keep
-/// the closure to a single span constructor. With no active span, ordinary
-/// contextual syntax works. Use `parent: None` to start a request even when
-/// middleware has entered a span; otherwise that local parent wins.
+/// The first root seen by the Rolly layer in `make_span` consumes the context.
+/// Keep the closure to a single span constructor: a disabled or Rolly-filtered
+/// span does not consume it, but another root in the same closure can.
+/// A contextual span is a root if it has no local ancestor visible to Rolly.
+/// Use `parent: None` to start a request regardless of ambient middleware;
+/// an explicitly parented child never consumes the remote parent.
+/// Nested calls use their own parent (including `None`) and restore the outer
+/// handoff when they return or unwind.
 ///
 /// This does not enter the span. For async handlers use `Instrument::instrument`
 /// on the future rather than holding an entered guard across an await.
