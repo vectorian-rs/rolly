@@ -173,12 +173,13 @@ fn parse_state(raw: &str) -> Option<Arc<str>> {
     }
     let mut keys = [""; 32];
     let mut count = 0;
-    let mut state = String::new();
-    for entry in raw.split(',') {
-        let member = entry.trim_matches([' ', '\t']);
-        if member.is_empty() {
-            continue;
-        }
+    let mut canonical_len = 0;
+    let members = || {
+        raw.split(',')
+            .map(|s| s.trim_matches([' ', '\t']))
+            .filter(|s| !s.is_empty())
+    };
+    for member in members() {
         let (key, value) = member.split_once('=')?;
         if count == keys.len()
             || !valid_key(key)
@@ -192,12 +193,27 @@ fn parse_state(raw: &str) -> Option<Arc<str>> {
         }
         keys[count] = key;
         count += 1;
-        if count > 1 {
-            state.push(',');
-        }
-        state.push_str(member);
+        canonical_len += member.len() + usize::from(count > 1);
     }
-    (!state.is_empty()).then(|| Arc::from(state))
+    if count == 0 {
+        return None;
+    }
+    // Normalization only removes bytes. The common canonical case needs
+    // just the final shared allocation; invalid input never allocates.
+    if canonical_len == raw.len() {
+        return Some(Arc::from(raw));
+    }
+    let mut normalized = [0; 512];
+    let mut len = 0;
+    for member in members() {
+        if len != 0 {
+            normalized[len] = b',';
+            len += 1;
+        }
+        normalized[len..len + member.len()].copy_from_slice(member.as_bytes());
+        len += member.len();
+    }
+    Some(Arc::from(str::from_utf8(&normalized[..len]).ok()?))
 }
 
 #[cfg(test)]

@@ -104,6 +104,8 @@ fn state_validation_is_independent_and_bounded() {
         );
     }
     for bad in [
+        " ,\t,, ",
+        "v=x, ,v=y",
         "1=x",
         "v=x,v=y",
         "A=x",
