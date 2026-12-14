@@ -84,7 +84,7 @@ fn main() {
                         let parent =
                             TraceContext::extract(&headers[i % headers.len()], state).unwrap();
                         let _root =
-                            with_remote_parent(Some(parent), || info_span!(parent: None,"server"))
+                            with_remote_parent(Some(parent), || info_span!(parent: None, "server"))
                                 .entered();
                         let _child = info_span!("client").entered();
                         inject(&current_trace_context().unwrap());

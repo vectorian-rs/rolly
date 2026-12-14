@@ -145,20 +145,18 @@ impl OtlpLayer {
         span: &tracing_subscriber::registry::SpanRef<'_, S>,
         fields: SpanFields,
     ) {
-        let exported = {
-            let mut visitor = FieldCollector::new(self.max_value, attrs.fields().len());
-            attrs.record(&mut visitor);
-            ExportedSpan {
-                fields,
-                start_nanos: now_nanos(),
-                attrs: visitor.attrs,
-                positions: None,
-                kind: visitor.span_kind.unwrap_or(SpanKind::Internal),
-                status_code: visitor.status_code.unwrap_or(StatusCode::Unset),
-                status_message: visitor.status_message,
-                events: Vec::new(),
-                dropped_events: 0,
-            }
+        let mut visitor = FieldCollector::new(self.max_value, attrs.fields().len());
+        attrs.record(&mut visitor);
+        let exported = ExportedSpan {
+            fields,
+            start_nanos: now_nanos(),
+            attrs: visitor.attrs,
+            positions: None,
+            kind: visitor.span_kind.unwrap_or(SpanKind::Internal),
+            status_code: visitor.status_code.unwrap_or(StatusCode::Unset),
+            status_message: visitor.status_message,
+            events: Vec::new(),
+            dropped_events: 0,
         };
         span.extensions_mut().insert(exported);
     }

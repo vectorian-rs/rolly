@@ -207,7 +207,9 @@ fn parse_state(raw: &str) -> Option<Arc<str>> {
         normalized[len..len + member.len()].copy_from_slice(member.as_bytes());
         len += member.len();
     }
-    Some(Arc::from(str::from_utf8(&normalized[..len]).ok()?))
+    Some(Arc::from(
+        str::from_utf8(&normalized[..len]).expect("ASCII tracestate"),
+    ))
 }
 
 #[cfg(test)]

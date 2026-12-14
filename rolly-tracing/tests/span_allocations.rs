@@ -6,16 +6,18 @@ use std::{hint::black_box, sync::Arc};
 
 use rolly::{NullSink, TraceContext};
 use rolly_tracing::{build_layer, LayerConfig};
-use stats_alloc::{Region, StatsAlloc, INSTRUMENTED_SYSTEM};
+use stats_alloc::{Region, Stats, StatsAlloc, INSTRUMENTED_SYSTEM};
 use std::alloc::System;
 use tracing_subscriber::layer::SubscriberExt;
 
 #[global_allocator]
 static ALLOCATOR: &StatsAlloc<System> = &INSTRUMENTED_SYSTEM;
 
-/// Allocations for one child span with no fields and one with eight, under
-/// an entered root span, after a warm-up.
-fn child_span_allocations(config: &LayerConfig) -> (usize, usize) {
+const CHILD_SPANS: usize = 100;
+
+/// Allocation deltas for batches of bare and eight-field children, under an
+/// entered root span, after a warm-up.
+fn child_span_allocations(config: &LayerConfig) -> (Stats, Stats) {
     let subscriber = tracing_subscriber::registry().with(build_layer(config, Arc::new(NullSink)));
     tracing::subscriber::with_default(subscriber, || {
         let root = tracing::info_span!("root");
@@ -39,23 +41,26 @@ fn child_span_allocations(config: &LayerConfig) -> (usize, usize) {
                 f();
             }
             let region = Region::new(ALLOCATOR);
-            for _ in 0..100 {
+            for _ in 0..CHILD_SPANS {
                 f();
             }
-            let delta = region.change();
-            if !config.export_traces || config.sampling_rate == 0.0 {
-                // One extension per span: two IDs and a sampling decision.
-                // Allow some padding, but not a parent ID or an empty Arc<str>.
-                assert!(
-                    delta.allocations <= 100 && delta.bytes_allocated <= 32 * 100,
-                    "{delta:?}"
-                );
-                assert_eq!(delta.reallocations, 0);
-            }
-            delta.allocations
+            region.change()
         };
         (measure(&bare), measure(&wide))
     })
+}
+
+fn assert_context_only_budget(bare: Stats, wide: Stats) {
+    for (fields, delta) in [("bare", bare), ("wide", wide)] {
+        // SpanContext carries two IDs and a sampling decision (25 bytes on
+        // current targets). Allow padding but catch larger layouts, e.g. a
+        // stored parent ID or an empty Arc<str> on these stateless children.
+        assert!(
+            delta.allocations <= CHILD_SPANS && delta.bytes_allocated <= 32 * CHILD_SPANS,
+            "{fields}: {delta:?}"
+        );
+        assert_eq!(delta.reallocations, 0, "{fields}: {delta:?}");
+    }
 }
 
 fn header_allocations() {
@@ -88,14 +93,25 @@ fn main() {
     let mut sampled_out = LayerConfig::default();
     sampled_out.sampling_rate = 0.0;
     let (bare, wide) = child_span_allocations(&sampled_out);
-    assert_eq!(wide, bare, "attributes of a sampled-out span were copied");
+    assert_context_only_budget(bare, wide);
+    assert_eq!(
+        wide.allocations, bare.allocations,
+        "attributes of a sampled-out span were copied"
+    );
 
     let mut no_traces = LayerConfig::default();
     no_traces.export_traces = false;
     let (bare, wide) = child_span_allocations(&no_traces);
-    assert_eq!(wide, bare, "attributes were copied without trace export");
+    assert_context_only_budget(bare, wide);
+    assert_eq!(
+        wide.allocations, bare.allocations,
+        "attributes were copied without trace export"
+    );
 
     // The control: with export on, the eight fields are captured.
     let (bare, wide) = child_span_allocations(&LayerConfig::default());
-    assert!(wide > bare, "bare {bare}, wide {wide}");
+    assert!(
+        wide.allocations > bare.allocations,
+        "bare {bare:?}, wide {wide:?}"
+    );
 }

@@ -21,7 +21,8 @@ pub fn random_bytes(bytes: &mut [u8]) -> Option<()> {
             *slot = Some(StdRng::try_from_rng(&mut OsRng).ok()?);
         }
         let rng = slot.as_mut()?;
-        // A span ID is exactly one generator word. Avoid the bulk fill path.
+        // Any 8-byte request, including span IDs, can use one uniform
+        // generator word instead of the bulk fill path.
         if bytes.len() == 8 {
             bytes.copy_from_slice(&rng.next_u64().to_le_bytes());
         } else {
