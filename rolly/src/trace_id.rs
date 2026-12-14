@@ -20,7 +20,13 @@ pub fn random_bytes(bytes: &mut [u8]) -> Option<()> {
         if slot.is_none() {
             *slot = Some(StdRng::try_from_rng(&mut OsRng).ok()?);
         }
-        slot.as_mut()?.fill_bytes(bytes);
+        let rng = slot.as_mut()?;
+        // A span ID is exactly one generator word. Avoid the bulk fill path.
+        if bytes.len() == 8 {
+            bytes.copy_from_slice(&rng.next_u64().to_le_bytes());
+        } else {
+            rng.fill_bytes(bytes);
+        }
         Some(())
     })
     .ok()
@@ -46,6 +52,7 @@ pub fn generate_trace_id(request_id: Option<&str>) -> Option<[u8; 16]> {
 }
 
 #[doc(hidden)]
+#[inline]
 pub fn random_trace_id(fill: fn(&mut [u8]) -> Option<()>) -> Option<[u8; 16]> {
     let mut trace_id = [0; 16];
     fill(&mut trace_id)?;
@@ -61,6 +68,7 @@ pub fn generate_span_id() -> Option<[u8; 8]> {
 }
 
 #[doc(hidden)]
+#[inline]
 pub fn random_span_id(fill: fn(&mut [u8]) -> Option<()>) -> Option<[u8; 8]> {
     let mut span_id = [0; 8];
     fill(&mut span_id)?;
@@ -107,6 +115,7 @@ fn hex_nibble(b: u8) -> Option<u8> {
 /// Uses the first 8 bytes of trace_id as a u64, maps to [0.0, 1.0) and compares
 /// against the sampling rate. The same trace_id always produces the same decision.
 #[doc(hidden)]
+#[inline]
 pub fn should_sample(trace_id: [u8; 16], sampling_rate: f64) -> bool {
     if sampling_rate >= 1.0 {
         return true;
