@@ -40,6 +40,7 @@ pub fn with_remote_parent(parent: Option<TraceContext>, make_span: impl FnOnce()
     make_span()
 }
 
+#[inline]
 pub(crate) fn take_parent() -> Option<TraceContext> {
     PENDING.take()
 }
@@ -48,5 +49,7 @@ pub(crate) fn take_parent() -> Option<TraceContext> {
 /// Returns `None` outside an instrumented span. Uses the tracing-subscriber
 /// registry and falls back through spans filtered out of the Rolly layer.
 pub fn current_trace_context() -> Option<TraceContext> {
-    crate::exemplars::with_current(Clone::clone)
+    crate::exemplars::with_current(|cx, state| {
+        rolly::__private::local_context(cx.trace_id, cx.span_id, cx.sampled, state.cloned())
+    })
 }

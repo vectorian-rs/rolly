@@ -120,7 +120,7 @@ pub mod __private {
     pub use crate::otlp_log::{LogData, SeverityNumber};
     pub use crate::otlp_trace::{SpanData, SpanEvent, SpanKind, SpanStatus, StatusCode};
     pub use crate::resource::{identity, resource_attributes};
-    pub use crate::trace_context::local_context;
+    pub use crate::trace_context::{into_tracestate, local_context};
     pub use crate::trace_id::{
         hex_to_bytes_16, now_nanos, random_bytes, random_span_id, random_trace_id, should_sample,
     };

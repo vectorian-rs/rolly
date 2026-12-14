@@ -97,14 +97,19 @@ pub fn local_context(
     trace_id: [u8; 16],
     span_id: [u8; 8],
     sampled: bool,
-    parent: Option<TraceContext>,
+    state: Option<Arc<str>>,
 ) -> TraceContext {
     TraceContext {
         trace_id,
         span_id,
         sampled,
-        state: parent.and_then(|p| p.state),
+        state,
     }
+}
+
+/// Move validated vendor state into the layer without copying the string.
+pub fn into_tracestate(cx: TraceContext) -> Option<Arc<str>> {
+    cx.state
 }
 
 // Version 00 ends at the flags. Future versions may have opaque extensions.
