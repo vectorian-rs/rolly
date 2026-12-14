@@ -2,7 +2,9 @@
 //! recorded. Registered with `rolly::metrics::set_trace_context_source` when
 //! the layer is built.
 
-/// Exemplars only use sampled context. Outbound propagation uses both.
+/// Exemplars only use sampled context. An unsampled span ends the lookup:
+/// never attribute its measurement to a sampled ancestor. Outbound propagation
+/// still needs the unsampled context.
 pub(crate) fn current_trace_context() -> Option<([u8; 16], [u8; 8])> {
     with_current(|cx| cx.is_sampled().then(|| (cx.trace_id(), cx.span_id()))).flatten()
 }

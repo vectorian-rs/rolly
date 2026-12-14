@@ -26,6 +26,9 @@ impl TraceContext {
     /// Parse one `traceparent` and optional comma-joined `tracestate`. Reject
     /// duplicate parent headers in the carrier. Invalid parents start no context;
     /// malformed state alone is discarded. Bound each header to 512 bytes.
+    /// Valid state is forwarded and included on every exported span. Never
+    /// include secrets. Pass `None` for state to skip both without losing
+    /// parentage or sampling.
     pub fn extract(traceparent: &str, tracestate: Option<&str>) -> Option<Self> {
         let p = traceparent.as_bytes();
         if !(55..=512).contains(&p.len()) || p[2] != b'-' || p[35] != b'-' || p[52] != b'-' {

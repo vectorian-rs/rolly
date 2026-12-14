@@ -556,6 +556,7 @@ let _outbound = payment_headers(Some(incoming), None);
 - With no active span, `info_span!("request")` works too. Prefer `parent: None` for request boundaries: otherwise an active local span (for example, middleware) wins. Keep the closure to **one** constructor: the first root seen by the layer consumes the context.
 - For async work use `tracing::Instrument` to instrument the future, including the actual send. Do not hold an entered span guard across `.await`. A newly spawned task does not automatically inherit its caller's span.
 - Reject duplicate parent headers. Missing or invalid parents start a local root; invalid state alone is dropped. Use fresh outbound headers or clear both old headers first. Do not forward vendor state across a trust boundary.
+- Valid `tracestate` is forwarded **and included in every exported span**. Never put secrets or personal data in it. Up to 512 bytes per span plus protobuf overhead count toward buffer and request limits before compression. To keep the trace ID, parent and sampling decision but discard vendor state for both export and forwarding, use `TraceContext::extract(traceparent, None)`.
 - Do not accept arbitrary public headers: an upstream sampled bit can override local root sampling. Pass `None` for untrusted callers. Context is not authentication.
 
 ## Sampling
