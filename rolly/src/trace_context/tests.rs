@@ -100,6 +100,20 @@ fn invalid_parents_fail_closed() {
 }
 
 #[test]
+fn invalid_bytes_anywhere_in_a_long_value_discard_only_state() {
+    for pos in 0..256 {
+        for bad in ["=", "\x1f", "\x7f"] {
+            let mut state = format!("k={}", "a".repeat(256));
+            state.replace_range(pos + 2..pos + 3, bad);
+            assert_eq!(
+                TraceContext::extract(HEADER, Some(&state)),
+                TraceContext::extract(HEADER, None)
+            );
+        }
+    }
+}
+
+#[test]
 fn state_validation_is_independent_and_bounded() {
     let members = |n| {
         (0..n)

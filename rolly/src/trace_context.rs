@@ -153,6 +153,16 @@ fn valid_key(key: &str) -> bool {
     }
 }
 
+// Values are bounded to 256 bytes. Accumulating rather than stopping at
+// the first error lets the compiler check several bytes at once.
+fn valid_value(value: &str) -> bool {
+    let mut valid = true;
+    for c in value.bytes() {
+        valid &= (0x20..=0x7e).contains(&c) & (c != b'=');
+    }
+    valid
+}
+
 fn parse_state(raw: &str) -> Option<Arc<str>> {
     if raw.len() > 512 {
         return None;
@@ -171,9 +181,7 @@ fn parse_state(raw: &str) -> Option<Arc<str>> {
             || !valid_key(key)
             || keys[..count].contains(&key)
             || !(1..=256).contains(&value.len())
-            || !value
-                .bytes()
-                .all(|c| (0x20..=0x7e).contains(&c) && c != b'=')
+            || !valid_value(value)
         {
             return None;
         }
