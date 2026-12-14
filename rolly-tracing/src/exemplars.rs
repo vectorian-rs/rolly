@@ -6,32 +6,36 @@
 /// never attribute its measurement to a sampled ancestor. Outbound propagation
 /// still needs the unsampled context.
 pub(crate) fn current_trace_context() -> Option<([u8; 16], [u8; 8])> {
-    with_current(|cx| cx.is_sampled().then(|| (cx.trace_id(), cx.span_id()))).flatten()
+    with_current(|cx, _| cx.sampled.then_some((cx.trace_id, cx.span_id))).flatten()
 }
 
 /// Reads the current span ID from the registry directly instead of through
 /// `Span::current()`, which would clone the dispatcher and take and release
 /// a reference to the span on every metric call.
-pub(crate) fn with_current<T>(f: impl Fn(&rolly::TraceContext) -> T) -> Option<T> {
+pub(crate) fn with_current<T>(
+    f: impl Fn(crate::otlp_layer::SpanContext, Option<&std::sync::Arc<str>>) -> T,
+) -> Option<T> {
     use tracing::Subscriber;
     use tracing_subscriber::registry::LookupSpan;
 
     tracing::dispatcher::get_default(|dispatch| {
         let registry = dispatch.downcast_ref::<tracing_subscriber::Registry>()?;
         let current = registry.current_span();
-        let span_ref = registry.span(current.id()?)?;
-        for span in span_ref.scope() {
+        let mut span = registry.span(current.id()?)?;
+        loop {
             let extensions = span.extensions();
+            if let Some((cx, state)) = crate::otlp_layer::context(&extensions) {
+                return Some(f(*cx, state));
+            }
             if extensions
                 .get::<crate::otlp_layer::MissingTraceContext>()
                 .is_some()
             {
                 return None;
             }
-            if let Some(fields) = extensions.get::<crate::otlp_layer::SpanFields>() {
-                return Some(f(&fields.context));
-            }
+            // Only fetch a parent for a span filtered out of this layer.
+            drop(extensions);
+            span = span.parent()?;
         }
-        None
     })
 }

@@ -74,18 +74,28 @@ impl TraceContext {
 
     /// Format the outbound version 00 `traceparent`. Only the sampled bit is emitted.
     pub fn traceparent(&self) -> String {
-        format!(
-            "00-{:032x}-{:016x}-{:02x}",
-            u128::from_be_bytes(self.trace_id),
-            u64::from_be_bytes(self.span_id),
-            u8::from(self.sampled)
-        )
+        self.with_traceparent(str::to_owned)
+    }
+
+    fn with_traceparent<T>(&self, f: impl FnOnce(&str) -> T) -> T {
+        fn encode(bytes: &[u8], dest: &mut [u8]) {
+            const HEX: &[u8; 16] = b"0123456789abcdef";
+            for (&byte, pair) in bytes.iter().zip(dest.as_chunks_mut::<2>().0) {
+                pair[0] = HEX[usize::from(byte >> 4)];
+                pair[1] = HEX[usize::from(byte & 15)];
+            }
+        }
+        let mut header = *b"00-00000000000000000000000000000000-0000000000000000-00";
+        encode(&self.trace_id, &mut header[3..35]);
+        encode(&self.span_id, &mut header[36..52]);
+        header[54] += u8::from(self.sampled);
+        f(str::from_utf8(&header).expect("ASCII traceparent"))
     }
 
     /// Set propagation headers on a fresh carrier. If reusing a request,
     /// remove any old `traceparent` and `tracestate` before calling this.
     pub fn inject(&self, mut set: impl FnMut(&'static str, &str)) {
-        set("traceparent", &self.traceparent());
+        self.with_traceparent(|header| set("traceparent", header));
         if let Some(state) = self.tracestate() {
             set("tracestate", state);
         }
@@ -97,14 +107,19 @@ pub fn local_context(
     trace_id: [u8; 16],
     span_id: [u8; 8],
     sampled: bool,
-    parent: Option<TraceContext>,
+    state: Option<Arc<str>>,
 ) -> TraceContext {
     TraceContext {
         trace_id,
         span_id,
         sampled,
-        state: parent.and_then(|p| p.state),
+        state,
     }
+}
+
+/// Move validated vendor state into the layer without copying the string.
+pub fn into_tracestate(cx: TraceContext) -> Option<Arc<str>> {
+    cx.state
 }
 
 // Version 00 ends at the flags. Future versions may have opaque extensions.
@@ -119,21 +134,7 @@ fn valid_suffix(version: u8, suffix: &[u8]) -> bool {
 }
 
 fn hex<const N: usize>(bytes: &[u8]) -> Option<[u8; N]> {
-    fn digit(c: u8) -> Option<u8> {
-        match c {
-            b'0'..=b'9' => Some(c - b'0'),
-            b'a'..=b'f' => Some(c - b'a' + 10),
-            _ => None,
-        }
-    }
-    if bytes.len() != 2 * N {
-        return None;
-    }
-    let mut result = [0; N];
-    for (out, pair) in result.iter_mut().zip(bytes.as_chunks::<2>().0) {
-        *out = digit(pair[0])? << 4 | digit(pair[1])?;
-    }
-    Some(result)
+    crate::trace_id::decode_hex::<N, true>(bytes)
 }
 
 fn valid_key(key: &str) -> bool {
@@ -152,37 +153,63 @@ fn valid_key(key: &str) -> bool {
     }
 }
 
+// Values are bounded to 256 bytes. Accumulating rather than stopping at
+// the first error lets the compiler check several bytes at once.
+fn valid_value(value: &str) -> bool {
+    let mut valid = true;
+    for c in value.bytes() {
+        valid &= (0x20..=0x7e).contains(&c) & (c != b'=');
+    }
+    valid
+}
+
 fn parse_state(raw: &str) -> Option<Arc<str>> {
     if raw.len() > 512 {
         return None;
     }
     let mut keys = [""; 32];
     let mut count = 0;
-    let mut state = String::new();
-    for entry in raw.split(',') {
-        let member = entry.trim_matches([' ', '\t']);
-        if member.is_empty() {
-            continue;
-        }
+    let mut canonical_len = 0;
+    let members = || {
+        raw.split(',')
+            .map(|s| s.trim_matches([' ', '\t']))
+            .filter(|s| !s.is_empty())
+    };
+    for member in members() {
         let (key, value) = member.split_once('=')?;
         if count == keys.len()
             || !valid_key(key)
             || keys[..count].contains(&key)
             || !(1..=256).contains(&value.len())
-            || !value
-                .bytes()
-                .all(|c| (0x20..=0x7e).contains(&c) && c != b'=')
+            || !valid_value(value)
         {
             return None;
         }
         keys[count] = key;
         count += 1;
-        if count > 1 {
-            state.push(',');
-        }
-        state.push_str(member);
+        canonical_len += member.len() + usize::from(count > 1);
     }
-    (!state.is_empty()).then(|| Arc::from(state))
+    if count == 0 {
+        return None;
+    }
+    // Normalization only removes bytes. The common canonical case needs
+    // just the final shared allocation; invalid input never allocates.
+    if canonical_len == raw.len() {
+        return Some(Arc::from(raw));
+    }
+    let mut normalized = [0; 512];
+    let mut len = 0;
+    for member in members() {
+        if len != 0 {
+            normalized[len] = b',';
+            len += 1;
+        }
+        normalized[len..len + member.len()].copy_from_slice(member.as_bytes());
+        len += member.len();
+    }
+    Some(Arc::from(
+        str::from_utf8(&normalized[..len]).expect("ASCII tracestate"),
+    ))
 }
 
 #[cfg(test)]

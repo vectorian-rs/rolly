@@ -11,6 +11,19 @@ fn hex_requires_exactly_two_digits_per_byte() {
 }
 
 #[test]
+fn wire_hex_is_lowercase_only_but_local_ids_allow_uppercase() {
+    for byte in 0..=u8::MAX {
+        let valid = byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase();
+        assert_eq!(hex::<1>(&[byte, b'0']).is_some(), valid);
+        assert_eq!(hex::<1>(&[b'0', byte]).is_some(), valid);
+    }
+    assert_eq!(
+        crate::trace_id::hex_to_bytes_16(&"AB".repeat(16)),
+        Some([0xab; 16])
+    );
+}
+
+#[test]
 fn canonical_round_trip() {
     let ctx = TraceContext::extract(HEADER, Some(" a=secret , , 1x@vendor=abc def\t")).unwrap();
     assert!(ctx.is_sampled());
@@ -33,6 +46,30 @@ fn canonical_round_trip() {
     assert!(!TraceContext::extract(&HEADER.replace("-01", "-02"), None)
         .unwrap()
         .is_sampled());
+}
+
+#[test]
+fn injected_header_matches_owned_format_for_every_byte() {
+    for i in 0..=u8::MAX {
+        let trace_id = std::array::from_fn(|j| i.wrapping_add(j as u8));
+        let span_id = std::array::from_fn(|j| i.wrapping_sub(j as u8));
+        let cx = local_context(trace_id, span_id, i & 1 != 0, None);
+        let expected = format!(
+            "00-{:032x}-{:016x}-0{}",
+            u128::from_be_bytes(trace_id),
+            u64::from_be_bytes(span_id),
+            i & 1
+        );
+        assert_eq!(cx.traceparent(), expected);
+        let mut calls = 0;
+        cx.inject(|key, value| {
+            calls += 1;
+            assert_eq!(key, "traceparent");
+            assert_eq!(value, expected);
+            assert_eq!(TraceContext::extract(value, None).as_ref(), Some(&cx));
+        });
+        assert_eq!(calls, 1);
+    }
 }
 
 #[test]
@@ -63,6 +100,20 @@ fn invalid_parents_fail_closed() {
 }
 
 #[test]
+fn invalid_bytes_anywhere_in_a_long_value_discard_only_state() {
+    for pos in 0..256 {
+        for bad in ["=", "\x1f", "\x7f"] {
+            let mut state = format!("k={}", "a".repeat(256));
+            state.replace_range(pos + 2..pos + 3, bad);
+            assert_eq!(
+                TraceContext::extract(HEADER, Some(&state)),
+                TraceContext::extract(HEADER, None)
+            );
+        }
+    }
+}
+
+#[test]
 fn state_validation_is_independent_and_bounded() {
     let members = |n| {
         (0..n)
@@ -80,6 +131,8 @@ fn state_validation_is_independent_and_bounded() {
         );
     }
     for bad in [
+        " ,\t,, ",
+        "v=x, ,v=y",
         "1=x",
         "v=x,v=y",
         "A=x",

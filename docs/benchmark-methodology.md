@@ -14,6 +14,7 @@ Run commands below from the workspace root.
 | `rolly/benches/counter_distribution.rs`, `counter_distribution_heap.rs` | [Hot vs mixed vs uniform requests](benchmarks/counter-distribution.md): real counter, label-hash sharding and writer stripes, with periodic collection and encoding |
 | `rolly/benches/allocation_scaling.rs` | Allocation behavior as workload size changes |
 | `rolly/benches/binding_paths.rs`, `binding_heap.rs` | [Bound counter storage, selective striping, cell layout and timer bias](benchmarks/binding-paths.md) |
+| `rolly-tracing/benches/trace_context.rs` | [Span lifecycle, W3C codec and forwarding](#trace-context) |
 | `rolly-tracing/benches/scaling.rs` | [Spool, resource and span scaling: elapsed time and allocations](benchmarks/quadratic-followups.md) |
 | `rolly-tokio/benches/hot_path.rs` | Tracing/export submission overhead |
 | `rolly-tokio/benches/exporter_throughput.rs` | Test-channel submission and in-memory batch concatenation (not HTTP throughput) |
@@ -49,6 +50,30 @@ cargo bench -p rolly-tokio --features _bench --bench realistic_scenario -- ecomm
 Use explicit packages and benchmark targets rather than the old root-level `benches/` commands. Inspect each benchmark's setup before interpreting the result: an in-memory sink isolates CPU overhead, while a live exporter includes scheduling, backpressure, and transport effects.
 
 For a measured example and the limits of the results, see the [shared-instrument and producer-admission comparison](benchmarks/producer-contention.md).
+
+## Trace context
+
+```sh
+cargo test --locked -p rolly-tracing --test span_allocations
+cargo bench --locked -p rolly-tracing --bench trace_context
+cargo bench --locked -p rolly-tokio --bench production_path
+```
+
+Use the first command for deterministic allocation limits, not timings. The second
+reports median ns/op across seven warmed loops in one process. It varies 10,000
+prebuilt header pairs, exercises no state, 25 and 500 bytes of state, normalization
+and duplicate rejection, and passes borrowed headers to a callback without copying
+them into a carrier. Local root/child spans enter and close against a null sink.
+Forwarding extracts a parent, opens server and client spans, and injects from the
+client. Incoming sampling alternates, overriding a zero local rate. No network is
+involved. The third command checks ordinary local request instrumentation with the
+real exporter and a loopback receiver. None measures client-visible service latency.
+
+For comparisons, use separate build directories and alternate revisions across
+fresh processes. Compare matched runs, not just the fastest sample. The local
+fast paths require no configuration. Use `inject` rather than `traceparent()`
+when a carrier accepts borrowed values, and pass `None` for unneeded vendor state.
+Carrier copies and state repeated on exported spans still cost bytes.
 
 ## Reproducible runs
 

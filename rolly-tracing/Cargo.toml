@@ -43,5 +43,9 @@ name = "event_attributes"
 harness = false
 
 [[bench]]
+name = "trace_context"
+harness = false
+
+[[bench]]
 name = "scaling"
 harness = false

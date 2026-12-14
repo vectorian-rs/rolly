@@ -64,10 +64,10 @@ where
     S: tracing::Subscriber + for<'a> tracing_subscriber::registry::LookupSpan<'a> + 'static,
 {
     let sampling_rate = config.sampling_rate.clamp(0.0, 1.0);
-    // Always install OtlpLayer so on_new_span populates SpanFields,
+    // Always install OtlpLayer so on_new_span records context,
     // which exemplar capture needs even in metrics-only setups.
     // on_close/on_event check export_traces/export_logs and return early.
-    // Spans the filter rejects get no SpanFields; their children and events
+    // Spans the filter rejects get no context; their children and events
     // attach to the nearest exported ancestor.
     let log_level = if config.export_logs {
         log_filter(config.otlp_log_level)
