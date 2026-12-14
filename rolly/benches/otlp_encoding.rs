@@ -1,11 +1,13 @@
 use criterion::{black_box, criterion_group, criterion_main, Criterion};
 use rolly::bench::*;
 
-fn test_span() -> SpanData {
+fn test_span() -> SpanData<'static> {
     SpanData {
         trace_id: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16],
         span_id: [1, 2, 3, 4, 5, 6, 7, 8],
         parent_span_id: [0; 8],
+        trace_state: None,
+        flags: 0,
         name: "GET /api/v1/users".into(),
         kind: SpanKind::Server,
         start_time_unix_nano: 1_700_000_000_000_000_000,
@@ -23,7 +25,7 @@ fn test_span() -> SpanData {
     }
 }
 
-fn test_span_with_attrs(n: usize) -> SpanData {
+fn test_span_with_attrs(n: usize) -> SpanData<'static> {
     let mut span = test_span();
     span.attributes = (0..n)
         .map(|i| KeyValue {

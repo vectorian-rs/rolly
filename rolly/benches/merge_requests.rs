@@ -59,6 +59,8 @@ fn main() {
         trace_id: [1; 16],
         span_id: [2; 8],
         parent_span_id: [0; 8],
+        trace_state: None,
+        flags: 0,
         name: "request".into(),
         kind: SpanKind::Server,
         start_time_unix_nano: 1,

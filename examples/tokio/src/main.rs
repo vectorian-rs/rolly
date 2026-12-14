@@ -150,6 +150,7 @@ async fn run_composed(config: TelemetryConfig, count: u32, paced: bool) -> Resul
     layer.resource_attributes = config.resource_attributes.clone();
     layer.sampling_rate = config.sampling_rate.unwrap_or(1.0);
     layer.otlp_log_level = config.otlp_log_level;
+    layer.span_event_level = config.span_event_level;
     layer.max_attribute_value_bytes = config.max_attribute_value_bytes;
     tracing_subscriber::registry()
         .with(build_layer(&layer, sink.clone()))

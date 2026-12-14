@@ -12,7 +12,7 @@ Choose Rolly if you want to send OTLP/HTTP Protobuf to an existing Collector and
 
 These are comparisons between **Rolly configurations**, not application speedups. The [SDK comparison](docs/benchmarks/fixed-attributes.md) goes both ways. Profile your service before switching.
 
-**Switching from the SDK?** Rolly supports local span parenting and accepts an explicit trace ID. It does not accept a remote parent span ID or expose the generated span ID for injecting an outbound W3C `traceparent`. Matching trace IDs across services is not remote parent/child propagation. If your service needs that, Rolly 1.0 is not a drop-in replacement.
+**Switching from the SDK?** Rolly can [connect traces across services](#tracing-across-services) with W3C `traceparent` and `tracestate`. You instrument the client and server; Rolly does not install HTTP middleware or propagate baggage.
 
 ## Crates
 
@@ -88,7 +88,8 @@ The config says where each signal goes:
 | `otlp_traces_endpoint`, `otlp_logs_endpoint`, `otlp_metrics_endpoint` | `Some(OtlpEndpoint::base(url))`: rolly appends `/v1/traces`, `/v1/logs` or `/v1/metrics` to the URL's path, before any query. `Some(OtlpEndpoint::full(url))`: the complete URL, used as-is. `None`: the signal is not exported. |
 | `otlp_headers` | HTTP headers sent with every request, such as an API key. |
 | `otlp_compression` | `Compression::Gzip` or `Compression::None` (default). |
-| `otlp_log_level` | Minimum severity for OTLP log records (`LogLevel::Info` by default). Set `LogLevel::Trace` for every application log level or `LogLevel::Off` to disable log records. Does not affect stderr, traces or span events. |
+| `otlp_log_level` | Minimum severity for OTLP log records (`LogLevel::Info` by default). Set `LogLevel::Trace` for every application log level or `LogLevel::Off` to disable log records. Does not affect stderr or span sampling. |
+| `span_event_level` | Optional minimum severity for events attached to sampled spans. Defaults to all levels except at local sampling rate zero, where only events enabled for OTLP logs are considered. |
 | `max_attribute_value_bytes` | Longest exported string from application fields: attribute values, log bodies, span event names and status messages (32 KiB by default). Longer values are cut at a character boundary. |
 | `limits` | Startup timeout, memory budgets, export deadline and the opt-in disk spool. |
 
@@ -515,13 +516,58 @@ span.record("otel.status_code", "ok");
 
 These fields are consumed by the layer and do **not** appear as span attributes in exported data.
 
+## Tracing across services
+
+When checkout retries a payment, both attempts share a trace ID. Each attempt needs its own client span ID so payments can identify **which attempt** called it. An explicit `trace_id` alone cannot provide that link.
+
+With the Rolly layer installed, extract a **trusted** caller's [W3C Trace Context](https://www.w3.org/TR/trace-context/) before creating the server span. Create a client span for each outbound attempt. Inject **inside** that span, not from its parent. The same helpers are available from `rolly_tracing` without Tokio.
+
+```rust
+use rolly_tokio::{current_trace_context, with_remote_parent, TraceContext};
+use tracing::info_span;
+
+// Your HTTP adapter supplies one traceparent and comma-joined tracestate.
+fn payment_headers(parent: Option<&str>, state: Option<&str>)
+    -> std::collections::HashMap<String, String>
+{
+    let remote = parent.and_then(|p| TraceContext::extract(p, state));
+    let request = with_remote_parent(remote, || {
+        info_span!(parent: None, "checkout", otel.kind = "server")
+    });
+    request.in_scope(|| {
+        let attempt = info_span!("call payments", otel.kind = "client");
+        attempt.in_scope(|| {
+            let mut headers = std::collections::HashMap::new();
+            if let Some(cx) = current_trace_context() {
+                cx.inject(|name, value| {
+                    headers.insert(name.to_owned(), value.to_owned());
+                });
+            }
+            // In a real client, also make the request inside this span.
+            headers
+        })
+    })
+}
+
+let incoming = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+let _outbound = payment_headers(Some(incoming), None);
+```
+
+- Prefer `parent: None` for request boundaries. With ordinary contextual syntax (`info_span!("request")`), a local ancestor visible to Rolly (for example, middleware) wins. Keep the closure to **one** constructor: the first root seen by Rolly consumes the context, and disabled or filtered spans do not consume it.
+- For async work use `tracing::Instrument` to instrument the future, including the actual send. Do not hold an entered span guard across `.await`. A newly spawned task does not automatically inherit its caller's span.
+- Reject duplicate parent headers. Missing or invalid parents start a local root; invalid state alone is dropped. Use fresh outbound headers or clear both old headers first. Do not forward vendor state across a trust boundary.
+- Valid `tracestate` is forwarded **and included in every exported span**. Never put secrets or personal data in it. Up to 512 bytes per span plus protobuf overhead count toward buffer and request limits before compression. To keep the trace ID, parent and sampling decision but discard vendor state for both export and forwarding, use `TraceContext::extract(traceparent, None)`.
+- Do not accept arbitrary public headers: an upstream sampled bit can override local root sampling. Pass `None` for untrusted callers. Context is not authentication.
+
 ## Sampling
 
-Trace sampling is **deterministic based on trace_id** — the same trace always gets the same decision across services.
+**Local roots** sample deterministically from the trace ID and configured rate. Children inherit their parent's decision. Explicitly accepted remote parents supply the sampled bit **even at local rate zero**. Disable trace export separately if you must not export spans. An unsampled span can still inject context downstream.
 
-- `Some(1.0)` or `None` — export all traces (default)
-- `Some(0.1)` — export 10% of traces
-- `Some(0.0)` — export no traces
+- `Some(1.0)` or `None` — sample all local roots (default)
+- `Some(0.1)` — sample about 10% of local roots
+- `Some(0.0)` — sample no local roots
+
+At local rate zero, Rolly still exports spans for a sampled remote parent. By default it only attaches events already enabled for OTLP logs, so a service with INFO logs need not evaluate expensive DEBUG or TRACE fields. Set `config.span_event_level = Some(rolly_tokio::LogLevel::Trace)` to capture all span events without increasing log volume. This enables field evaluation even outside sampled spans: `tracing` checks callsite interest before it supplies an event's parent. Other layers (including stderr) can independently enable fields.
 
 Child spans and span events within a sampled-out trace are suppressed. OTLP logs are exported independently of trace sampling and keep their correlation IDs, even if the corresponding trace was not exported. Metrics are never sampled.
 

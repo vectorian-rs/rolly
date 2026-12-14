@@ -82,6 +82,8 @@ fuzz_target!(|data: &[u8]| {
         trace_id,
         span_id,
         parent_span_id,
+        trace_state: None,
+        flags: 0,
         name: name.into(),
         kind,
         start_time_unix_nano: start,

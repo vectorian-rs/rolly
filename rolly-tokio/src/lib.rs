@@ -46,7 +46,7 @@ pub use rolly::{
     histogram, telemetry_dropped_total, Compression, Counter, ExporterLimits, Gauge, Histogram,
     InstrumentOptions, InvalidOtlpEndpoint, InvalidOtlpHeaders, LogLevel, MetricsExportConfig,
     MetricsRegistry, NullSink, OtlpEndpoint, OtlpHeaders, TelemetryConfig, TelemetrySink,
-    UseMetricsState,
+    TraceContext, UseMetricsState,
 };
 
 /// Disk spool settings for the Tokio exporter.
@@ -55,7 +55,7 @@ pub mod spool {
 }
 
 #[cfg(feature = "tracing")]
-pub use rolly_tracing::{build_layer, LayerConfig};
+pub use rolly_tracing::{build_layer, current_trace_context, with_remote_parent, LayerConfig};
 
 #[cfg(feature = "_bench")]
 #[doc(hidden)]

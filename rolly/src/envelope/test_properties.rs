@@ -39,7 +39,7 @@ fn arb_status_code() -> impl Strategy<Value = StatusCode> {
     ]
 }
 
-fn arb_span_data() -> impl Strategy<Value = SpanData> {
+fn arb_span_data() -> impl Strategy<Value = SpanData<'static>> {
     (
         any::<[u8; 16]>(),              // trace_id
         any::<[u8; 8]>(),               // span_id
@@ -60,6 +60,8 @@ fn arb_span_data() -> impl Strategy<Value = SpanData> {
                     trace_id,
                     span_id,
                     parent_span_id,
+                    trace_state: None,
+                    flags: 0,
                     name: name.into(),
                     kind,
                     start_time_unix_nano: start,

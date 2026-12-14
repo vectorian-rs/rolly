@@ -44,7 +44,7 @@ impl Envelope {
     }
 
     /// An `ExportTraceServiceRequest` holding `spans`.
-    pub fn traces(&self, spans: &[SpanData]) -> Vec<u8> {
+    pub fn traces(&self, spans: &[SpanData<'_>]) -> Vec<u8> {
         self.request(spans, encode_span)
     }
 

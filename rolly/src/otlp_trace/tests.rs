@@ -1,11 +1,13 @@
 use super::*;
 use crate::otlp_common::AnyValue;
 
-fn test_span() -> SpanData {
+fn test_span() -> SpanData<'static> {
     SpanData {
         trace_id: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16],
         span_id: [1, 2, 3, 4, 5, 6, 7, 8],
         parent_span_id: [0; 8],
+        trace_state: None,
+        flags: 0,
         name: "test-span".into(),
         kind: SpanKind::Server,
         start_time_unix_nano: 1_000_000_000,
@@ -86,6 +88,8 @@ fn encode_span_with_multiple_attributes() {
         trace_id: [1; 16],
         span_id: [2; 8],
         parent_span_id: [0; 8],
+        trace_state: None,
+        flags: 0,
         name: "multi-attr".into(),
         kind: SpanKind::Internal,
         start_time_unix_nano: 100,

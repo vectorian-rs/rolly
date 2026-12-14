@@ -7,6 +7,8 @@ fn make_payload(size: usize) -> Vec<u8> {
         trace_id: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16],
         span_id: [1, 2, 3, 4, 5, 6, 7, 8],
         parent_span_id: [0; 8],
+        trace_state: None,
+        flags: 0,
         name: "GET /api/v1/users".into(),
         kind: SpanKind::Server,
         start_time_unix_nano: 1_700_000_000_000_000_000,

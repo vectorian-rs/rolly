@@ -69,11 +69,19 @@ where
     // on_close/on_event check export_traces/export_logs and return early.
     // Spans the filter rejects get no SpanFields; their children and events
     // attach to the nearest exported ancestor.
-    let span_events = config.export_traces && sampling_rate > 0.0;
     let log_level = if config.export_logs {
         log_filter(config.otlp_log_level)
     } else {
         LevelFilter::OFF
+    };
+    // Interest is cached before tracing knows the event's parent. Preserve
+    // the zero-rate fast path unless the application requests extra events
+    // for sampled remote spans. Never suppress another layer's interest.
+    let event_level = match config.span_event_level {
+        _ if !config.export_traces => LevelFilter::OFF,
+        Some(level) => log_filter(level),
+        None if sampling_rate == 0.0 => log_level,
+        None => LevelFilter::TRACE,
     };
     let otlp_layer = OtlpLayer::new(OtlpLayerConfig {
         sink,
@@ -88,6 +96,7 @@ where
         scope_version: &config.scope_version,
     })
     .with_log_level(log_level)
+    .with_event_level(event_level)
     .with_max_value_bytes(config.max_attribute_value_bytes)
     // `log` records bridged by `LogTracer` share one callsite per level, but
     // `LogTracer` asks `enabled` with the record's own target before each
@@ -96,7 +105,7 @@ where
         // Spans still carry exemplar context. Only decline events this OTLP
         // layer cannot use; stderr and other layers keep their own interest.
         !excluded_otlp_target(metadata.target())
-            && (metadata.is_span() || span_events || *metadata.level() <= log_level)
+            && (metadata.is_span() || *metadata.level() <= log_level.max(event_level))
     }));
 
     // Without stderr output, install no stderr layer at all. An unfiltered
