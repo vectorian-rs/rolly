@@ -37,17 +37,26 @@ impl OtlpLayer {
     where
         S: for<'a> LookupSpan<'a>,
     {
-        let parent_fields = match span.parent() {
+        let (parent_fields, remote_parent) = match span.parent() {
             Some(parent) => {
                 let extensions = parent.extensions();
                 if extensions.get::<MissingTraceContext>().is_some() {
                     self.untraced(span);
                     return None;
                 }
-                extensions.get::<SpanFields>().map(|f| f.context.clone())
+                (
+                    extensions.get::<SpanFields>().map(|f| f.context.clone()),
+                    false,
+                )
             }
-            None if attrs.is_root() => crate::propagation::take_parent(),
-            None => None,
+            // Contextual syntax is also a root when there is no local parent.
+            // Never replace an explicitly targeted local parent with a remote one.
+            None if attrs.is_root() || attrs.is_contextual() => {
+                let remote = crate::propagation::take_parent();
+                let inherited = remote.is_some();
+                (remote, inherited)
+            }
+            None => (None, false),
         };
 
         // Trace ID resolution order:
@@ -82,7 +91,7 @@ impl OtlpLayer {
         Some(SpanFields {
             context: local_context(trace_id, span_id, sampled, parent),
             parent_span_id: parent.map_or([0; 8], |p| p.span_id()),
-            remote_parent: attrs.is_root() && parent.is_some(),
+            remote_parent,
         })
     }
 }

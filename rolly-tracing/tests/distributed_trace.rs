@@ -79,10 +79,9 @@ fn payment(stream: &mut TcpStream, attempt: usize) -> TraceContext {
         .set_read_timeout(Some(Duration::from_secs(5)))
         .unwrap();
     let parent = receive(stream);
-    let request = with_remote_parent(
-        Some(parent),
-        || info_span!(parent: None,"payment",otel.kind="server"),
-    );
+    // No ambient parent in this handler. Exercise both ways to create a root:
+    // checkout uses explicit parent: None; payments uses contextual syntax.
+    let request = with_remote_parent(Some(parent), || info_span!("payment", otel.kind = "server"));
     let next = request.in_scope(|| {
         info_span!("database").in_scope(|| {
             tracing::info!("query");

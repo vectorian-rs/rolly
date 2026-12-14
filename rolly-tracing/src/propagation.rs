@@ -8,10 +8,11 @@ thread_local! {
     static PENDING: Cell<Option<TraceContext>> = const { Cell::new(None) };
 }
 
-/// Create one explicit request root (`parent: None`) under a trusted remote
-/// parent. The layer takes the context at creation, before it decides whether
-/// to record. The first explicit root created in `make_span` consumes it;
-/// keep the closure to a single span constructor. A local parent always wins.
+/// Create one request root under a trusted remote parent, before sampling.
+/// The first root seen by the layer in `make_span` consumes the context; keep
+/// the closure to a single span constructor. With no active span, ordinary
+/// contextual syntax works. Use `parent: None` to start a request even when
+/// middleware has entered a span; otherwise that local parent wins.
 ///
 /// This does not enter the span. For async handlers use `Instrument::instrument`
 /// on the future rather than holding an entered guard across an await.

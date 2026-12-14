@@ -552,7 +552,7 @@ let incoming = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
 let _outbound = payment_headers(Some(incoming), None);
 ```
 
-- Use `parent: None` even when middleware has already entered a span. Keep the closure to **one** span constructor: the first explicit root seen by the layer consumes the context. A local child inherits its local parent instead.
+- With no active span, `info_span!("request")` works too. Prefer `parent: None` for request boundaries: otherwise an active local span (for example, middleware) wins. Keep the closure to **one** constructor: the first root seen by the layer consumes the context.
 - For async work use `tracing::Instrument` to instrument the future, including the actual send. Do not hold an entered span guard across `.await`. A newly spawned task does not automatically inherit its caller's span.
 - Reject duplicate parent headers. Missing or invalid parents start a local root; invalid state alone is dropped. Use fresh outbound headers or clear both old headers first. Do not forward vendor state across a trust boundary.
 - Do not accept arbitrary public headers: an upstream sampled bit can override local root sampling. Pass `None` for untrusted callers. Context is not authentication.
