@@ -134,21 +134,7 @@ fn valid_suffix(version: u8, suffix: &[u8]) -> bool {
 }
 
 fn hex<const N: usize>(bytes: &[u8]) -> Option<[u8; N]> {
-    fn digit(c: u8) -> Option<u8> {
-        match c {
-            b'0'..=b'9' => Some(c - b'0'),
-            b'a'..=b'f' => Some(c - b'a' + 10),
-            _ => None,
-        }
-    }
-    if bytes.len() != 2 * N {
-        return None;
-    }
-    let mut result = [0; N];
-    for (out, pair) in result.iter_mut().zip(bytes.as_chunks::<2>().0) {
-        *out = digit(pair[0])? << 4 | digit(pair[1])?;
-    }
-    Some(result)
+    crate::trace_id::decode_hex::<N, true>(bytes)
 }
 
 fn valid_key(key: &str) -> bool {

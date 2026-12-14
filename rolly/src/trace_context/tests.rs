@@ -11,6 +11,19 @@ fn hex_requires_exactly_two_digits_per_byte() {
 }
 
 #[test]
+fn wire_hex_is_lowercase_only_but_local_ids_allow_uppercase() {
+    for byte in 0..=u8::MAX {
+        let valid = byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase();
+        assert_eq!(hex::<1>(&[byte, b'0']).is_some(), valid);
+        assert_eq!(hex::<1>(&[b'0', byte]).is_some(), valid);
+    }
+    assert_eq!(
+        crate::trace_id::hex_to_bytes_16(&"AB".repeat(16)),
+        Some([0xab; 16])
+    );
+}
+
+#[test]
 fn canonical_round_trip() {
     let ctx = TraceContext::extract(HEADER, Some(" a=secret , , 1x@vendor=abc def\t")).unwrap();
     assert!(ctx.is_sampled());
