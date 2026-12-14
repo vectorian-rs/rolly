@@ -99,13 +99,13 @@ pub fn local_context(
     trace_id: [u8; 16],
     span_id: [u8; 8],
     sampled: bool,
-    parent: Option<&TraceContext>,
+    parent: Option<TraceContext>,
 ) -> TraceContext {
     TraceContext {
         trace_id,
         span_id,
         sampled,
-        state: parent.and_then(|p| p.state.clone()),
+        state: parent.and_then(|p| p.state),
     }
 }
 

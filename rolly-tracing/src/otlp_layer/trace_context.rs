@@ -83,14 +83,13 @@ impl OtlpLayer {
             return None;
         };
 
-        let parent = parent_fields.as_ref();
-        let sampled = match parent {
-            Some(p) => p.is_sampled(),
-            None => should_sample(trace_id, self.sampling_rate),
+        let (parent_span_id, sampled) = match &parent_fields {
+            Some(p) => (p.span_id(), p.is_sampled()),
+            None => ([0; 8], should_sample(trace_id, self.sampling_rate)),
         };
         Some(SpanFields {
-            context: local_context(trace_id, span_id, sampled, parent),
-            parent_span_id: parent.map_or([0; 8], |p| p.span_id()),
+            context: local_context(trace_id, span_id, sampled, parent_fields),
+            parent_span_id,
             remote_parent,
         })
     }
