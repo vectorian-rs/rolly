@@ -16,7 +16,7 @@ The integrated release candidate instead records **zero allocations and zero byt
 
 ## Release packages
 
-Package only the three shipping crates. Workspace-wide packaging includes unpublished examples with path-only dependencies; `--no-verify` does not fix that.
+Package only the three shipping crates. Workspace-wide packaging includes unpublished examples with path-only dependencies; `--no-verify` does not fix that. In the release PR, replace the README's pre-release Git dependency commands with the 1.0 registry dependency and check that all links work from the extracted packages.
 
 ```sh
 cargo check --locked --manifest-path rolly/verification/fuzz/Cargo.toml --bins
@@ -32,7 +32,7 @@ Run on the actual staging volume using the candidate artifact, production-like l
 
 1. Establish healthy delivery under representative load. Record application p99, RSS, spool bytes, queue/in-flight bytes and per-process drop counters as time series.
 2. Interrupt **only the staging collector** under an approved test window. Keep traffic running; observe buffer eviction, disk growth and drops against the agreed limits.
-3. Roll replicas with the real termination signal. Time shutdown against the grace period, record forced kills, and retain the volume across restart. Checked startup requires a healthy collector: record readiness/retry behavior while it is still down, rather than bypassing probes.
+3. Roll replicas with the real termination signal. Measure from the termination signal to actual process exit against the grace period, not just how long `shutdown().await` takes. Runtime teardown can wait on running blocking disk work. Record forced kills and retain the volume across restart. Checked startup requires a healthy collector: record readiness/retry behavior while it is still down, rather than bypassing probes.
 4. Restore the collector. Keep sending traffic; verify marked pre-restart data reappears, fresh data flows, disk usage drains and RSS stabilizes. Distinguish replay duplicates from loss; collect counter deltas per process before aggregating.
 5. Attach the plots, observed maxima, shutdown times, remaining backlog and pass/fail decision to [#65](https://github.com/vectorian-rs/rolly/issues/65). Local benchmarks and Collector CI do not close this gate.
 
