@@ -32,12 +32,7 @@ impl TraceContext {
             return None;
         }
         let [version] = hex(&p[..2])?;
-        if version == 0xff
-            || (p.len() > 55
-                && (version == 0
-                    || p[55] != b'-'
-                    || !p[56..].iter().all(|c| c.is_ascii_graphic() && *c != b',')))
-        {
+        if version == 0xff || !valid_suffix(version, &p[55..]) {
             return None;
         }
         let trace_id = hex(&p[3..35])?;
@@ -109,6 +104,17 @@ pub fn local_context(
     }
 }
 
+// Version 00 ends at the flags. Future versions may have opaque extensions.
+fn valid_suffix(version: u8, suffix: &[u8]) -> bool {
+    match suffix {
+        [] => true,
+        [b'-', rest @ ..] if version != 0 => {
+            rest.iter().all(|c| c.is_ascii_graphic() && *c != b',')
+        }
+        _ => false,
+    }
+}
+
 fn hex<const N: usize>(bytes: &[u8]) -> Option<[u8; N]> {
     fn digit(c: u8) -> Option<u8> {
         match c {
@@ -116,6 +122,9 @@ fn hex<const N: usize>(bytes: &[u8]) -> Option<[u8; N]> {
             b'a'..=b'f' => Some(c - b'a' + 10),
             _ => None,
         }
+    }
+    if bytes.len() != 2 * N {
+        return None;
     }
     let mut result = [0; N];
     for (out, pair) in result.iter_mut().zip(bytes.as_chunks::<2>().0) {

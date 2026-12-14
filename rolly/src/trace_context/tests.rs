@@ -3,6 +3,14 @@ use super::*;
 const HEADER: &str = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01";
 
 #[test]
+fn hex_requires_exactly_two_digits_per_byte() {
+    for wrong in ["", "aa", "aaa", "aaaaa", "aaaaaa"] {
+        assert_eq!(hex::<2>(wrong.as_bytes()), None);
+    }
+    assert_eq!(hex::<2>(b"abcd"), Some([0xab, 0xcd]));
+}
+
+#[test]
 fn canonical_round_trip() {
     let ctx = TraceContext::extract(HEADER, Some(" a=secret , , 1x@vendor=abc def\t")).unwrap();
     assert!(ctx.is_sampled());
@@ -36,6 +44,9 @@ fn invalid_parents_fail_closed() {
         format!("{HEADER}-a"),
         format!("ff{}", &HEADER[2..]),
         format!("01{}x", &HEADER[2..]),
+        format!("01{}-a,b", &HEADER[2..]),
+        format!("01{}-a b", &HEADER[2..]),
+        format!("ff{}-extra", &HEADER[2..]),
         HEADER.replace(&HEADER[3..35], &"0".repeat(32)),
         HEADER.replace(&HEADER[36..52], &"0".repeat(16)),
         "é".repeat(28),
