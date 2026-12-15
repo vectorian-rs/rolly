@@ -148,6 +148,7 @@ impl Striped {
         if admission.count >= limit {
             if !admission.warned {
                 admission.warned = true;
+                drop(admission); // Do not block other admissions on stderr.
                 eprintln!("rolly: metric {name:?}: cardinality limit {limit} reached; dropping new attribute sets");
             }
             return None;
