@@ -54,7 +54,10 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo doc --locked --workspace --all-features --no-deps
       - run: cargo doc --locked -p rolly-tokio --no-default-features --no-deps
-      - run: python3 docs/check_rust_examples.py
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.3.10
+      - run: bun docs/check_rust_examples.ts
 
   fmt:
     name: Format

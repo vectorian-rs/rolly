@@ -25,20 +25,20 @@ run = "cargo kani -p rolly"
 
 [tasks."release:check"]
 description = "Check a clean release commit (tests, lint, docs and fuzz builds)"
-run = "python3 scripts/release.py check"
+run = "bun scripts/release.ts check"
 
 [tasks."release:package"]
 description = "Build and checksum the three shipping crates for this commit"
-run = "python3 scripts/release.py package"
+run = "bun scripts/release.ts package"
 
 [tasks."release:verify"]
 description = "Run five fresh consumers against the packaged archives"
-run = "python3 scripts/release.py verify"
+run = "bun scripts/release.ts verify"
 
 [tasks."release:publish"]
 description = "Publish verified crates in order (requires ROLLY_PUBLISH)"
-run = "python3 scripts/release.py publish"
+run = "bun scripts/release.ts publish"
 
 [tasks."release:tag"]
 description = "Verify registry consumers and push an annotated tag (requires ROLLY_TAG)"
-run = "python3 scripts/release.py tag"
+run = "bun scripts/release.ts tag"

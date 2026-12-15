@@ -16,7 +16,7 @@ The integrated release candidate instead records **zero allocations and zero byt
 
 ## Release packages
 
-Run from a clean checkout with mise, Python 3.12+, Rust and the workspace dependencies cached. These tasks do not publish or tag:
+Run from a clean checkout with mise, Bun 1.3.10+, Rust and the workspace dependencies cached. These tasks do not publish or tag:
 
 ```sh
 mise run release:check
@@ -26,7 +26,7 @@ mise run release:verify
 
 The tasks read the workspace version, write archives to `target/package/`, and record checksums and verification state under `target/release-evidence/<commit>/`. Save a copy of the evidence before cleaning `target`. Verification checks archive provenance and runs five offline consumers outside the workspace: core metrics, bound counter, composed W3C subscriber, transport-only Tokio and managed Tokio. Repeat all three tasks if the commit changes.
 
-Only after staging qualification and explicit release approval, review the printed `vVERSION@SHA` and use it for the two **separate, irreversible operations** below. These require `gh`, `curl`, Git push access and crates.io credentials (`cargo login --registry crates-io` for publishing). Both require clean `main` matching the remote and successful GitHub push workflows.
+Only after staging qualification and explicit release approval, review the printed `vVERSION@SHA` and use it for the two **separate, irreversible operations** below. These require `gh`, Git push access and crates.io credentials (`cargo login --registry crates-io` for publishing). Both require clean `main` matching the remote and successful GitHub push workflows.
 
 ```sh
 # Substitute the exact approved version and full SHA printed above.
