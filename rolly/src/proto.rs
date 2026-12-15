@@ -4,6 +4,7 @@
 const WIRE_TYPE_VARINT: u8 = 0;
 const WIRE_TYPE_FIXED64: u8 = 1;
 const WIRE_TYPE_LENGTH_DELIMITED: u8 = 2;
+const WIRE_TYPE_FIXED32: u8 = 5;
 
 /// Encode a varint (LEB128) into the buffer.
 fn encode_varint(buf: &mut Vec<u8>, mut val: u64) {
@@ -17,6 +18,12 @@ fn encode_varint(buf: &mut Vec<u8>, mut val: u64) {
 /// Encode a field tag (field number + wire type).
 fn encode_tag(buf: &mut Vec<u8>, field_number: u32, wire_type: u8) {
     encode_varint(buf, ((field_number as u64) << 3) | wire_type as u64);
+}
+
+/// Encode a fixed32 field: the protobuf tag followed by four little-endian bytes.
+pub(crate) fn encode_fixed32_field(buf: &mut Vec<u8>, field: u32, value: u32) {
+    encode_tag(buf, field, WIRE_TYPE_FIXED32);
+    buf.extend_from_slice(&value.to_le_bytes());
 }
 
 /// Encode a varint field (tag + varint value).

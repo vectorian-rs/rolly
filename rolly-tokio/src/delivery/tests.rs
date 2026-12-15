@@ -220,8 +220,13 @@ async fn will_not_retry_before_retry_after_even_to_fit_deadline() {
 }
 
 #[tokio::test]
-async fn huge_retry_after_values_are_capped_not_overflowed() {
-    for value in ["18446744073709551615", "Fri, 31 Dec 9999 23:59:59 GMT"] {
+async fn replay_honors_long_retry_after_without_overflowing() {
+    for value in [
+        "7200",
+        "18446744073709551615",
+        "Fri, 31 Dec 9999 23:59:59 GMT",
+    ] {
+        let before = Instant::now();
         let ((outcome, retry_at), requests) = scripted(
             vec![reply(
                 "503 Service Unavailable",
@@ -236,9 +241,12 @@ async fn huge_retry_after_values_are_capped_not_overflowed() {
             Outcome::Http(StatusCode::SERVICE_UNAVAILABLE),
             "{value}"
         );
-        let wait = retry_at.unwrap() - Instant::now();
-        assert!(wait > RETRY_AFTER_MAX - Duration::from_secs(60), "{value}");
-        assert!(wait <= RETRY_AFTER_MAX, "{value}");
+        let deadline = retry_at.unwrap();
+        let two_hours = Duration::from_secs(7200);
+        assert!(deadline >= before + two_hours, "{value}");
+        if value == "7200" {
+            assert!(deadline <= Instant::now() + two_hours);
+        }
         assert_eq!(requests.len(), 1, "{value}");
     }
 }

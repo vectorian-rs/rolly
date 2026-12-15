@@ -13,11 +13,13 @@
 mod config;
 mod exemplars;
 pub(crate) mod otlp_layer;
+mod propagation;
 mod stderr;
 mod subscriber;
 
 pub use config::LayerConfig;
-pub use rolly::LogLevel;
+pub use propagation::{current_trace_context, with_remote_parent};
+pub use rolly::{LogLevel, TraceContext};
 pub use subscriber::build_layer;
 
 // ── Bench internals ─────────────────────────────────────────────────────

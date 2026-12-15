@@ -1,19 +1,41 @@
 //! Resolve inherited, explicit or generated trace context before collecting span fields.
 
-use rolly::__private::{random_span_id, random_trace_id, should_sample};
+use rolly::__private::{into_tracestate, random_span_id, random_trace_id, should_sample};
+use std::sync::Arc;
 use tracing::span::Attributes;
-use tracing_subscriber::registry::{LookupSpan, SpanRef};
+use tracing_subscriber::registry::{Extensions, LookupSpan, SpanRef};
 
 use super::{fields::TraceIdField, OtlpLayer};
 
-/// Trace context of a span, read by its children, its logs and metric
-/// exemplars. Every span with trace context has it.
-pub(crate) struct SpanFields {
+/// The only data needed by logs, exemplars and ordinary unsampled spans.
+#[derive(Clone, Copy)]
+pub(crate) struct SpanContext {
     pub(crate) trace_id: [u8; 16],
     pub(crate) span_id: [u8; 8],
-    pub(crate) parent_span_id: [u8; 8],
-    /// Whether this span (and its descendants) should be exported.
     pub(crate) sampled: bool,
+}
+
+pub(super) struct SpanFields {
+    pub(super) context: SpanContext,
+    pub(super) state: Option<Arc<str>>,
+    pub(super) parent_span_id: [u8; 8],
+    pub(super) remote_parent: bool,
+}
+
+/// Unexported spans with vendor state must still propagate it downstream.
+pub(super) struct Stateful(pub(super) SpanContext, pub(super) Arc<str>);
+
+#[inline]
+pub(crate) fn context<'a>(
+    ext: &'a Extensions<'_>,
+) -> Option<(&'a SpanContext, Option<&'a Arc<str>>)> {
+    if let Some(cx) = ext.get::<SpanContext>() {
+        return Some((cx, None));
+    }
+    if let Some(s) = ext.get::<super::ExportedSpan>() {
+        return Some((&s.fields.context, s.fields.state.as_ref()));
+    }
+    ext.get::<Stateful>().map(|s| (&s.0, Some(&s.1)))
 }
 
 pub(crate) struct MissingTraceContext;
@@ -21,6 +43,7 @@ pub(crate) struct MissingTraceContext;
 impl OtlpLayer {
     /// Mark a span that has no trace context, so it and its children are
     /// not exported, and count it as dropped.
+    #[cold]
     fn untraced<S>(&self, span: &SpanRef<'_, S>)
     where
         S: for<'a> LookupSpan<'a>,
@@ -39,17 +62,36 @@ impl OtlpLayer {
     where
         S: for<'a> LookupSpan<'a>,
     {
+        let mut state = None;
+        let mut remote_parent = false;
         let parent_fields = match span.parent() {
             Some(parent) => {
                 let extensions = parent.extensions();
-                if extensions.get::<MissingTraceContext>().is_some() {
-                    self.untraced(span);
-                    return None;
+                match context(&extensions) {
+                    Some((cx, vendor)) => {
+                        state = vendor.cloned();
+                        Some(*cx)
+                    }
+                    None if extensions.get::<MissingTraceContext>().is_some() => {
+                        drop(extensions);
+                        self.untraced(span);
+                        return None;
+                    }
+                    None => None,
                 }
-                extensions
-                    .get::<SpanFields>()
-                    .map(|f| (f.trace_id, f.span_id, f.sampled))
             }
+            // Contextual syntax is also a root when there is no local parent.
+            None if attrs.is_root() || attrs.is_contextual() => crate::propagation::take_parent()
+                .map(|cx| {
+                    remote_parent = true;
+                    let parent = SpanContext {
+                        trace_id: cx.trace_id(),
+                        span_id: cx.span_id(),
+                        sampled: cx.is_sampled(),
+                    };
+                    state = into_tracestate(cx);
+                    parent
+                }),
             None => None,
         };
 
@@ -57,11 +99,18 @@ impl OtlpLayer {
         // 1. Inherit from parent span (child spans always share the parent's trace)
         // 2. Use explicit trace_id attribute from span fields
         // 3. Generate a new random trace ID for root spans
-        let trace_id = match parent_fields {
-            Some((trace_id, _, _)) => Some(trace_id),
+        let trace_id = match &parent_fields {
+            Some(parent) => Some(parent.trace_id),
             None => {
                 let mut explicit = TraceIdField::default();
-                attrs.record(&mut explicit);
+                if attrs
+                    .metadata()
+                    .fields()
+                    .field(rolly::constants::fields::TRACE_ID)
+                    .is_some()
+                {
+                    attrs.record(&mut explicit);
+                }
                 explicit.0.or_else(|| random_trace_id(self.fill_id))
             }
         };
@@ -77,19 +126,19 @@ impl OtlpLayer {
             return None;
         };
 
-        let parent_span_id = parent_fields.map(|(_, id, _)| id).unwrap_or([0u8; 8]);
-
-        // Inherit sampling decision from parent, or make a new one for root spans.
-        let sampled = match parent_fields {
-            Some((_, _, parent_sampled)) => parent_sampled,
-            None => should_sample(trace_id, self.sampling_rate),
+        let (parent_span_id, sampled) = match &parent_fields {
+            Some(p) => (p.span_id, p.sampled),
+            None => ([0; 8], should_sample(trace_id, self.sampling_rate)),
         };
-
         Some(SpanFields {
-            trace_id,
-            span_id,
+            context: SpanContext {
+                trace_id,
+                span_id,
+                sampled,
+            },
+            state,
             parent_span_id,
-            sampled,
+            remote_parent,
         })
     }
 }

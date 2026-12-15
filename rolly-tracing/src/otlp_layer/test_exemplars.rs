@@ -16,7 +16,7 @@ const EXEMPLAR_TRACE_ID: [u8; 16] = [
 /// under a rolly layer, and return the exemplar it captured.
 ///
 /// With `skip_inner`, the rolly layer is filtered off the inner span, so it has
-/// no `SpanFields` and exemplar capture has to fall back to the outer span.
+/// no Rolly context extension and exemplar capture falls back to the outer span.
 fn exemplar_in_nested_span(
     sampling_rate: f64,
     export_traces: bool,

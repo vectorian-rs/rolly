@@ -54,6 +54,10 @@ prost = "0.14"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "io-util"] }
 toml = "0.8"
 
+[[example]]
+name = "async_propagation"
+required-features = ["tracing"]
+
 [[test]]
 name = "init_existing_logger"
 required-features = ["tracing"]

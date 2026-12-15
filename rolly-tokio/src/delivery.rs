@@ -19,8 +19,6 @@ const BACKOFF: [Duration; 3] = [
     Duration::from_millis(400),
     Duration::from_millis(1600),
 ];
-/// Longest server-requested wait honored before trying again.
-const RETRY_AFTER_MAX: Duration = Duration::from_secs(60 * 60);
 
 /// Result of one export, after any retries. Every variant has a stable
 /// description that never includes the URL or collector-provided text.
@@ -214,8 +212,8 @@ pub(crate) fn gzip_now(data: &[u8]) -> Bytes {
 }
 
 /// Send one export, retrying transient failures within `deadline`. Also
-/// returns the time before which the server asked not to try again, from
-/// its last failed response, if it asked, at most an hour after it.
+/// returns the last failure’s optional `Retry-After` deadline for replay,
+/// even when the requested delay exceeds the upload budget.
 ///
 /// The deadline covers compression too. The body is compressed once and
 /// every attempt sends the same bytes. If compression uses up the deadline,
@@ -260,8 +258,13 @@ pub(crate) async fn upload(
                 Ok(response) => (Outcome::Http(response.status()), retry_after(&response)),
                 Err(error) => (transport_failure(&error), None),
             };
-            // Bounded first: a huge Retry-After would overflow the Instant.
-            retry_at = retry_after.map(|delay| Instant::now() + delay.min(RETRY_AFTER_MAX));
+            // Replay can wait longer than this upload. Only substitute a far-future
+            // deadline when the platform cannot represent the requested instant.
+            retry_at = retry_after.map(|delay| {
+                let now = Instant::now();
+                now.checked_add(delay)
+                    .unwrap_or_else(|| now + Duration::from_secs(100 * 365 * 24 * 60 * 60))
+            });
             let Some(backoff) = backoffs.next().filter(|_| failure.retryable()) else {
                 return failure;
             };

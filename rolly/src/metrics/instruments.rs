@@ -159,6 +159,7 @@ impl<P> Series<P> {
             return;
         }
         if data.len() >= self.meta.max_cardinality {
+            drop(data); // Never hold the series lock across stderr I/O.
             if !self.overflow_warned.swap(true, Ordering::Relaxed) {
                 eprintln!(
                     "rolly: metric {:?}: cardinality limit {} reached; dropping new attribute sets",

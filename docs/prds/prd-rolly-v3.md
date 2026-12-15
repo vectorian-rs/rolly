@@ -16,7 +16,11 @@ rolly is lightweight Rust observability built on `tracing`, with hand-written OT
 
 `rolly-monoio` is no longer in the repository; its 0.16 source remains at the `v0.16.0` tag. It is outside workspace builds, tests, dependency checks, and releases. Its existing crates.io publication remains available. Restoring it requires separate implementation and CI work; it does not block 1.0.
 
-Runtime independence is a core boundary, not a promise to ship multiple runtime adapters. Framework middleware, request instrumentation, and trace-context propagation belong to applications/frameworks, not this workspace.
+Runtime independence is a core boundary, not a promise to ship multiple runtime adapters. Applications own middleware and request instrumentation. Rolly must provide the framework-independent propagation primitives.
+
+### Distributed tracing — required for 1.0
+
+The [implementation plan and acceptance tests](../trace-context-1.0.md) gate release on remote parent extraction, outbound context injection, W3C Trace Context, distributed sampling context and a connected distributed trace tree. A shared trace ID alone does not meet these requirements.
 
 ## Architecture and ownership
 

@@ -2,10 +2,12 @@
 
 use std::borrow::Cow;
 use std::collections::HashMap;
+use std::sync::Arc;
 mod fields;
 mod trace_context;
 use self::fields::FieldCollector;
-pub(crate) use trace_context::{MissingTraceContext, SpanFields};
+pub(crate) use trace_context::{context, MissingTraceContext, SpanContext};
+use trace_context::{SpanFields, Stateful};
 
 use tracing::level_filters::LevelFilter;
 use tracing::span::{Attributes, Id, Record};
@@ -13,8 +15,6 @@ use tracing::Subscriber;
 use tracing_subscriber::layer::Context;
 use tracing_subscriber::registry::LookupSpan;
 use tracing_subscriber::Layer;
-
-use std::sync::Arc;
 
 use rolly::__private::{
     now_nanos, random_bytes, resource_attributes, AnyValue, Envelope, KeyValue, LogData,
@@ -29,6 +29,7 @@ const MAX_SPAN_EVENTS: usize = 128;
 /// What an exported span collects until it closes. Only spans whose trace is
 /// exported have it, so its presence is the one test for "exported".
 struct ExportedSpan {
+    fields: SpanFields,
     start_nanos: u64,
     attrs: Vec<KeyValue>,
     // Built only when a wide span receives an update, never for events.
@@ -88,6 +89,7 @@ pub struct OtlpLayer {
     export_traces: bool,
     export_logs: bool,
     log_level: LevelFilter,
+    event_level: LevelFilter,
     /// Longest string value exported from application fields.
     max_value: usize,
     /// Sampling rate: 1.0 = all, 0.0 = none. Deterministic based on trace_id.
@@ -113,6 +115,7 @@ impl OtlpLayer {
             export_traces: config.export_traces,
             export_logs: config.export_logs,
             log_level: LevelFilter::INFO,
+            event_level: LevelFilter::TRACE,
             max_value: rolly::__private::DEFAULT_MAX_ATTRIBUTE_VALUE_BYTES,
             sampling_rate: config.sampling_rate,
             fill_id: random_bytes,
@@ -124,9 +127,38 @@ impl OtlpLayer {
         self
     }
 
+    pub(crate) fn with_event_level(mut self, event_level: LevelFilter) -> Self {
+        self.event_level = event_level;
+        self
+    }
+
     pub(crate) fn with_max_value_bytes(mut self, max_value: usize) -> Self {
         self.max_value = max_value;
         self
+    }
+
+    // Keep attribute collection and the export payload off the unsampled path.
+    #[inline(never)]
+    fn capture_span<S: for<'a> LookupSpan<'a>>(
+        &self,
+        attrs: &Attributes<'_>,
+        span: &tracing_subscriber::registry::SpanRef<'_, S>,
+        fields: SpanFields,
+    ) {
+        let mut visitor = FieldCollector::new(self.max_value, attrs.fields().len());
+        attrs.record(&mut visitor);
+        let exported = ExportedSpan {
+            fields,
+            start_nanos: now_nanos(),
+            attrs: visitor.attrs,
+            positions: None,
+            kind: visitor.span_kind.unwrap_or(SpanKind::Internal),
+            status_code: visitor.status_code.unwrap_or(StatusCode::Unset),
+            status_message: visitor.status_message,
+            events: Vec::new(),
+            dropped_events: 0,
+        };
+        span.extensions_mut().insert(exported);
     }
 }
 
@@ -141,25 +173,16 @@ where
             return;
         };
         // A span whose trace is not exported keeps only its trace context.
-        let exported = (self.export_traces && fields.sampled).then(|| {
-            let mut visitor = FieldCollector::new(self.max_value, attrs.fields().len());
-            attrs.record(&mut visitor);
-            ExportedSpan {
-                start_nanos: now_nanos(),
-                attrs: visitor.attrs,
-                positions: None,
-                kind: visitor.span_kind.unwrap_or(SpanKind::Internal),
-                status_code: visitor.status_code.unwrap_or(StatusCode::Unset),
-                status_message: visitor.status_message,
-                events: Vec::new(),
-                dropped_events: 0,
+        // Install one extension, not separate allocations for context and payload.
+        if !self.export_traces || !fields.context.sampled {
+            let mut ext = span.extensions_mut();
+            match fields.state {
+                None => ext.insert(fields.context),
+                Some(state) => ext.insert(Stateful(fields.context, state)),
             }
-        });
-        let mut ext = span.extensions_mut();
-        ext.insert(fields);
-        if let Some(exported) = exported {
-            ext.insert(exported);
+            return;
         }
+        self.capture_span(attrs, &span, fields);
     }
 
     fn on_record(&self, id: &Id, values: &Record<'_>, ctx: Context<'_, S>) {
@@ -214,7 +237,8 @@ where
 
     fn on_event(&self, event: &tracing::Event<'_>, ctx: Context<'_, S>) {
         let need_log = self.export_logs && *event.metadata().level() <= self.log_level;
-        if !need_log && !self.export_traces {
+        let span_event = self.export_traces && *event.metadata().level() <= self.event_level;
+        if !need_log && !span_event {
             return;
         }
 
@@ -230,16 +254,16 @@ where
             ctx.lookup_current()
         };
 
+        // Copy just the IDs and decision. Do not hold an extensions read lock
+        // across application formatting, sink calls or the later write lock.
         let (trace_id, span_id, sampled) = parent_span
             .as_ref()
             .and_then(|s| {
-                s.extensions()
-                    .get::<SpanFields>()
-                    .map(|f| (f.trace_id, f.span_id, f.sampled))
+                context(&s.extensions()).map(|(cx, _)| (cx.trace_id, cx.span_id, cx.sampled))
             })
             .unwrap_or(([0u8; 16], [0u8; 8], true));
 
-        let need_span_event = self.export_traces && sampled && parent_span.is_some();
+        let need_span_event = span_event && sampled && parent_span.is_some();
         if !need_log && !need_span_event {
             return;
         }
@@ -304,20 +328,10 @@ where
 
         let span = ctx.span(&id).expect("span not found");
         // The span is closing: move its data out instead of copying it.
-        let (exported, context) = {
-            let mut ext = span.extensions_mut();
-            let Some(exported) = ext.remove::<ExportedSpan>() else {
-                return;
-            };
-            let Some(fields) = ext.get_mut::<SpanFields>() else {
-                return;
-            };
-            (
-                exported,
-                (fields.trace_id, fields.span_id, fields.parent_span_id),
-            )
+        let Some(exported) = span.extensions_mut().remove::<ExportedSpan>() else {
+            return;
         };
-        let (trace_id, span_id, parent_span_id) = context;
+        let fields = exported.fields;
         let status = match exported.status_code {
             StatusCode::Unset => None,
             code => Some(SpanStatus {
@@ -326,10 +340,20 @@ where
             }),
         };
 
+        // OTLP SpanFlags bits 8/9: parent locality known / remote.
+        let locality = if fields.remote_parent {
+            0x300
+        } else if fields.parent_span_id != [0; 8] {
+            0x100
+        } else {
+            0
+        };
         let span_data = SpanData {
-            trace_id,
-            span_id,
-            parent_span_id,
+            trace_state: fields.state.as_deref(),
+            flags: locality | u32::from(fields.context.sampled),
+            trace_id: fields.context.trace_id,
+            span_id: fields.context.span_id,
+            parent_span_id: fields.parent_span_id,
             name: Cow::Borrowed(span.name()),
             kind: exported.kind,
             start_time_unix_nano: exported.start_nanos,

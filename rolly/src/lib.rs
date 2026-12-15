@@ -22,6 +22,7 @@ mod resource;
 /// `rolly-tokio` uses this low-level storage API; applications normally configure
 /// it through [`ExporterLimits::disk`].
 pub mod spool;
+mod trace_context;
 mod trace_id;
 pub(crate) mod use_metrics;
 
@@ -36,6 +37,7 @@ pub use metrics_export::{
     collect_and_encode_metrics, collect_and_encode_registry, MetricsExportConfig,
 };
 
+pub use trace_context::TraceContext;
 pub use use_metrics::{collect_use_metrics, UseMetricsState};
 
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -64,7 +66,7 @@ pub fn telemetry_dropped_total() -> u64 {
 /// This is the single transport boundary for all three OTLP signals.
 /// Instrumentation such as `rolly-tracing`'s layer calls `send_traces()` /
 /// `send_logs()` on the application's hot path. The runtime-owned metrics
-/// aggregation loop calls `send_metrics()`.
+/// aggregation loop calls `send_metrics_snapshot()`.
 ///
 /// Implementations must be non-blocking. If the underlying channel is
 /// full, the payload should be dropped silently.
@@ -75,6 +77,14 @@ pub trait TelemetrySink: Send + Sync + 'static {
     fn send_logs(&self, data: Vec<u8>);
     /// Send encoded `ExportMetricsServiceRequest` protobuf bytes.
     fn send_metrics(&self, data: Vec<u8>);
+
+    /// Send a full cumulative metrics request that supersedes the previous
+    /// snapshot on this sink. Use [`Self::send_metrics`] for deltas, partial
+    /// requests or independent streams. By default snapshots are forwarded
+    /// unchanged to [`Self::send_metrics`].
+    fn send_metrics_snapshot(&self, data: Vec<u8>) {
+        self.send_metrics(data);
+    }
 }
 
 /// No-op sink that discards all telemetry data.
@@ -118,6 +128,7 @@ pub mod __private {
     pub use crate::otlp_log::{LogData, SeverityNumber};
     pub use crate::otlp_trace::{SpanData, SpanEvent, SpanKind, SpanStatus, StatusCode};
     pub use crate::resource::{identity, resource_attributes};
+    pub use crate::trace_context::{into_tracestate, local_context};
     pub use crate::trace_id::{
         hex_to_bytes_16, now_nanos, random_bytes, random_span_id, random_trace_id, should_sample,
     };

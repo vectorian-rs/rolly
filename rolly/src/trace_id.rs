@@ -20,7 +20,14 @@ pub fn random_bytes(bytes: &mut [u8]) -> Option<()> {
         if slot.is_none() {
             *slot = Some(StdRng::try_from_rng(&mut OsRng).ok()?);
         }
-        slot.as_mut()?.fill_bytes(bytes);
+        let rng = slot.as_mut()?;
+        // Any 8-byte request, including span IDs, can use one uniform
+        // generator word instead of the bulk fill path.
+        if bytes.len() == 8 {
+            bytes.copy_from_slice(&rng.next_u64().to_le_bytes());
+        } else {
+            rng.fill_bytes(bytes);
+        }
         Some(())
     })
     .ok()
@@ -46,6 +53,7 @@ pub fn generate_trace_id(request_id: Option<&str>) -> Option<[u8; 16]> {
 }
 
 #[doc(hidden)]
+#[inline]
 pub fn random_trace_id(fill: fn(&mut [u8]) -> Option<()>) -> Option<[u8; 16]> {
     let mut trace_id = [0; 16];
     fill(&mut trace_id)?;
@@ -61,6 +69,7 @@ pub fn generate_span_id() -> Option<[u8; 8]> {
 }
 
 #[doc(hidden)]
+#[inline]
 pub fn random_span_id(fill: fn(&mut [u8]) -> Option<()>) -> Option<[u8; 8]> {
     let mut span_id = [0; 8];
     fill(&mut span_id)?;
@@ -82,19 +91,46 @@ pub fn hex_encode(bytes: &[u8]) -> String {
 /// Parse a 32-character hex trace ID, as found in a `trace_id` field.
 #[doc(hidden)]
 pub fn hex_to_bytes_16(s: &str) -> Option<[u8; 16]> {
-    if s.len() != 32 {
-        return None;
-    }
-    let mut out = [0u8; 16];
-    for (i, chunk) in s.as_bytes().chunks(2).enumerate() {
-        let hi = hex_nibble(chunk[0])?;
-        let lo = hex_nibble(chunk[1])?;
-        out[i] = (hi << 4) | lo;
-    }
-    Some(out)
+    decode_hex::<16, false>(s.as_bytes())
 }
 
-fn hex_nibble(b: u8) -> Option<u8> {
+// Look up both nibbles without a data-dependent branch for every random
+// digit. Only the W3C wire format requires lowercase; local fields accept both.
+const fn digits(lowercase_only: bool) -> [u8; 256] {
+    let mut table = [u8::MAX; 256];
+    let mut i = 0;
+    while i < table.len() {
+        let c = i as u8;
+        if !(lowercase_only && c.is_ascii_uppercase()) {
+            if let Some(value) = hex_nibble(c) {
+                table[i] = value;
+            }
+        }
+        i += 1;
+    }
+    table
+}
+
+pub(crate) fn decode_hex<const N: usize, const LOWERCASE_ONLY: bool>(
+    bytes: &[u8],
+) -> Option<[u8; N]> {
+    if bytes.len() != 2 * N {
+        return None;
+    }
+    let table = const { &digits(LOWERCASE_ONLY) };
+    let mut result = [0; N];
+    let mut seen = 0;
+    for (out, &[hi, lo]) in result.iter_mut().zip(bytes.as_chunks::<2>().0) {
+        let hi = table[usize::from(hi)];
+        let lo = table[usize::from(lo)];
+        seen |= hi | lo;
+        *out = hi << 4 | lo;
+    }
+    // Check both digits before shifting could discard an invalid high bit.
+    (seen < 16).then_some(result)
+}
+
+const fn hex_nibble(b: u8) -> Option<u8> {
     match b {
         b'0'..=b'9' => Some(b - b'0'),
         b'a'..=b'f' => Some(b - b'a' + 10),
@@ -107,6 +143,7 @@ fn hex_nibble(b: u8) -> Option<u8> {
 /// Uses the first 8 bytes of trace_id as a u64, maps to [0.0, 1.0) and compares
 /// against the sampling rate. The same trace_id always produces the same decision.
 #[doc(hidden)]
+#[inline]
 pub fn should_sample(trace_id: [u8; 16], sampling_rate: f64) -> bool {
     if sampling_rate >= 1.0 {
         return true;

@@ -5,9 +5,11 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [1.0.0] - 2026-12-13
+## [1.0.0] - 2026-12-15
 
 ### Added
+- `TelemetrySink::send_metrics_snapshot` defaults to `send_metrics` for existing sinks. `TokioExporter` coalesces these snapshots without spooling them, including those from `spawn_metrics_loop`. Use one snapshot stream per exporter.
+- W3C `traceparent` and `tracestate` propagation via `TraceContext`, `with_remote_parent` and `current_trace_context`. Explicitly accepted remote parents supply the sampling decision even at a local root sampling rate of zero. At rate zero, span events default to the OTLP log threshold. Set `span_event_level` to capture more events independently of log export.
 - `rolly-tracing`, a new crate with `build_layer` and `LayerConfig`. The core is logging-independent; the Tokio transport still uses `tracing` for diagnostics and HTTP suppression.
 - `rolly::metrics::set_trace_context_source` tells metric exemplars how to find the current trace context. `rolly-tracing` sets it when it builds its layer.
 - `rolly-tokio` has a default `tracing` feature for `init` and the re-exported layer. Disabling it leaves the exporter, standalone metrics, and transport diagnostics available.

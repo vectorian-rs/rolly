@@ -61,11 +61,15 @@ pub struct SpanEvent {
 
 /// Completed span ready for encoding.
 #[derive(Debug, Clone)]
-pub struct SpanData {
+pub struct SpanData<'a> {
     /// Trace containing this span.
     pub trace_id: [u8; 16],
     /// Identifier of this span within the trace.
     pub span_id: [u8; 8],
+    /// Ordered W3C vendor state, borrowed only during encoding.
+    pub trace_state: Option<&'a str>,
+    /// OTLP SpanFlags: sampled bit and parent locality, or zero when absent.
+    pub flags: u32,
     /// Parent span identifier, or zero for a root.
     pub parent_span_id: [u8; 8],
     /// Operation being traced.
@@ -106,13 +110,15 @@ fn encode_span_event(buf: &mut Vec<u8>, event: &SpanEvent) {
 }
 
 /// Encode a Span message per OTLP proto field numbers:
-/// trace_id(1), span_id(2), parent_span_id(4), name(5), kind(6),
+/// trace_id(1), span_id(2), trace_state(3), parent_span_id(4), name(5), kind(6),
 /// start_time_unix_nano(7 fixed64), end_time_unix_nano(8 fixed64),
-/// attributes(9 repeated), events(11 repeated), status(15)
-pub(crate) fn encode_span(buf: &mut Vec<u8>, span: &SpanData) {
+/// attributes(9 repeated), events(11 repeated), status(15), flags(16 fixed32)
+pub(crate) fn encode_span(buf: &mut Vec<u8>, span: &SpanData<'_>) {
     encode_bytes_field(buf, 1, &span.trace_id);
     encode_bytes_field(buf, 2, &span.span_id);
-    // field 3 = trace_state (skipped)
+    if let Some(state) = span.trace_state {
+        encode_string_field(buf, 3, state);
+    }
     if span.parent_span_id != [0u8; 8] {
         encode_bytes_field(buf, 4, &span.parent_span_id);
     }
@@ -142,6 +148,9 @@ pub(crate) fn encode_span(buf: &mut Vec<u8>, span: &SpanData) {
             encode_status(buf, status);
         });
     }
+    if span.flags != 0 {
+        encode_fixed32_field(buf, 16, span.flags);
+    }
 }
 
 /// Encode a full ExportTraceServiceRequest.
@@ -155,7 +164,7 @@ pub fn encode_export_trace_request(
     resource_attrs: &[KeyValue],
     scope_name: &str,
     scope_version: &str,
-    spans: &[SpanData],
+    spans: &[SpanData<'_>],
 ) -> Vec<u8> {
     crate::envelope::Envelope::new(resource_attrs, scope_name, scope_version).traces(spans)
 }

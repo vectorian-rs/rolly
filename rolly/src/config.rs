@@ -101,9 +101,9 @@ pub struct TelemetryConfig {
     /// How often to flush aggregated metrics to the OTLP endpoint.
     /// Defaults to 60 seconds if None.
     pub metrics_flush_interval: Option<Duration>,
-    /// Probabilistic trace sampling rate: 1.0 = export all traces, 0.01 = export 1%.
-    /// Sampling is deterministic based on trace_id, so the same trace always gets the
-    /// same decision across services. Log and metric export are independent of this setting.
+    /// Deterministic sampling rate for local roots. Explicitly accepted remote
+    /// parents supply the sampling decision even at rate zero. Log and metric
+    /// export are independent of this setting.
     /// Defaults to 1.0 (no sampling) if None.
     pub sampling_rate: Option<f64>,
     /// Custom OTel resource attributes. The last value for a key wins;
@@ -115,8 +115,14 @@ pub struct TelemetryConfig {
     /// Compression for OTLP request bodies. Defaults to none.
     pub otlp_compression: Compression,
     /// Minimum severity for OTLP log records. Defaults to [`LogLevel::Info`].
-    /// Does not affect stderr, traces, or events attached to spans.
+    /// Does not change stderr output or span sampling.
     pub otlp_log_level: LogLevel,
+    /// Minimum severity for events attached to sampled spans, independent of
+    /// log export. By default capture all levels, except at local sampling rate
+    /// zero where only events enabled for OTLP logs are considered. Set to
+    /// `Some(LogLevel::Trace)` for all remote span events even at zero rate;
+    /// this enables field evaluation even outside sampled spans.
+    pub span_event_level: Option<LogLevel>,
     /// Longest string value exported from application fields, in bytes:
     /// attribute values, log bodies, span event names and status messages.
     /// Longer values are cut at a character boundary. Defaults to 32 KiB.
@@ -143,6 +149,7 @@ impl Default for TelemetryConfig {
             otlp_headers: OtlpHeaders::new(),
             otlp_compression: Compression::None,
             otlp_log_level: LogLevel::Info,
+            span_event_level: None,
             max_attribute_value_bytes: DEFAULT_MAX_ATTRIBUTE_VALUE_BYTES,
             limits: ExporterLimits::default(),
         }
