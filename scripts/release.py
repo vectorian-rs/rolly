@@ -135,7 +135,7 @@ def registry_check(*, publish):
             "-w",
             "\n%{http_code}",
         )
-        body, status = index.rsplit("\n", 1)
+        body, _, status = index.rpartition("\n")
         require(status in ("200", "404"), f"Cannot read index for {name}: HTTP {status}")
         entries = body.splitlines() if status == "200" else []
         for entry in map(json.loads, entries):
@@ -176,7 +176,13 @@ def main():
         verified.unlink(missing_ok=True)
         manifest.unlink(missing_ok=True)
         packages = [arg for name in CRATES for arg in ("-p", name)]
-        run("cargo", "package", "--locked", "--target-dir", "target", *packages)
+        # Cargo's temporary registry can reuse a previous candidate with the same version.
+        # Isolate both the registry and compiled dependencies before copying out the archives.
+        with tempfile.TemporaryDirectory(dir=evidence) as tmp:
+            run("cargo", "package", "--locked", "--target-dir", tmp, *packages)
+            for path in archives().values():
+                path.parent.mkdir(parents=True, exist_ok=True)
+                (Path(tmp) / "package" / path.name).replace(path)
         manifest.write_text(checksums())
         print(manifest.read_text(), end="")
         return
