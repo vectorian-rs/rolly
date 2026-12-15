@@ -22,3 +22,23 @@ run = "cargo clippy -- -D warnings && cargo test"
 description = "Check rolly's bounded proof harnesses"
 tools = { "cargo:kani-verifier" = "0.68.0" }
 run = "cargo kani -p rolly"
+
+[tasks."release:check"]
+description = "Check a clean release commit (tests, lint, docs and fuzz builds)"
+run = "python3 scripts/release.py check"
+
+[tasks."release:package"]
+description = "Build and checksum the three shipping crates for this commit"
+run = "python3 scripts/release.py package"
+
+[tasks."release:verify"]
+description = "Run five fresh consumers against the packaged archives"
+run = "python3 scripts/release.py verify"
+
+[tasks."release:publish"]
+description = "Publish verified crates in order (requires ROLLY_PUBLISH)"
+run = "python3 scripts/release.py publish"
+
+[tasks."release:tag"]
+description = "Verify registry consumers and push an annotated tag (requires ROLLY_TAG)"
+run = "python3 scripts/release.py tag"

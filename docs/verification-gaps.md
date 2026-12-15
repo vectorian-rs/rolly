@@ -16,7 +16,28 @@ The integrated release candidate instead records **zero allocations and zero byt
 
 ## Release packages
 
-Package only the three shipping crates. Workspace-wide packaging includes unpublished examples with path-only dependencies; `--no-verify` does not fix that. In the release PR, replace the README's pre-release Git dependency commands with the 1.0 registry dependency and check that all links work from the extracted packages.
+Run from a clean checkout with mise, Python 3.12+, Rust and the workspace dependencies cached. These tasks do not publish or tag:
+
+```sh
+mise run release:check
+mise run release:package
+mise run release:verify
+```
+
+The tasks read the workspace version, write archives to `target/package/`, and record checksums and verification state under `target/release-evidence/<commit>/`. Save a copy of the evidence before cleaning `target`. Verification checks archive provenance and runs five offline consumers outside the workspace: core metrics, bound counter, composed W3C subscriber, transport-only Tokio and managed Tokio. Repeat all three tasks if the commit changes.
+
+Only after staging qualification and explicit release approval, review the printed `vVERSION@SHA` and use it for the two **separate, irreversible operations** below. These require `gh`, `curl`, Git push access and crates.io credentials (`cargo login --registry crates-io` for publishing). Both require clean `main` matching the remote and successful GitHub push workflows.
+
+```sh
+# Substitute the exact approved version and full SHA printed above.
+ROLLY_PUBLISH='vVERSION@SHA' mise run release:publish
+# Wait for all three crates to appear on crates.io before tagging.
+ROLLY_TAG='vVERSION@SHA' mise run release:tag
+```
+
+Publication proceeds in order: `rolly`, `rolly-tracing`, `rolly-tokio`. If interrupted, wait for the index to update and rerun the publish task; it skips only matching, non-yanked versions. Tagging checks registry hashes and reruns the five consumers without path patches before creating and pushing the annotated tag. It does not create GitHub release notes. If the tag push fails, inspect the local tag before retrying the push; never overwrite a release tag.
+
+For manual package diagnosis, package only the three shipping crates. Workspace-wide packaging includes unpublished examples with path-only dependencies; `--no-verify` does not fix that.
 
 ```sh
 cargo check --locked --manifest-path rolly/verification/fuzz/Cargo.toml --bins
