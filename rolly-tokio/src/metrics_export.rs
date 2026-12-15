@@ -192,7 +192,9 @@ pub(super) fn metrics_encoding_config(
 /// Start the metrics aggregation loop as a background tokio task.
 ///
 /// Calls [`rolly::collect_and_encode_metrics()`] on the configured
-/// interval and sends results through the provided sink.
+/// interval and calls [`TelemetrySink::send_metrics_snapshot`]. With a
+/// [`TokioExporter`], use only one snapshot stream per exporter: pending
+/// snapshots are replaced rather than queued or spooled.
 ///
 /// Returns a `JoinHandle` the caller can use to abort the task.
 pub fn spawn_metrics_loop(
@@ -202,7 +204,7 @@ pub fn spawn_metrics_loop(
 ) -> tokio::task::JoinHandle<()> {
     spawn_periodic(interval, move || {
         if let Some(data) = rolly::collect_and_encode_metrics(&config) {
-            sink.send_metrics(data);
+            sink.send_metrics_snapshot(data);
         }
     })
 }

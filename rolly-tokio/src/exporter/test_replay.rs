@@ -251,6 +251,42 @@ async fn spooled_batches_survive_an_exporter_restart() {
 }
 
 #[tokio::test]
+async fn composed_loop_skips_disk_but_ordinary_metrics_spool() {
+    use crate::test_http::{collector, TempDir};
+
+    let dir = TempDir::new("composed-metrics");
+    let mut unavailable = collector("503 Service Unavailable").await;
+    let (mut config, limits) = spooling_exporter(&unavailable.base, &dir.0);
+    config.metrics_url = Some(format!("{}/v1/metrics", unavailable.base));
+    let exporter = Exporter::start_unchecked(config, limits).unwrap();
+    rolly::counter("composed_loop_test", "").add(1, &[]);
+    let periodic = crate::spawn_metrics_loop(
+        rolly::MetricsExportConfig::new("test"),
+        Arc::new(exporter.clone()),
+        Duration::from_millis(20),
+    );
+    let (path, _) = tokio::time::timeout(Duration::from_secs(5), unavailable.headers.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(path, "/v1/metrics");
+    periodic.abort();
+    let _ = periodic.await;
+    exporter.flush().await;
+
+    // The failed periodic upload must not have joined the ordinary queue.
+    let ordinary = vec![1; 4];
+    exporter.send_metrics(ordinary.clone());
+    exporter.shutdown().await;
+    let mut spool = rolly::spool::Spool::open(SpoolConfig::new(dir.0.clone())).unwrap();
+    let (chunk, _) = spool.read(Signal::Metrics, usize::MAX).unwrap();
+    let chunk = chunk.unwrap();
+    assert_eq!(chunk.body, ordinary);
+    spool.consume(&chunk).unwrap();
+    assert!(!spool.has_data(Signal::Metrics));
+}
+
+#[tokio::test]
 async fn rejected_batches_and_snapshots_are_never_spooled() {
     use crate::test_http::{collector, TempDir};
 

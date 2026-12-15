@@ -169,7 +169,7 @@ async fn run_composed(config: TelemetryConfig, count: u32, paced: bool) -> Resul
         periodic.abort();
         let _ = periodic.await;
         if let Some(bytes) = rolly_tokio::collect_and_encode_metrics(&encoding) {
-            exporter.send_metrics(bytes);
+            exporter.send_metrics_snapshot(bytes);
         }
     }
     exporter.flush().await;
