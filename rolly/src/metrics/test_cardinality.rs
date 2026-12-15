@@ -20,6 +20,27 @@ fn cardinality_limit_drops_excess() {
 }
 
 #[test]
+fn concurrent_overflow_preserves_existing_series() {
+    let registry = MetricsRegistry::new();
+    let counter = registry.counter_with_max_cardinality("limited", "test", 1);
+    counter.add(1, &[]);
+    std::thread::scope(|scope| {
+        for _ in 0..8 {
+            scope.spawn(|| {
+                counter.add(100, &[("k", "excess")]);
+                counter.add(1, &[]);
+            });
+        }
+    });
+    let snapshots = registry.collect();
+    let MetricSnapshot::Counter { data_points, .. } = &snapshots[0] else {
+        panic!("expected Counter");
+    };
+    assert_eq!(data_points.len(), 1);
+    assert_eq!(data_points[0].1, 9);
+}
+
+#[test]
 fn cardinality_limit_allows_existing_keys() {
     let registry = MetricsRegistry::new();
     let c = registry.counter_with_max_cardinality("limited2", "test", 2);

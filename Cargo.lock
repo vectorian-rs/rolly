@@ -1488,7 +1488,7 @@ dependencies = [
 
 [[package]]
 name = "rolly"
-version = "0.16.0"
+version = "1.0.0"
 dependencies = [
  "arc-swap",
  "blake3",
@@ -1544,7 +1544,7 @@ dependencies = [
 
 [[package]]
 name = "rolly-tokio"
-version = "0.16.0"
+version = "1.0.0"
 dependencies = [
  "bytes",
  "criterion",
@@ -1571,7 +1571,7 @@ dependencies = [
 
 [[package]]
 name = "rolly-tracing"
-version = "0.16.0"
+version = "1.0.0"
 dependencies = [
  "log",
  "opentelemetry-proto",

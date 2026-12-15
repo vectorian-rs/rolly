@@ -411,13 +411,16 @@ impl Exporter {
         }
     }
 
-    // Only the built-in collector can assert that every submission contains
-    // all cumulative series, so never replace caller-supplied metrics.
-    pub(crate) fn send_metrics_snapshot(&self, data: Vec<u8>) {
+    /// Send a complete cumulative snapshot, replacing any pending snapshot
+    /// on this exporter without spooling. Use one snapshot stream per exporter;
+    /// send deltas or unrelated requests with [`Self::send_metrics`].
+    pub fn send_metrics_snapshot(&self, data: Vec<u8>) {
         match &self.transport {
             Transport::Http(_, shared) if shared.enabled[METRICS] => {
                 shared.replace_snapshot(data);
             }
+            #[cfg(any(test, feature = "_bench"))]
+            Transport::Test(_) => self.send_metrics(data),
             _ => {}
         }
     }
@@ -489,6 +492,9 @@ impl rolly::TelemetrySink for Exporter {
     }
     fn send_metrics(&self, data: Vec<u8>) {
         self.send_metrics(data);
+    }
+    fn send_metrics_snapshot(&self, data: Vec<u8>) {
+        self.send_metrics_snapshot(data);
     }
 }
 

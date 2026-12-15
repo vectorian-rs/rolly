@@ -10,7 +10,7 @@ Choose Rolly if you want to send OTLP/HTTP Protobuf to an existing Collector and
 - **Bounded export during outages.** Set [queue, request and shutdown limits](#tokio-export-limits-and-delivery), watch drops, and optionally [buffer on disk](#tokio-disk-buffer-opt-in). Application threads never wait for the Tokio exporter to send HTTP. This trades possible loss for bounded buffering.
 - **Lower recording cost for repeated labels.** [Ordering fixed keys](#fixed-metric-attributes) took about 25–40% less time per counter add in two tested cases. For severe contention, [binding one hot series](#many-writers-updating-one-counter) raised recording throughput about 21× in an eight-writer test, at higher collection cost.
 
-These are comparisons between **Rolly configurations**, not application speedups. The [SDK comparison](docs/benchmarks/fixed-attributes.md) goes both ways. Profile your service before switching.
+These are comparisons between **Rolly configurations**, not application speedups. The [SDK comparison](https://github.com/vectorian-rs/rolly/blob/main/docs/benchmarks/fixed-attributes.md) goes both ways. Profile your service before switching.
 
 **Switching from the SDK?** Rolly can [connect traces across services](#tracing-across-services) with W3C `traceparent` and `tracestate`. You instrument the client and server; Rolly does not install HTTP middleware or propagate baggage.
 
@@ -26,9 +26,9 @@ All three share a workspace version and require **Rust 1.99.1 or newer**. For a 
 
 `rolly-tokio` re-exports application-facing core types and instruments. Its default `tracing` feature also re-exports `build_layer` and `LayerConfig`, so most Tokio applications only need `rolly-tokio` from this workspace. Use `rolly::spool` for the low-level spool API; `rolly_tokio::spool` only exposes `SpoolConfig`. Not all core modules are re-exported.
 
-Upgrading? See the [0.16 → 1.0 migration guide](docs/migration-1.0.md).
+Upgrading? See the [0.16 → 1.0 migration guide](https://github.com/vectorian-rs/rolly/blob/main/docs/migration-1.0.md).
 
-Try the [runnable CLI and Tokio applications](examples/README.md) to verify traces, logs, and metrics against Honeycomb or a local Collector.
+Try the [runnable CLI and Tokio applications](https://github.com/vectorian-rs/rolly/blob/main/examples/README.md) to verify traces, logs, and metrics against Honeycomb or a local Collector.
 
 ## Quick Start (tokio)
 
@@ -46,8 +46,7 @@ docker run -d --name rolly-quickstart-collector --user "$(id -u):$(id -g)" \
   otel/opentelemetry-collector-contrib:0.147.0
 curl -fsS --retry 10 --retry-all-errors --retry-delay 1 http://127.0.0.1:13133/
 
-# Use the pre-release code until 1.0 is published.
-cargo add rolly-tokio --git https://github.com/vectorian-rs/rolly.git --rev c2faefc8d82ca15b0b569daadf259927847ea954
+cargo add rolly-tokio@1
 cargo add tokio@1 --features macros,rt-multi-thread
 cargo add tracing@0.1
 ```
@@ -120,7 +119,7 @@ An existing `log` logger remains installed. When no logger is installed, `init` 
 1. A connection opens, directly or through a proxy, and for `https`, the TLS handshake completes.
 2. The endpoint returns HTTP 200 for an empty OTLP/HTTP Protobuf export sent with your headers and compression. The probe checks the HTTP status, not the response acknowledgment or acceptance of nonempty payloads. Verify actual delivery with a smoke test.
 
-**Using Honeycomb?** Its endpoint rejects the Tokio exporter's empty startup probe. Send from Rolly to a local or reachable Collector configured to forward to Honeycomb; see the [Honeycomb setup](examples/README.md#send-to-honeycomb).
+**Using Honeycomb?** Its endpoint rejects the Tokio exporter's empty startup probe. Send from Rolly to a local or reachable Collector configured to forward to Honeycomb; see the [Honeycomb setup](https://github.com/vectorian-rs/rolly/blob/main/examples/README.md#send-to-honeycomb).
 
 Connection failures (including a host name that does not resolve), timeouts and HTTP 429, 502, 503 and 504 are retried with backoff until `config.limits.startup_timeout` (default 10 seconds), so a collector that starts a moment after your service is still found. TLS failures and other statuses, such as 401, 404 or 204, fail at once. The error names the signal and the failed check, never the URL:
 
@@ -226,7 +225,7 @@ config.service_version = env!("CARGO_PKG_VERSION").into(); // code can still ove
 let guard = rolly_tokio::init(config).await?;
 ```
 
-[`rolly-tokio/examples/config_from_env.rs`](rolly-tokio/examples/config_from_env.rs) is a complete version that also handles `OTEL_RESOURCE_ATTRIBUTES` and the logs and metrics endpoints. The OpenTelemetry spec percent-encodes list values; decode them if yours use it. The same pattern works for a config file or command-line flags: read your settings, assign the fields, call `init`.
+[`rolly-tokio/examples/config_from_env.rs`](https://github.com/vectorian-rs/rolly/blob/main/rolly-tokio/examples/config_from_env.rs) is a complete version that also handles `OTEL_RESOURCE_ATTRIBUTES` and the logs and metrics endpoints. The OpenTelemetry spec percent-encodes list values; decode them if yours use it. The same pattern works for a config file or command-line flags: read your settings, assign the fields, call `init`.
 
 ## Composable Setup (no global subscriber)
 
@@ -290,7 +289,7 @@ tracing_subscriber::registry().with(layer).init();
 Turn off `rolly-tokio`'s default `tracing` feature to omit `rolly-tracing`, `tracing-subscriber`, and the `init` and `build_layer` APIs. The exporter and standalone metrics still work. The transport uses `tracing` to emit diagnostics and suppress instrumentation around its own HTTP work; it does not install a subscriber. The `rolly` core itself has no logging or tracing dependencies.
 
 ```sh
-cargo add rolly-tokio --no-default-features --git https://github.com/vectorian-rs/rolly.git --rev c2faefc8d82ca15b0b569daadf259927847ea954
+cargo add rolly-tokio@1 --no-default-features
 ```
 
 `TokioExporter` accepts encoded OTLP requests through `TelemetrySink`, and `start_metrics` exports an app-owned `MetricsRegistry`. Metric exemplars read the current trace context through `rolly::metrics::set_trace_context_source`; `rolly-tracing` registers its source when it builds its layer.
@@ -353,17 +352,17 @@ If no limit is set, the instrument uses the registry's default. Re-registering a
 
 Write fixed keys once in **strictly ascending order** (e.g. `method, route, status` above). Counters, gauges and histograms can use that slice directly instead of copying and sorting it. Values need not be sorted. Avoid sorting on every request or reordering duplicates: the last value for a key wins. Keep route templates bounded; never use individual request IDs as metric labels.
 
-On one warmed counter with one writer, ordering five keys reduced recording time from **122 to 92 ns/add**; ordering sixteen reduced it from **505 to 302 ns/add**. No feature or new API is needed. See [measurements, controls and raw pairs](docs/benchmarks/fixed-attributes.md).
+On one warmed counter with one writer, ordering five keys reduced recording time from **122 to 92 ns/add**; ordering sixteen reduced it from **505 to 302 ns/add**. No feature or new API is needed. See [measurements, controls and raw pairs](https://github.com/vectorian-rs/rolly/blob/main/docs/benchmarks/fixed-attributes.md).
 
 ### Many writers updating one counter
 
-The default-off feature and binding APIs are [experimental](docs/migration-1.0.md#stability): they may change in a minor release.
+The default-off feature and binding APIs are [experimental](https://github.com/vectorian-rs/rolly/blob/main/docs/migration-1.0.md#stability): they may change in a minor release.
 
 **Upgrading does not automatically make `counter.add(1, attrs)` faster.** Keep
 the ordinary counter unless profiling shows threads waiting to update the same
 counter. If many workers repeatedly record the same labels (for example,
 `route=/checkout`), enable `experimental-striped-counter` on `rolly` and
-[bind those labels once at startup](docs/benchmarks/binding-paths.md#how-to-use-the-opt-in).
+[bind those labels once at startup](https://github.com/vectorian-rs/rolly/blob/main/docs/benchmarks/binding-paths.md#how-to-use-the-opt-in).
 Each worker then calls `checkout.add(1)` on the cached handle: no label lookup
 on that path, and writers can update separate cells instead of waiting on one
 lock. Other routes need no handles. The exporter sums the cells and still emits
@@ -374,7 +373,7 @@ with eight writers, 256 routes, 80% of adds to one route and exemplars off, the
 ordinary and selectively striped paths on the **same build** recorded **8.9M
 and 190.0M adds/s**. The instrument used **4.2 KiB more heap**, and median
 collection plus encoding took **230.7 µs instead of 58.5 µs**. The separate
-loopback HTTP test showed no request speedup. See the [measurements and raw data](docs/benchmarks/binding-paths.md)
+loopback HTTP test showed no request speedup. See the [measurements and raw data](https://github.com/vectorian-rs/rolly/blob/main/docs/benchmarks/binding-paths.md)
 before choosing this tradeoff for your service.
 
 ### Standalone metrics with Tokio
@@ -417,7 +416,7 @@ Traces, logs, and caller-supplied metrics share one 8 MiB memory budget covering
 
 `max_request_bytes` caps live request bodies before compression (4 MiB by default; set it to match your receiver). The exporter sends a full batch without waiting for the flush interval and drops and counts a single live payload or snapshot that exceeds the limit, with one warning. Disk replay merges only up to the limit, but replays an individual batch spooled under a larger limit whole. `max_attribute_value_bytes` (32 KiB by default) cuts application attribute values, log bodies, span event names and status messages at a character boundary.
 
-Built-in periodic metrics use a separate budget: at most one snapshot in flight and the newest pending snapshot, up to 4 MiB each. Replaced snapshots can lose intermediate gauge values and exemplars, but later cumulative counts include earlier observations. An oversized snapshot is dropped with a one-time warning, without replacing a valid pending snapshot.
+Built-in periodic metrics (including `spawn_metrics_loop` with `TokioExporter`) and explicit `send_metrics_snapshot` calls share one cumulative stream per exporter. Use `send_metrics` for unrelated requests or deltas; these remain eligible for disk buffering. Snapshots use a separate budget: at most one snapshot in flight and the newest pending snapshot, up to 4 MiB each. Replaced snapshots can lose intermediate gauge values and exemplars, but later cumulative counts include earlier observations. An oversized snapshot is dropped with a one-time warning, without replacing a valid pending snapshot.
 
 Each upload has a 10-second deadline covering compression, retries, server-directed delays, and the response. Only HTTP 429, 502, 503 and 504, refused connections, and connections closed before a response are retried, with jittered backoff and `Retry-After` honored; a retry that would not fit the deadline is not attempted. Other statuses (including 204, 401 and 500), redirects, TLS failures and invalid URLs are not retried. A retry after a dropped connection can duplicate data. Delivery is not guaranteed.
 
@@ -557,7 +556,7 @@ When checkout retries a payment, both attempts share a trace ID. Each attempt ne
 
 With the Rolly layer installed, extract a **trusted** caller's [W3C Trace Context](https://www.w3.org/TR/trace-context/) before creating the server span. Create a client span for each outbound attempt. Inject **inside** that span, not from its parent. The same helpers are available from `rolly_tracing` without Tokio.
 
-For async HTTP, instrument the handler future with the server span. Give each outbound attempt its own client span, and call `current_trace_context()` and `inject()` **inside the same instrumented future** that awaits the HTTP send. The runnable [async propagation example](rolly-tokio/examples/async_propagation.rs) shows the full adapter, including trusted extraction, bounded multi-header `tracestate` handling, and a single retry on HTTP 503.
+For async HTTP, instrument the handler future with the server span. Give each outbound attempt its own client span, and call `current_trace_context()` and `inject()` **inside the same instrumented future** that awaits the HTTP send. The runnable [async propagation example](https://github.com/vectorian-rs/rolly/blob/main/rolly-tokio/examples/async_propagation.rs) shows the full adapter, including trusted extraction, bounded multi-header `tracestate` handling, and a single retry on HTTP 503.
 
 With the Quick Start Collector running, start this demo peer in a second terminal. It alternates 503 and 200 so the example exercises both attempts:
 
@@ -610,12 +609,12 @@ Random trace and span IDs come from a per-thread generator seeded once from the 
 
 Choose by signal support, propagation needs and workload. Rolly sends OTLP/HTTP without generated protobuf messages or a gRPC client. The SDK's dependency graph depends on its enabled exporters and features. Inspect the graph you actually deploy (for example, `cargo tree --locked -p rolly-tokio -e normal` with default tracing versus `--no-default-features`). Compare clean release builds of the **same application** on the same target with fresh target directories; a count or compile time from another feature set is not a switching estimate.
 
-The [recording comparison](docs/benchmark-methodology.md) measures warmed instruments, not HTTP delivery. Rolly can be competitive for a few labels and slower at higher label counts; neither that benchmark nor the loopback exporter benchmark establishes an end-to-end advantage over the SDK.
+The [recording comparison](https://github.com/vectorian-rs/rolly/blob/main/docs/benchmark-methodology.md) measures warmed instruments, not HTTP delivery. Rolly can be competitive for a few labels and slower at higher label counts; neither that benchmark nor the loopback exporter benchmark establishes an end-to-end advantage over the SDK.
 
 ## Verification
 
-- Kani harnesses for bounded encoder, ID and metric properties ([scope and toolchain requirements](rolly/verification/README.md))
-- 3 TLA+ specifications (byte-budgeted exporter/control, spool/replay, metrics registry concurrency); [bounded scopes and repeatable checks](rolly/verification/README.md)
+- Kani harnesses for bounded encoder, ID and metric properties ([scope and toolchain requirements](https://github.com/vectorian-rs/rolly/blob/main/rolly/verification/README.md))
+- 3 TLA+ specifications (byte-budgeted exporter/control, spool/replay, metrics registry concurrency); [bounded scopes and repeatable checks](https://github.com/vectorian-rs/rolly/blob/main/rolly/verification/README.md)
 - 3 cargo-fuzz targets for crash/panic freedom
 - Property tests for field encoding, trace-ID parsing and request merging
 - Wire-compatibility tests: rolly encodes, prost/opentelemetry-proto decodes

@@ -66,7 +66,7 @@ pub fn telemetry_dropped_total() -> u64 {
 /// This is the single transport boundary for all three OTLP signals.
 /// Instrumentation such as `rolly-tracing`'s layer calls `send_traces()` /
 /// `send_logs()` on the application's hot path. The runtime-owned metrics
-/// aggregation loop calls `send_metrics()`.
+/// aggregation loop calls `send_metrics_snapshot()`.
 ///
 /// Implementations must be non-blocking. If the underlying channel is
 /// full, the payload should be dropped silently.
@@ -77,6 +77,14 @@ pub trait TelemetrySink: Send + Sync + 'static {
     fn send_logs(&self, data: Vec<u8>);
     /// Send encoded `ExportMetricsServiceRequest` protobuf bytes.
     fn send_metrics(&self, data: Vec<u8>);
+
+    /// Send a full cumulative metrics request that supersedes the previous
+    /// snapshot on this sink. Use [`Self::send_metrics`] for deltas, partial
+    /// requests or independent streams. By default snapshots are forwarded
+    /// unchanged to [`Self::send_metrics`].
+    fn send_metrics_snapshot(&self, data: Vec<u8>) {
+        self.send_metrics(data);
+    }
 }
 
 /// No-op sink that discards all telemetry data.
