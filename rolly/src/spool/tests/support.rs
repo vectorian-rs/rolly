@@ -5,7 +5,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use super::{Discards, Signal, Spool, SpoolConfig, HEADER_LEN, SIGNALS};
+use crate::spool::{Discards, Signal, Spool, SpoolConfig, HEADER_LEN, SIGNALS};
 
 /// A unique scratch directory, removed on drop (also when a test fails).
 pub(super) struct TestDir(pub(super) PathBuf);

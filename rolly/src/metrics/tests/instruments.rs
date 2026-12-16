@@ -1,5 +1,5 @@
-use super::snapshot::MetricSnapshot;
-use super::MetricsRegistry;
+use crate::metrics::snapshot::MetricSnapshot;
+use crate::metrics::MetricsRegistry;
 
 #[test]
 fn counter_add_accumulates() {
@@ -202,7 +202,7 @@ fn histogram_no_attrs() {
 
 #[test]
 fn bucket_index_uses_inclusive_upper_bounds() {
-    use super::instruments::bucket_index;
+    use crate::metrics::instruments::bucket_index;
 
     assert_eq!(bucket_index(&[1.0, 5.0], 5.0), 1, "exact upper bound");
     assert_eq!(bucket_index(&[1.0, 5.0], 1.0), 0, "exact first bound");

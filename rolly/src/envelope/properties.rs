@@ -1,6 +1,6 @@
-use crate::otlp_common::{AnyValue, KeyValue};
-use crate::otlp_log::{encode_export_logs_request, LogData, SeverityNumber};
-use crate::otlp_trace::{encode_export_trace_request, SpanData, SpanKind, SpanStatus, StatusCode};
+use crate::otlp::common::{AnyValue, KeyValue};
+use crate::otlp::log::{encode_export_logs_request, LogData, SeverityNumber};
+use crate::otlp::trace::{encode_export_trace_request, SpanData, SpanKind, SpanStatus, StatusCode};
 use proptest::prelude::*;
 
 fn arb_any_value() -> impl Strategy<Value = AnyValue> {
@@ -155,9 +155,9 @@ mod merging {
     /// an empty one.
     fn envelopes() -> Vec<Envelope> {
         let service = |name: &str| {
-            vec![crate::otlp_common::KeyValue {
+            vec![crate::otlp::common::KeyValue {
                 key: "service.name".into(),
-                value: crate::otlp_common::AnyValue::String(name.into()),
+                value: crate::otlp::common::AnyValue::String(name.into()),
             }]
         };
         vec![

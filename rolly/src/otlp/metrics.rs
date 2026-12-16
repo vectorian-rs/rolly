@@ -4,7 +4,7 @@ use crate::envelope::Envelope;
 use crate::metrics::snapshot::{
     CounterDataPoint, Exemplar, ExemplarValue, GaugeDataPoint, HistogramDataPoint, MetricSnapshot,
 };
-use crate::otlp_common::{encode_string_value, KeyValue};
+use crate::otlp::common::{encode_string_value, KeyValue};
 use crate::proto::*;
 
 /// Encode a KeyValue from (String, String) attribute pairs.

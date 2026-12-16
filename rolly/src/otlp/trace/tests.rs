@@ -1,5 +1,5 @@
 use super::*;
-use crate::otlp_common::AnyValue;
+use crate::otlp::common::AnyValue;
 
 fn test_span() -> SpanData<'static> {
     SpanData {

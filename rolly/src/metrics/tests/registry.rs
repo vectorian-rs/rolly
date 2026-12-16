@@ -1,5 +1,5 @@
-use super::snapshot::MetricSnapshot;
-use super::{InstrumentOptions, MetricsRegistry};
+use crate::metrics::snapshot::MetricSnapshot;
+use crate::metrics::{InstrumentOptions, MetricsRegistry};
 
 #[test]
 fn options_set_units_and_cardinality_for_all_instruments() {

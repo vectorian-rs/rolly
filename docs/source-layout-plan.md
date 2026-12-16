@@ -8,13 +8,16 @@ Production admission guarantees live in `rolly-tokio/src/exporter/test_buffering
 
 ## Core encoding and tests
 
-- `rolly/src/otlp_common.rs` owns OTLP attribute values, resource encoding and instrumentation scope encoding. `otlp_trace.rs`, `otlp_log.rs` and `otlp_metrics.rs` encode their respective signals; `envelope.rs` wraps and merges requests.
-- `rolly/src/metrics/test_*.rs` groups unit tests by behavior: registration, instrument updates, cardinality, series identity and exemplars. Run them with `cargo test -p rolly --lib metrics::`.
+- `rolly/src/otlp.rs` declares the wire encoders. `otlp/common.rs` encodes attribute values, resources and scopes. `otlp/trace.rs`, `otlp/log.rs` and `otlp/metrics.rs` encode individual signals. `envelope.rs` wraps and merges requests.
+- `trace.rs` groups W3C propagation (`trace/context.rs`) and ID generation, parsing and sampling (`trace/id.rs`). These are separate from trace wire encoding.
+- `metrics/export.rs` collects registry snapshots and passes them to the OTLP metrics encoder. Scheduling stays in `rolly-tokio`.
+- `metrics/tests.rs` and `spool/tests.rs` group private suites under `metrics/tests/` and `spool/tests/`. Run them with `cargo test -p rolly --lib -- metrics::tests:: spool::tests::`.
+- `rolly/tests/integration.rs` exercises crate-root APIs as an external caller. Other integration targets retain their own feature gates and test processes.
 - `rolly/tests/wire_compat/` is one integration target with trace, log and metric suites. Run the independent prost decoder checks with `cargo test -p rolly --features _bench --test wire_compat`.
 - For Kani harnesses and property-test source paths and commands, see the [verification guide](../rolly/verification/README.md).
 
 ## Conventions
 
-Start at `src/feature.rs`; put its private submodules in `src/feature/`. Unit tests that need private access live in `feature/tests.rs` or in focused `feature/test_*.rs` files. Keep crate-level `tests/` for public-API and integration coverage, and timing workloads in `benches/`. Avoid `mod.rs` under `src/`.
+Start at `src/feature.rs`; put its private submodules in `src/feature/`. In the core crate, put private unit tests in `feature/tests.rs`. For larger suites, declare focused submodules there and place them in `feature/tests/`. Keep crate-level `tests/` for public-API and integration coverage, and timing workloads in `benches/`. Avoid `mod.rs` under `src/`.
 
 Keep `lib.rs` focused on crate docs, declarations, explicit re-exports and small public contracts. Split implementation by responsibility rather than line count.

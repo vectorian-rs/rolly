@@ -2,7 +2,7 @@
 
 use std::borrow::Cow;
 
-use crate::otlp_common::{encode_key_value, KeyValue};
+use crate::otlp::common::{encode_key_value, KeyValue};
 use crate::proto::*;
 
 // --- Data types ---

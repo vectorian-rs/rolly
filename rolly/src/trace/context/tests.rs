@@ -18,7 +18,7 @@ fn wire_hex_is_lowercase_only_but_local_ids_allow_uppercase() {
         assert_eq!(hex::<1>(&[b'0', byte]).is_some(), valid);
     }
     assert_eq!(
-        crate::trace_id::hex_to_bytes_16(&"AB".repeat(16)),
+        crate::trace::id::hex_to_bytes_16(&"AB".repeat(16)),
         Some([0xab; 16])
     );
 }

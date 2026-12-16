@@ -10,11 +10,7 @@ pub mod constants;
 mod envelope;
 mod headers;
 pub mod metrics;
-mod metrics_export;
-mod otlp_common;
-pub(crate) mod otlp_log;
-pub(crate) mod otlp_metrics;
-pub(crate) mod otlp_trace;
+mod otlp;
 pub(crate) mod proto;
 mod resource;
 /// On-disk spool that keeps telemetry while the OTLP collector is unreachable.
@@ -22,22 +18,20 @@ mod resource;
 /// `rolly-tokio` uses this low-level storage API; applications normally configure
 /// it through [`ExporterLimits::disk`].
 pub mod spool;
-mod trace_context;
-mod trace_id;
+mod trace;
 pub(crate) mod use_metrics;
 
 pub use config::{
     Compression, ExporterLimits, InvalidOtlpEndpoint, LogLevel, OtlpEndpoint, TelemetryConfig,
 };
 pub use headers::{InvalidOtlpHeaders, OtlpHeaders};
+pub use metrics::export::{
+    collect_and_encode_metrics, collect_and_encode_registry, MetricsExportConfig,
+};
 pub use metrics::{
     counter, gauge, histogram, Counter, Gauge, Histogram, InstrumentOptions, MetricsRegistry,
 };
-pub use metrics_export::{
-    collect_and_encode_metrics, collect_and_encode_registry, MetricsExportConfig,
-};
-
-pub use trace_context::TraceContext;
+pub use trace::context::TraceContext;
 pub use use_metrics::{collect_use_metrics, UseMetricsState};
 
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -124,12 +118,12 @@ pub mod __private {
     pub use crate::ack::{parse as parse_ack, Ack, MAX_RESPONSE_BYTES};
     pub use crate::config::DEFAULT_MAX_ATTRIBUTE_VALUE_BYTES;
     pub use crate::envelope::{merge_requests, Envelope};
-    pub use crate::otlp_common::{AnyValue, KeyValue};
-    pub use crate::otlp_log::{LogData, SeverityNumber};
-    pub use crate::otlp_trace::{SpanData, SpanEvent, SpanKind, SpanStatus, StatusCode};
+    pub use crate::otlp::common::{AnyValue, KeyValue};
+    pub use crate::otlp::log::{LogData, SeverityNumber};
+    pub use crate::otlp::trace::{SpanData, SpanEvent, SpanKind, SpanStatus, StatusCode};
     pub use crate::resource::{identity, resource_attributes};
-    pub use crate::trace_context::{into_tracestate, local_context};
-    pub use crate::trace_id::{
+    pub use crate::trace::context::{into_tracestate, local_context};
+    pub use crate::trace::id::{
         hex_to_bytes_16, now_nanos, random_bytes, random_span_id, random_trace_id, should_sample,
     };
 }
@@ -153,18 +147,16 @@ pub mod bench {
     }
 
     pub fn should_sample(trace_id: [u8; 16], sampling_rate: f64) -> bool {
-        crate::trace_id::should_sample(trace_id, sampling_rate)
+        crate::trace::id::should_sample(trace_id, sampling_rate)
     }
-    pub use crate::otlp_common::{encode_key_value, encode_resource, AnyValue, KeyValue};
-    pub use crate::otlp_log::{encode_export_logs_request, LogData, SeverityNumber};
-    pub use crate::otlp_metrics::encode_export_metrics_request;
-    pub use crate::otlp_trace::{
+    pub use crate::otlp::common::{encode_key_value, encode_resource, AnyValue, KeyValue};
+    pub use crate::otlp::log::{encode_export_logs_request, LogData, SeverityNumber};
+    pub use crate::otlp::metrics::encode_export_metrics_request;
+    pub use crate::otlp::trace::{
         encode_export_trace_request, SpanData, SpanKind, SpanStatus, StatusCode,
     };
     pub use crate::proto::{encode_message_field, encode_message_field_in_place};
-    pub use crate::trace_id::{generate_span_id, generate_trace_id, hex_encode};
-
-    pub use crate::trace_id::hex_to_bytes_16;
+    pub use crate::trace::id::{generate_span_id, generate_trace_id, hex_encode, hex_to_bytes_16};
 
     // Thin wrappers for pub(crate) proto functions
     pub fn encode_varint_field(buf: &mut Vec<u8>, field: u32, val: u64) {
@@ -177,6 +169,3 @@ pub mod bench {
         crate::proto::encode_bytes_field(buf, field, data);
     }
 }
-
-#[cfg(test)]
-mod tests;

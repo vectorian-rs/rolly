@@ -1,5 +1,5 @@
 use super::*;
-use crate::otlp_common::AnyValue;
+use crate::otlp::common::AnyValue;
 use std::sync::Arc;
 
 #[test]

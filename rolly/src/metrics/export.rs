@@ -1,7 +1,10 @@
 //! Collect registry snapshots and encode them for OTLP export.
 
+use super::{global_registry, MetricsRegistry};
+use crate::constants;
+use crate::otlp::metrics::encode_export_metrics_request;
 use crate::resource::resource_attributes;
-use crate::{constants, metrics, otlp_metrics, trace_id, MetricsRegistry};
+use crate::trace::id::now_nanos;
 
 /// Configuration for metrics export encoding.
 ///
@@ -54,7 +57,7 @@ impl MetricsExportConfig {
 /// registry contains no recorded series. Values are cumulative from the
 /// registry's creation.
 pub fn collect_and_encode_metrics(config: &MetricsExportConfig) -> Option<Vec<u8>> {
-    collect_and_encode_registry(metrics::global_registry(), config)
+    collect_and_encode_registry(global_registry(), config)
 }
 
 /// Collect and OTLP-encode a full cumulative snapshot of an app-owned registry.
@@ -74,12 +77,12 @@ pub fn collect_and_encode_registry(
         &config.resource_attributes,
     );
 
-    Some(otlp_metrics::encode_export_metrics_request(
+    Some(encode_export_metrics_request(
         &resource_attrs,
         &config.scope_name,
         &config.scope_version,
         &snapshots,
         registry.start_time_unix_nano(),
-        trace_id::now_nanos(),
+        now_nanos(),
     ))
 }

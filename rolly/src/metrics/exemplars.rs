@@ -36,7 +36,7 @@ pub(super) fn capture_exemplar(enabled: bool, value: ExemplarValue) -> Option<Ex
     if trace_id == [0u8; 16] {
         return None;
     }
-    let time_unix_nano = crate::trace_id::now_nanos();
+    let time_unix_nano = crate::trace::id::now_nanos();
     Some(Exemplar {
         trace_id,
         span_id,

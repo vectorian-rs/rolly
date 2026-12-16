@@ -1,7 +1,7 @@
 //! Resource attributes shared by all three OTLP signals.
 
 use crate::constants::resource::DEPLOYMENT_ENVIRONMENT_NAME;
-use crate::otlp_common::{AnyValue, KeyValue};
+use crate::otlp::common::{AnyValue, KeyValue};
 
 const IDENTITY_KEYS: [&str; 3] = [
     "service.name",
