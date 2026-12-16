@@ -1,10 +1,12 @@
 //! Track trace context and translate the tracing span and event lifecycle into OTLP requests.
 
+mod fields;
+mod trace_context;
+
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
-mod fields;
-mod trace_context;
+
 use self::fields::FieldCollector;
 pub(crate) use trace_context::{context, MissingTraceContext, SpanContext};
 use trace_context::{SpanFields, Stateful};
@@ -369,16 +371,4 @@ where
 }
 
 #[cfg(test)]
-mod test_exemplars;
-#[cfg(test)]
-mod test_field_export;
-#[cfg(test)]
-mod test_logs;
-#[cfg(test)]
-mod test_sampling;
-#[cfg(test)]
-mod test_spans;
-#[cfg(test)]
-mod test_support;
-#[cfg(test)]
-mod test_trace_context;
+mod tests;

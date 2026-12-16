@@ -2,8 +2,8 @@ use opentelemetry_proto::tonic::collector::logs::v1::ExportLogsServiceRequest;
 use prost::Message;
 use tracing_subscriber::layer::SubscriberExt;
 
-use super::test_support::{mock_sink, test_config, MockMessage};
-use super::*;
+use super::support::{mock_sink, test_config, MockMessage};
+use crate::otlp::*;
 use rolly::__private::hex_to_bytes_16;
 
 #[test]

@@ -13,7 +13,7 @@ pub(crate) fn current_trace_context() -> Option<([u8; 16], [u8; 8])> {
 /// `Span::current()`, which would clone the dispatcher and take and release
 /// a reference to the span on every metric call.
 pub(crate) fn with_current<T>(
-    f: impl Fn(crate::otlp_layer::SpanContext, Option<&std::sync::Arc<str>>) -> T,
+    f: impl Fn(crate::otlp::SpanContext, Option<&std::sync::Arc<str>>) -> T,
 ) -> Option<T> {
     use tracing::Subscriber;
     use tracing_subscriber::registry::LookupSpan;
@@ -24,11 +24,11 @@ pub(crate) fn with_current<T>(
         let mut span = registry.span(current.id()?)?;
         loop {
             let extensions = span.extensions();
-            if let Some((cx, state)) = crate::otlp_layer::context(&extensions) {
+            if let Some((cx, state)) = crate::otlp::context(&extensions) {
                 return Some(f(*cx, state));
             }
             if extensions
-                .get::<crate::otlp_layer::MissingTraceContext>()
+                .get::<crate::otlp::MissingTraceContext>()
                 .is_some()
             {
                 return None;

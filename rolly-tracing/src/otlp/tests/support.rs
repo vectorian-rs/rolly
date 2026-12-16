@@ -1,5 +1,7 @@
 use std::sync::Arc;
 
+use crate::otlp::OtlpLayerConfig;
+
 // ─── Mock TelemetrySink backed by std::sync::mpsc ───
 
 #[derive(Debug)]
@@ -36,8 +38,8 @@ pub(super) fn mock_sink() -> (
 
 /// Layer config shared by the tests: all signals exported, every trace sampled.
 /// Override individual fields with struct-update syntax.
-pub(super) fn test_config(sink: Arc<dyn rolly::TelemetrySink>) -> super::OtlpLayerConfig<'static> {
-    super::OtlpLayerConfig {
+pub(super) fn test_config(sink: Arc<dyn rolly::TelemetrySink>) -> OtlpLayerConfig<'static> {
+    OtlpLayerConfig {
         sink,
         service_name: "test-svc",
         service_version: "0.0.1",
