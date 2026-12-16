@@ -1,6 +1,7 @@
-use super::test_support::test_config;
-use super::*;
+use super::support::test_config;
+use crate::exporter::*;
 use crate::test_http::{read_request, OK};
+use crate::ExporterLimits;
 
 #[tokio::test]
 async fn exporter_sends_to_correct_url_paths() {

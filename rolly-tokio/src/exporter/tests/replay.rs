@@ -1,8 +1,9 @@
 use rolly::spool::{Signal, SpoolConfig};
 use std::sync::atomic::Ordering;
 
-use super::test_support::in_child_process;
-use super::*;
+use super::support::in_child_process;
+use crate::exporter::*;
+use crate::ExporterLimits;
 
 fn spooling_exporter(base: &str, dir: &std::path::Path) -> (ExporterConfig, ExporterLimits) {
     (

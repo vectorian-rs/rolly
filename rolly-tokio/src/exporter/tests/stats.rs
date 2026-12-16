@@ -1,5 +1,6 @@
-use super::test_support::{child_stderr, test_config};
-use super::*;
+use super::support::{child_stderr, test_config};
+use crate::exporter::*;
+use crate::ExporterLimits;
 
 /// Without a disk spool too, the first export that finds an endpoint down
 /// and the first one it accepts afterwards each print one line.

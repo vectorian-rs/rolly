@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use super::ExporterConfig;
+use crate::ExporterConfig;
 
 pub(super) fn test_config(traces_url: Option<String>, logs_url: Option<String>) -> ExporterConfig {
     ExporterConfig {

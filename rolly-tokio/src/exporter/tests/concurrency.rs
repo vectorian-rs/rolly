@@ -1,5 +1,6 @@
-use super::*;
+use crate::exporter::*;
 use crate::test_http::{read_request, OK};
+use crate::ExporterLimits;
 
 #[tokio::test]
 async fn exporter_sends_concurrently_not_sequentially() {
