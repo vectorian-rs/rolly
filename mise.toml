@@ -35,6 +35,10 @@ run = "bun scripts/release.ts package"
 description = "Run five fresh consumers against the packaged archives"
 run = "bun scripts/release.ts verify"
 
+[tasks."release:qualify"]
+description = "Exercise local outage, replay, capacity and shutdown with Docker"
+run = "bun scripts/qualify.ts"
+
 [tasks."release:publish"]
 description = "Publish verified crates in order (requires ROLLY_PUBLISH)"
 run = "bun scripts/release.ts publish"

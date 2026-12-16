@@ -22,9 +22,12 @@ Run from a clean checkout with mise, Bun 1.3.10+, Rust and the workspace depende
 mise run release:check
 mise run release:package
 mise run release:verify
+mise run release:qualify  # requires a local Docker daemon (Linux or macOS)
 ```
 
-The tasks read the workspace version, write archives to `target/package/`, and record checksums and verification state under `target/release-evidence/<commit>/`. Save a copy of the evidence before cleaning `target`. Verification checks archive provenance and runs five offline consumers outside the workspace: core metrics, bound counter, composed W3C subscriber, transport-only Tokio and managed Tokio. Repeat all three tasks if the commit changes.
+The tasks read the workspace version, write archives to `target/package/`, and record checksums and verification state under `target/release-evidence/<commit>/`. Save a copy of the evidence before cleaning `target`. Verification checks archive provenance and runs five offline consumers outside the workspace: core metrics, bound counter, composed W3C subscriber, transport-only Tokio and managed Tokio. Repeat all four tasks if the commit changes.
+
+`release:qualify` runs focused Rust tests for retention, buffering, replay and shutdown. It starts a disposable Collector on random loopback ports, runs the CLI against both a healthy Collector and a local HTTP 503 stub, then starts fresh CLI processes to replay twice into the Collector. Each scenario must yield exactly three distinct jobs, six spans, three correlated logs and three completed jobs in the decoded metrics. See `target/qualification/<timestamp>-<id>/report.md` and the adjacent logs. Runs on modified checkouts are marked as such. This independent local check does not authorize publication or replace the staging gate below.
 
 Only after staging qualification and explicit release approval, review the printed `vVERSION@SHA` and use it for the two **separate, irreversible operations** below. These require `gh`, Git push access and crates.io credentials (`cargo login --registry crates-io` for publishing). Both require clean `main` matching the remote and successful GitHub push workflows.
 
