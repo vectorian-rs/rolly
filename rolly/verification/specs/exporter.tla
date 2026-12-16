@@ -18,6 +18,7 @@ BoundarySnapshotCosts == <<1, 2, 1>>
 BoundaryPayloadCosts == <<3, 1, 2, 1>>
 EvictionPayloadCosts == <<1, 2, 2>>
 NoSnapshots == <<>>
+NoPayloads == <<>>
 Signals == 1..SignalCount
 Payloads == 1..Len(PayloadCosts)
 Snapshots == 1..Len(SnapshotCosts)
@@ -295,6 +296,8 @@ SnapshotConservation ==
     /\ PendingIds \cap SnapFlight = {}
     /\ (PendingIds \cup SnapFlight) \cap snapRetired = {}
 NoSnapshotSpill == \A k \in Slots : jobs[k].kind = "snapshot" => jobs[k].phase # "append"
+(* A drain must not dispatch later arrivals, even if they finish before ack. *)
+WithinBarrier == Draining => \A p \in DataIds(jobs) : p < barrier
 DrainSafety ==
     /\ flushWitness = {} /\ shutdownWitness = {}
     /\ control = "stopped" => closed /\ Busy = {} /\ QueueIds(queues) = {} /\ pending = 0

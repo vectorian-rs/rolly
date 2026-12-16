@@ -128,7 +128,8 @@ StartReplay(s) ==
           /\ chunkSegment' = [chunkSegment EXCEPT ![s] = seg]
           /\ chunkStart' = [chunkStart EXCEPT ![s] = offsets[seg]]
           /\ active' = [active EXCEPT ![s] = IF @ = seg THEN 0 ELSE @]
-          /\ badRead' = (badRead \/ seg # OldestSignal(s)
+          (* Check the pre-state: live feedback can change wait during upload. *)
+          /\ badRead' = (badRead \/ wait[s] > 0 \/ seg # OldestSignal(s)
                 \/ chunk'[s] # Prefix(xs, n))
     /\ phase' = [phase EXCEPT ![s] = "upload"]
     /\ badDrain' = (badDrain \/ mode # "running")

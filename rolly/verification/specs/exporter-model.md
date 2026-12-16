@@ -6,7 +6,7 @@ Two bounded state machines cover the current protocol at complementary abstracti
 
 ## Source correspondence
 
-Paths below are relative to the workspace root. The source baseline for this update is `631c4e8`; the changes on top of it in this PR do not change these Rust protocols.
+Paths below are relative to the workspace root. Source correspondence reviewed against `6b8d363` (Rolly 1.0.0 implementation). These are models, not generated from the source.
 
 | Model action/state | Implementation | Modeled behavior |
 |--------------------|----------------|------------------|
@@ -57,13 +57,12 @@ These are intentional limits, not verification claims:
 Run from the workspace root:
 
 ```sh
-python3 rolly/verification/check_exporter_models.py \
-  --jar ~/bin/tla2tools.jar --negative-checks --log-dir /tmp/rolly-tlc-logs
+mise run tla:verify
 ```
 
 The [Exporter Models workflow](../../../.github/workflows/exporter-models.yml) runs this suite on exporter/spool/model changes, pins the jar by release and SHA-256, and preserves raw logs as an artifact. Its Java 21/Linux environment is separate from the local run recorded below; consult the workflow result for CI evidence.
 
-The runner executes every profile to completion, checks successful exit and TLC's completion marker, and uses temporary state directories. It does not silently substitute simulation or skip temporal checks. Java and Python 3 are the only runner dependencies; see the [verification guide](../README.md) for the jar download.
+The runner executes every profile to completion, checks successful exit and TLC's completion marker, and uses temporary state directories. It does not silently substitute simulation or skip temporal checks. See the [verification guide](../README.md) for the pinned jar, Bun and Java setup, registry profiles and evidence format.
 
 | Config | Bounds and focus | Distinct reachable states |
 |--------|------------------|---------------------------|
@@ -71,18 +70,20 @@ The runner executes every profile to completion, checks successful exit and TLC'
 | `exporter_buffer.cfg` | 3 signals, charges `1,2,1`, budget 4, no snapshots, two live slots, disk off; safety and flush/shutdown liveness | 173,734 |
 | `exporter_eviction.cfg` | 3 signals, charges `1,2,2` exceed budget 4, no snapshots, one live slot; largest-signal/FIFO eviction plus flush/shutdown liveness | 38,126 |
 | `exporter_boundary.cfg` | 1 signal, charges `3,1,2,1`, budget 4, snapshot sizes `1,2,1` with limit 1, one live slot; rejection/coalescing/closure plus liveness | 109,953 |
+| `exporter_snapshot.cfg` | 1 signal, no ordinary input, two valid snapshots and **two** available slots, disk on; single-upload guard and no snapshot spill | 1,144 |
 | `spool_replay.cfg` | 1 signal, 3 one-byte records, disk budget 5 with 1-byte headers, segments up to 2 records, merge limit 2, probe cap 2/wait cap 3, one restart, disk faults; safety | 334,576 |
 | `spool_replay_endpoints.cfg` | 2 signals, 2 records, independent probes, no restart/disk faults; safety and drain liveness without emptying disk | 38,134 |
 | `spool_replay_healthy.cfg` | 2 signals, 3 records, healthy outcomes only, no faults/restart/drain; safety and conditional eventual retirement | 527 |
 | `spool_replay_boundary.cfg` | 1 signal, body sizes `0,3,1`, disk budget 3, merge limit 0, one restart and faults; empty/oversized/single-record boundaries | 18,080 |
 
-Evidence for this model revision: TLC **2.19**, `tla2tools` **v1.7.4** (`5a47802`), Java 25.0.2, Darwin arm64, four workers, 2 GiB maximum heap per run. Jar SHA-256: `936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88`. Across eight positive profiles, **1,167,998 distinct states** were checked; all configured invariants and temporal properties passed. State counts describe these exact bounds, not production workload scale. TLC uses probabilistic state fingerprints; retain the raw logs when using a run as release evidence.
+Local reference: TLC 2.19 (tla2tools v1.7.4), Temurin 21, Darwin arm64, four workers. These nine exporter/replay profiles checked **1,169,142 distinct states** in total. The registry is separate. State counts describe these exact bounds, not production workload scale. TLC uses probabilistic state fingerprints; retain raw logs for release review.
 
-With `--negative-checks`, four deliberate mutations must fail their named invariant:
+### Negative controls
 
-1. Removing the half-budget take cap → `FlightBounded`.
-2. Acknowledging a drain before its jobs finish → `DrainSafety`.
-3. Consuming a refused merged replay → `NoPrematureConsume`.
-4. Holding back live traffic for replay-only `Failed` → `ReplayProtocol`.
+The Bun [case list](../model_cases.ts) requires each deliberate fault to trip a named invariant. Existing controls cover the half-budget take cap, premature acknowledgment, consuming a refused merged replay and suppressing live traffic on replay-only failure. The following controls check scheduling separately from the transition guards:
 
-Six additional counterexample witnesses must reach actual memory eviction (not oversized/closed rejection), overlapping pending/uploading snapshots, merge splitting, retention while replay holds a copy, a partially consumed retained segment, and duplicate delivery after recovery. These checks passed alongside the positive profiles. They guard against vacuous coverage and broken invariants; they are not claims of extra production guarantees.
+- Remove the ordinary dispatch barrier: `WithinBarrier` checks active data throughout a drain, not just at acknowledgment. A later arrival can otherwise be dispatched and finish before acknowledgment.
+- Remove snapshot exclusion: `SnapshotBounded` must fail with two available job slots. One slot would enforce the property by construction. Allowing a failed snapshot to spill must separately violate `NoSnapshotSpill`.
+- Ignore a pending wait: `ReplayProtocol` checks the wait **at replay start**. A concurrent live failure can install a wait during an otherwise legitimate upload, so checking every in-flight state would be too strong. This does not verify HTTP-date parsing, clock arithmetic or how the delay was calculated.
+
+Witnesses require actual eviction, overlapping pending/uploading snapshots, a failed snapshot, a post-barrier arrival, a waiting backlog, splitting, retention while replay holds a copy, a partially consumed retained segment and duplicate delivery after recovery. They test reachability, not delivery guarantees.
