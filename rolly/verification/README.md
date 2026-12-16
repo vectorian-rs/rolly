@@ -2,7 +2,7 @@
 
 Formal verification, fuzz testing, and property-based testing for rolly.
 
-Run the commands below from `rolly/` unless a section changes directory. These artifacts cover bounded properties, not all behavior of the current implementation. The exporter models cover the current byte-budgeted buffer/control and spool/replay protocols, with explicit abstraction boundaries. A path-filtered Exporter Models workflow runs the current exporter TLC profiles. Fuzzing, Kani, and registry-model checking remain separate activities; do not infer that every change has been checked by all tools.
+Run the commands below from `rolly/` unless a section changes directory. These artifacts cover bounded properties, not all behavior of the current implementation. The exporter models cover the current byte-budgeted buffer/control and spool/replay protocols, with explicit abstraction boundaries. A path-filtered Exporter Models workflow checks all three TLA+ modules. Fuzzing and Kani remain separate activities; do not infer that every change has been checked by all tools.
 
 ## Overview
 
@@ -23,7 +23,7 @@ Bounded models of the current exporter protocols and the metrics registry. These
 |------|-------------------------------|------------|
 | `specs/exporter.tla` | `rolly-tokio/src/buffer.rs`, `src/exporter/shared.rs`, `src/exporter/worker.rs` | Charged-byte budget including reservations, half-budget flight cap, largest-signal/FIFO eviction, batching, separate snapshot slot, flush barrier and graceful shutdown |
 | `specs/spool_replay.tla` | `rolly/src/spool.rs`, `rolly-tokio/src/spooler.rs`, `src/exporter/worker/replay.rs`, `src/delivery.rs` | Segment retention, oldest-first per-signal reads, merge/split/consume rules, independent probes and hold-back, disk disable, restart/duplicate replay |
-| `specs/metrics_registry.tla` | `rolly/src/metrics/registry.rs`, `src/metrics/instruments.rs` | RwLock/mutex hierarchy, concurrent read/write/collect |
+| `specs/metrics_registry.tla` | `rolly/src/metrics/registry.rs`, `src/metrics/instruments.rs` | Registration races, cached writes, cardinality, warning safety, cumulative collection and exemplar consumption |
 
 The exporter model replaces the old bounded MPSC data-channel model. Memory/control and spool/replay are checked separately, not as a proved composition. See [source mapping, assumptions, and limitations](specs/exporter-model.md) before interpreting a successful check.
 
@@ -32,66 +32,64 @@ The exporter model replaces the old bounded MPSC data-channel model. Memory/cont
 - **ByteBounded / FlightBounded:** queued charged bytes plus live reservations stay within the memory budget; reservations use at most half.
 - **DataConservation:** each ordinary payload is queued, reserved, taken, failed, dropped, or handed to disk, without overlapping dispositions. `Taken` is the code's verdict, not a delivered-item count.
 - **SnapshotBounded / SnapshotConservation / NoSnapshotSpill:** at most one bounded snapshot is pending and one uploading; superseded snapshots retire intentionally and never enter the spool.
-- **DrainSafety:** the flush acknowledgment has no pre-barrier queue remaining; graceful shutdown closes ingress and waits for jobs. Disk backlog need not be empty.
+- **WithinBarrier / DrainSafety:** no active ordinary payload during a drain is at or beyond the captured barrier; the flush acknowledgment has no pre-barrier queue remaining; graceful shutdown closes ingress and waits for jobs. Disk backlog need not be empty.
 - **FlushCompletes / ShutdownTerminates:** checked for finite modeled inputs with weakly fair scheduling and eventual completion/deadline of each job, including failed I/O.
 
 #### spool_replay.tla
 
 - **DiskBounded / RecordConservation:** segment byte budget includes consumed prefixes until deletion; each input batch has a current disposition. Replay copies may overlap retained or evicted records.
 - **NoPrematureConsume:** only `Taken`, or a single-record `Refused`, authorizes consume; a merged refused/unanswered request splits rather than discards.
-- **ReplayProtocol / ReplayBounded:** FIFO segment reads, one replay per signal, merge-limit halving, and replay-only backoff for `Failed` without holding back live sends.
+- **ReplayProtocol / ReplayBounded:** FIFO segment reads, no replay start with an outstanding logical wait, one replay per signal, merge-limit halving, and replay-only backoff for `Failed` without holding back live sends.
 - **DrainCompletes:** existing replay jobs finish without starting new replay during a drain; checked with no concurrent restart.
 - **HealthyReplayProgress:** conditional eventual retirement with fair jobs, no disk errors/restarts/drain, and only `Taken` outcomes. No unconditional delivery liveness is claimed.
 - **NoDuplicateDelivery is deliberately not an invariant.** Negative/witness checks require a counterexample: recovery can replay acknowledged data, including partially consumed segments whose in-memory offsets reset on restart.
 
 #### metrics_registry.tla
 
-- **RwLockInvariant:** write-lock excludes all readers; readers coexist.
-- **LockOrdering:** instrument mutexes only held while registry read-lock is held.
-- **CollectorCompletes / WritersComplete:** collect and writers eventually finish under the model's fairness assumptions.
+Two writers race to get the same ordinary counter by name, then record through cached handles. A read miss can race another miss before the write-locked entry recheck. Recording takes only the series mutex; collection holds the registry read lock while obtaining that mutex. The warning step represents the once-only overflow diagnostic **after** releasing the series lock.
 
-### Prerequisites and repeatable exporter checks
+- **RegistrationUnique / SeriesExclusive:** returned handles agree with the winning entry. Each process's control state agrees with mutex ownership, including a collector blocked behind a writer.
+- **CardinalityBounded / AdmissionCorrect / WarningSafety:** existing series remain writable at capacity; new series beyond the limit are rejected. Compare stored counts with accepted unit increments and check that warning attempts do not own the mutex or emit twice.
+- **SnapshotCorrect:** each per-key cumulative snapshot matches accepted increments at copy time, does not decrease, and returns the latest fresh exemplar only once. Every modeled update supplies a fresh exemplar; this does not cover updates without exemplars.
+- **AllComplete:** finite writers and scans finish under weak fairness. Only successful termination has an explicit self-loop. TLC deadlock checking stays enabled.
 
-Use Java, Python 3, and `tla2tools.jar` (validated with TLC 2.19, release `v1.7.4`). Download once; no network access is needed during checking:
+The standard registry profile uses two writers × two operations, two keys, a one-series limit and two scans. The extended profile increases to three operations per writer and admits both keys. These bounds do not check arbitrary numbers of readers, multiple metric kinds, global snapshot atomicity, overflow arithmetic, striped storage, actual stderr behavior or OS scheduling.
+
+### Running TLC
+
+All three modules are handwritten TLA+, not PlusCal. Run **from the workspace root** with mise (Bun 1.3.10, Temurin 21) and the pinned TLC 2.19 jar. Download once, or set `TLA2TOOLS_JAR` to an existing copy. The Bun runner verifies the SHA-256 before launching Java.
 
 ```bash
 mkdir -p ~/bin
 curl -fL -o ~/bin/tla2tools.jar \
   https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar
 
-# From rolly/; all eight profiles, mutations, and reachable-behavior checks:
-python3 verification/check_exporter_models.py \
-  --jar ~/bin/tla2tools.jar --negative-checks --log-dir /tmp/rolly-tlc-logs
-
-# Optional focused rerun:
-python3 verification/check_exporter_models.py \
-  --jar ~/bin/tla2tools.jar --case exporter --case spool_replay
+mise run tla:verify                    # 10 positive profiles + mutations + witnesses
+mise run tla:check                     # positive profiles only
+mise run tla:check -- exporter_snapshot # single profile, no .cfg suffix
+mise run tla:mutations                 # named invariant failures required
+mise run tla:witnesses                 # reachability via negated invariants
+mise run tla:extended                  # additional registry bounds
+mise run tla:report                    # latest default verify report for HEAD
 ```
 
-The runner uses temporary directories for TLC state, fails on unexpected results, and retains logs when requested. Its negative checks must detect deliberately removed flight caps, early drain acknowledgment, premature merged consume, and live hold-back after a replay-only failure. Witness checks must reach memory eviction, overlapping pending/uploading snapshots, splitting, eviction while replay is in flight, partial consumption, and duplicate delivery. An expected counterexample is a successful *test of the model*, not a passing safety invariant.
+Without mise, use `bun rolly/verification/check_models.ts verify --jar ~/bin/tla2tools.jar --workers 2` with Java on PATH. The runner isolates TLC state and mutations in temporary directories. It requires successful exit and TLC completion for positives, or invariant-violation exit 12 **and the named invariant** for negatives. Only negatives omit temporal properties. A witness counterexample shows reachability, not a bug. See the [case definitions](model_cases.ts) and [exporter profile matrix](specs/exporter-model.md#checked-profiles).
 
-For direct TLC invocation:
+Evidence goes to `target/verification/<HEAD>/<timestamp>-<mode>/` or an explicit `--log-dir DIR`. Preserve the logs, `report.md` and `summary.json` together. The summary records the revision, dirty flag, tool versions, jar hash, applied configuration, model hash, outcome, duration and state counts. Use a clean checkout for revision-specific release evidence; do not aggregate partial negative searches into positive state totals.
 
-```bash
-cd verification/specs
-java -cp ~/bin/tla2tools.jar tlc2.TLC exporter.tla -config exporter.cfg -workers auto
-java -cp ~/bin/tla2tools.jar tlc2.TLC spool_replay.tla -config spool_replay.cfg -workers auto
-java -cp ~/bin/tla2tools.jar tlc2.TLC metrics_registry.tla -config metrics_registry.cfg -workers auto
-```
+### Coverage matrix
 
-The VS Code "TLA+ Nightly" extension can also run TLC. The Rust `tla-checker` is an alternative for the registry model; the new exporter profiles and temporal properties have been validated with TLC, not that alternative engine.
+| Contract | Checked property | Mutation or witness | Related Rust test (not run by TLC) |
+|---|---|---|---|
+| Drain only earlier ordinary payloads | WithinBarrier | flush-barrier, post-barrier | a_barrier_limits_a_drain_to_earlier_payloads |
+| One uploading snapshot even with two slots | SnapshotBounded | snapshot-parallel, snapshot-overlap | a_panicking_snapshot_upload_releases_the_slot (release path) |
+| Failed snapshots bypass disk | NoSnapshotSpill | snapshot-spill, snapshot-outage | rejected_batches_and_snapshots_are_never_spooled |
+| Replay cannot start during the modeled wait | ReplayProtocol | early-replay, waiting-backlog | replay_honors_long_retry_after_without_overflowing (deadline calculation) |
+| Racing registration and collection | RegistrationUnique, SeriesExclusive | registration-race, bypass-mutex, collector-contention | separate implementation stress coverage needed |
+| Admission and once-only warning | CardinalityBounded, AdmissionCorrect, WarningSafety | over-admit, drop-existing, lost-update, repeat-warning | concurrent_overflow_preserves_existing_series |
+| Per-series cumulative counts and fresh exemplars | SnapshotCorrect | repeat-exemplar, exemplar-consumed | exemplar_resets_on_collect |
 
-### Translation and model sizes
-
-`exporter.tla` and `spool_replay.tla` are hand-written TLA+; do **not** run the PlusCal translator on them. Only the registry file retains a PlusCal algorithm:
-
-```bash
-java -cp ~/bin/tla2tools.jar pcal.trans metrics_registry.tla
-```
-
-The eight exporter/replay configurations cover small, explicit bounds: 1–3 signals, 3–4 ordinary payloads or 2–3 spool records, up to 3 snapshots, 1–2 ordinary job slots, and 0–1 restarts. Costs are scaled byte units, not production capacities. Boundary profiles exercise oversized/empty bodies and a zero replay merge limit. See [the profile matrix](specs/exporter-model.md#checked-profiles) for exact scope. The registry configuration remains two writers and two instruments.
-
-The dedicated [Exporter Models workflow](../../.github/workflows/exporter-models.yml) runs all eight profiles and negative checks for changes to exporter source, spool source, or verification artifacts. It pins the TLC jar by release and SHA-256 and uploads logs, including expected counterexamples. Ordinary Rust workspace CI does not run Kani, fuzzing, or the registry model. Keep source correspondence and model configurations current when changing these protocols, and retain implementation tests for details abstracted away.
+The [Exporter Models workflow](../../.github/workflows/exporter-models.yml) runs the standard suite on changes to metrics, Tokio, spool or verification paths and preserves evidence even on failure. Scheduled and manual runs also exercise the extended bounds. For release review run both `tla:verify` and `tla:extended` on the release revision. This is separate from publication, Kani, fuzzing and Rust CI.
 
 ## Fuzz Testing
 

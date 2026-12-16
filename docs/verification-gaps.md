@@ -1,6 +1,6 @@
 # Verification gaps and optional release checks
 
-Follow-up to [readiness #65](https://github.com/vectorian-rs/rolly/issues/65). Passing ordinary workspace CI is not evidence that the benchmark, optional Vector test, or all formal tools have run. Check the dedicated Exporter Models workflow separately for the current TLC profiles; Kani, fuzzing, and registry-model checking remain separate activities. These checks do not replace the remaining release checklist.
+Follow-up to [readiness #65](https://github.com/vectorian-rs/rolly/issues/65). Passing ordinary workspace CI is not evidence that the benchmark, optional Vector test, or all formal tools have run. Check the dedicated Exporter Models workflow separately for the current TLC profiles; the registry model runs there too. Kani and fuzzing remain separate activities. These checks do not replace the remaining release checklist.
 
 ## Unsorted-attribute allocation regression check
 
@@ -92,4 +92,4 @@ Record the source commit, toolchain, image digest (the Compose tag floats), test
 
 The historical channel model has been replaced. [`exporter.tla`](../rolly/verification/specs/exporter.tla) now models charged-byte buffering, largest-signal/FIFO eviction, reservations, the separate snapshot slot, and flush/shutdown barriers. [`spool_replay.tla`](../rolly/verification/specs/spool_replay.tla) models segment retention, per-signal replay, merge splitting, verdict-specific consume/backoff, disk disable, and restart recovery—including duplicate delivery.
 
-The two models are checked separately, not as a proved composition or Rust refinement. Eight finite profiles check their safety and conditional liveness properties; mutation and reachable-behavior checks test the checks themselves. They do not prove filesystem safety, exact drop counters, end-to-end delivery, or an overall shutdown deadline. Keep implementation tests and release checks for those paths. See the [source mapping and limitations](../rolly/verification/specs/exporter-model.md) and [repeatable verification commands](../rolly/verification/README.md).
+The two models are checked separately, not as a proved composition or Rust refinement. Nine finite exporter and replay profiles check their safety and conditional liveness properties; mutation and reachable-behavior checks test the checks themselves. They do not prove filesystem safety, exact drop counters, end-to-end delivery, or an overall shutdown deadline. Keep implementation tests and release checks for those paths. See the [source mapping and limitations](../rolly/verification/specs/exporter-model.md) and [repeatable verification commands](../rolly/verification/README.md).
