@@ -1,6 +1,6 @@
-# Distributed tracing is required for 1.0
+# Distributed tracing acceptance criteria for 1.0
 
-**Release gate:** do not cut #68 until all five requirements below are implemented and verified on the integrated candidate. This changes the earlier decision to defer propagation. A common trace ID is not proof of a connected trace.
+These are the original design and verification requirements. Rolly 1.0 ships W3C propagation; see [Tracing across services](../README.md#tracing-across-services) for the public API. A common trace ID is not proof of a connected trace.
 
 ## Acceptance criteria
 
@@ -12,7 +12,7 @@
 | Distributed sampling context | Inherit the accepted remote sampled bit through local children and subsequent hops. Unsampled spans still forward context and correlate logs but produce no spans or exemplars. Local roots keep the configured sampler. |
 | Connected distributed trace tree | Decode OTLP from independently instrumented services. Verify trace ID, span IDs, parent IDs, remote-parent flags and state, including retries. Check an actual HTTP boundary; grouping by ID or a screenshot alone is insufficient. |
 
-## Implementation order
+## Original implementation plan
 
 1. **Core:** runtime-independent validated context and carrier-neutral extraction/injection. No SDK, tracing or HTTP dependency. Test W3C vectors, malformed inputs, state limits and round trips.
 2. **Tracing:** accept a parent only for a new request root, before sampling. Propagate via span extensions, not a thread guard held across an await. Expose active context through the tracing crate and default Tokio facade. Preserve local inheritance, explicit root IDs, filters, logs and exemplar rules.

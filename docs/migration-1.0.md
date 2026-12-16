@@ -1,6 +1,6 @@
 # Migrate Rolly 0.16 to 1.0
 
-Upgrade `rolly`, `rolly-tracing` and `rolly-tokio` together. The core is runtime independent and does not depend on `tracing`; use the Tokio crate for built-in OTLP/HTTP Protobuf transport. The old `rolly-monoio` 0.16 release remains on crates.io and is not part of 1.0.
+Upgrade the Rolly crates you use together to [1.0.0](https://github.com/vectorian-rs/rolly/releases/tag/v1.0.0) or a compatible 1.x version. Rust 1.99.1 or newer is required. See the [Tokio quick start](../README.md#quick-start-tokio) or [runtime-independent examples](../README.md#cli--no-runtime). The core is runtime independent and does not depend on `tracing`; use the Tokio crate for built-in OTLP/HTTP Protobuf transport. The old `rolly-monoio` 0.16 release remains on crates.io and is not part of 1.0.
 
 ## Application settings
 

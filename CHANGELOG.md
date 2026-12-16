@@ -5,7 +5,9 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [1.0.0] - 2026-12-15
+## [1.0.0] - 2026-12-16
+
+[Release notes](https://github.com/vectorian-rs/rolly/releases/tag/v1.0.0) · [Migration from 0.16](docs/migration-1.0.md)
 
 ### Added
 - `TelemetrySink::send_metrics_snapshot` defaults to `send_metrics` for existing sinks. `TokioExporter` coalesces these snapshots without spooling them, including those from `spawn_metrics_loop`. Use one snapshot stream per exporter.

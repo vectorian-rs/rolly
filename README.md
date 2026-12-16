@@ -1,6 +1,8 @@
-# rolly
+# Rolly
 
-Lightweight Rust observability. Hand-rolled OTLP protobuf over HTTP, with spans and events captured from [tracing](https://docs.rs/tracing).
+Rolly sends metrics, traces and logs to an OpenTelemetry Collector over OTLP/HTTP Protobuf. Record metrics without an async runtime, capture spans and events with [`tracing`](https://docs.rs/tracing), or use Tokio to batch and deliver all three signals.
+
+[1.0.0 release notes](https://github.com/vectorian-rs/rolly/releases/tag/v1.0.0) · [Quick start](#quick-start-tokio) · [Documentation](https://github.com/vectorian-rs/rolly/blob/main/docs/README.md) · [Migration from 0.16](https://github.com/vectorian-rs/rolly/blob/main/docs/migration-1.0.md)
 
 ## When to choose Rolly
 
@@ -26,7 +28,7 @@ All three share a workspace version and require **Rust 1.99.1 or newer**. For a 
 
 `rolly-tokio` re-exports application-facing core types and instruments. Its default `tracing` feature also re-exports `build_layer` and `LayerConfig`, so most Tokio applications only need `rolly-tokio` from this workspace. Use `rolly::spool` for the low-level spool API; `rolly_tokio::spool` only exposes `SpoolConfig`. Not all core modules are re-exported.
 
-Upgrading? See the [0.16 → 1.0 migration guide](https://github.com/vectorian-rs/rolly/blob/main/docs/migration-1.0.md).
+**API stability:** The public APIs of all three crates follow SemVer. The exceptions are `_bench`, `rolly::__private` and APIs exclusive to the default-off `experimental-striped-counter` feature. Ordinary counters remain stable with that feature enabled.
 
 Try the [runnable CLI and Tokio applications](https://github.com/vectorian-rs/rolly/blob/main/examples/README.md) to verify traces, logs, and metrics against Honeycomb or a local Collector.
 
@@ -38,7 +40,7 @@ Start a local OpenTelemetry Collector with Docker. Run this from a directory Doc
 cargo new rolly-quickstart
 cd rolly-quickstart
 mkdir -p collector-output
-curl -fsSLo collector.yaml https://raw.githubusercontent.com/vectorian-rs/rolly/c2faefc8d82ca15b0b569daadf259927847ea954/rolly-tokio/tests/fixtures/otel-config.yaml
+curl -fsSLo collector.yaml https://raw.githubusercontent.com/vectorian-rs/rolly/v1.0.0/rolly-tokio/tests/fixtures/otel-config.yaml
 docker run -d --name rolly-quickstart-collector --user "$(id -u):$(id -g)" \
   -p 127.0.0.1:14318:4318 -p 127.0.0.1:13133:13133 \
   --mount "type=bind,src=$PWD/collector.yaml,dst=/etc/otelcol-contrib/config.yaml,readonly" \
@@ -264,7 +266,21 @@ guard.shutdown().await;
 
 ## CLI / No Runtime
 
-Add `rolly` and `rolly-tracing`; no async runtime is needed.
+For metrics alone, run `cargo add rolly@1`. This program encodes a snapshot without an HTTP client or async runtime. Your application decides when and where to send it.
+
+```rust
+use rolly::{collect_and_encode_registry, MetricsExportConfig, MetricsRegistry};
+
+fn main() {
+    let registry = MetricsRegistry::new();
+    registry.counter("jobs_completed", "Jobs completed").add(1, &[]);
+    let config = MetricsExportConfig::new("worker");
+    let payload = collect_and_encode_registry(&registry, &config).unwrap();
+    println!("{} bytes of OTLP metrics", payload.len());
+}
+```
+
+For local stderr logging without export, run `cargo add rolly@1 rolly-tracing@1 tracing-subscriber@0.3` and install the layer in your application:
 
 ```rust
 use rolly::NullSink;
@@ -612,6 +628,8 @@ Choose by signal support, propagation needs and workload. Rolly sends OTLP/HTTP 
 The [recording comparison](https://github.com/vectorian-rs/rolly/blob/main/docs/benchmark-methodology.md) measures warmed instruments, not HTTP delivery. Rolly can be competitive for a few labels and slower at higher label counts; neither that benchmark nor the loopback exporter benchmark establishes an end-to-end advantage over the SDK.
 
 ## Verification
+
+The [release checks](https://github.com/vectorian-rs/rolly/blob/main/docs/verification-gaps.md#release-packages) include fresh consumers and local outage/replay tests. Before deployment, test recovery, resource use and process exit on your own volume with your termination grace period.
 
 - Kani harnesses for bounded encoder, ID and metric properties ([scope and toolchain requirements](https://github.com/vectorian-rs/rolly/blob/main/rolly/verification/README.md))
 - 3 TLA+ specifications (byte-budgeted exporter/control, spool/replay, metrics registry concurrency); [bounded scopes and repeatable checks](https://github.com/vectorian-rs/rolly/blob/main/rolly/verification/README.md)

@@ -1,12 +1,12 @@
 # rolly — 1.0 scope and release requirements
 
-**Status:** Active direction; supersedes the release scope in the [v2 PRD](prd-rolly-v2.md).
+**Status:** Requirements for [1.0.0](https://github.com/vectorian-rs/rolly/releases/tag/v1.0.0), published December 16, 2026. This document supersedes the [v2 PRD](prd-rolly-v2.md). See the [documentation index](../README.md) for current guidance.
 **Workspace version:** [1.0.0](../../CHANGELOG.md).
 **License:** MIT.
 
 ## Supported scope
 
-rolly is lightweight Rust observability built on `tracing`, with hand-written OTLP protobuf over HTTP. The workspace ships three crates at a shared version:
+Rolly provides runtime-independent metrics, optional `tracing` integration and OTLP/HTTP Protobuf delivery. The workspace ships three crates at a shared version:
 
 | Crate | Responsibility |
 |-------|----------------|
@@ -72,7 +72,9 @@ Verification combines wire-compatibility and acknowledgment-parser tests, proper
 
 CI checks the workspace, formatting, Clippy, tests, wire compatibility, a collector round trip, Windows spool behavior, and dependency policy. Fuzzing and formal-model tooling are separate verification activities, not all continuously run by workspace CI. The Rust baseline is **1.99.1** for the workspace minimum, development toolchain, and CI. The companion [toolchain update (#58)](https://github.com/vectorian-rs/rolly/pull/58) pins that version; do not lower the baseline to the earlier 1.89 spool requirement.
 
-## Release requirements
+## Original release requirements
+
+The following list records the plan, not a pending publication. The three crates were published and tagged; deployment-specific staging verification is still outstanding.
 
 [#65](https://github.com/vectorian-rs/rolly/issues/65) tracks release verification; [#1](https://github.com/vectorian-rs/rolly/issues/1) tracks broader readiness.
 

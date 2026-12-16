@@ -16,6 +16,8 @@ The integrated release candidate instead records **zero allocations and zero byt
 
 ## Release packages
 
+[1.0.0](https://github.com/vectorian-rs/rolly/releases/tag/v1.0.0) was published from [`54897ed`](https://github.com/vectorian-rs/rolly/commit/54897edc01ac20b8fa7dff0df997097e06046006). All three downloaded archives matched the verified checksums, and five consumers passed against crates.io. The instructions below are for reproducing checks or preparing a future release, not republishing 1.0.0.
+
 Run from a clean checkout with mise, Bun 1.3.10+, Rust and the workspace dependencies cached. These tasks do not publish or tag:
 
 ```sh
@@ -51,6 +53,8 @@ shasum -a 256 target/package/rolly*-[0-9]*.crate
 Record the commit, toolchain and hashes. Extract those exact archives into a clean directory outside the workspace. In fresh consumer manifests use the extracted directories as path dependencies and patch crates.io's `rolly` and `rolly-tracing` to those same paths. Verify the resolved versions and sources with `cargo tree`. Run a core metrics encode, a composed subscriber, Tokio setup/shutdown, and a transport-only consumer without the default tracing feature. Repeat if archive contents change. This tests the packages, not publication or registry availability.
 
 ## Staging outage and rolling restart — open release gate (#65)
+
+This deployment check remains outstanding for 1.0.0. Publication and local qualification do not establish production durability.
 
 Run on the actual staging volume using the candidate artifact, production-like limits and the deployment's termination grace period. Agree the traffic mix, outage duration, latency/RSS budgets and acceptable loss with the service owner before starting. Record the commit/image, storage class and mount, replica count, traffic rate, disk/queue limits and grace period. Use a unique request marker and spool directory per replica; never share a live spool between writers.
 
