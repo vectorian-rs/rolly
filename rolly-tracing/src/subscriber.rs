@@ -5,7 +5,7 @@ use std::sync::Arc;
 use tracing_subscriber::filter::{filter_fn, LevelFilter, Targets};
 use tracing_subscriber::Layer;
 
-use crate::otlp_layer::{OtlpLayer, OtlpLayerConfig};
+use crate::otlp::{OtlpLayer, OtlpLayerConfig};
 use rolly::TelemetrySink;
 
 use crate::LayerConfig;

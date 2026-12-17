@@ -12,7 +12,7 @@
 
 mod config;
 mod exemplars;
-pub(crate) mod otlp_layer;
+mod otlp;
 mod propagation;
 mod stderr;
 mod subscriber;
@@ -27,5 +27,5 @@ pub use subscriber::build_layer;
 #[cfg(feature = "_bench")]
 #[doc(hidden)]
 pub mod bench {
-    pub use crate::otlp_layer::{OtlpLayer, OtlpLayerConfig};
+    pub use crate::otlp::{OtlpLayer, OtlpLayerConfig};
 }

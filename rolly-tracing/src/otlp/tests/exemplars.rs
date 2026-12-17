@@ -3,7 +3,7 @@
 use rolly::bench::{Exemplar, MetricSnapshot};
 use rolly::MetricsRegistry;
 
-use super::{OtlpLayer, OtlpLayerConfig};
+use crate::otlp::{OtlpLayer, OtlpLayerConfig};
 
 // --- Exemplars follow the span's sampling decision ---
 
