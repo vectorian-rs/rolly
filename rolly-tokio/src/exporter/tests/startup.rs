@@ -1,5 +1,6 @@
-use super::test_support::test_config;
-use super::*;
+use super::support::test_config;
+use crate::exporter::*;
+use crate::ExporterLimits;
 
 #[test]
 fn exporter_debug_omits_urls_and_header_values() {

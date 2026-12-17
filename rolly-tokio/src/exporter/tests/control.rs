@@ -1,5 +1,6 @@
-use super::test_support::test_config;
-use super::*;
+use super::support::test_config;
+use crate::exporter::*;
+use crate::ExporterLimits;
 
 #[tokio::test]
 async fn exporter_queues_and_flushes_without_panic() {

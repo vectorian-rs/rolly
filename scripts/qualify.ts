@@ -122,7 +122,7 @@ try {
   const dirty = Boolean(await $`git status --porcelain`.text());
   lines.push(`Revision: ${sha}${dirty ? " (modified checkout)" : ""}`, "");
   await tests("rolly", ["--lib"], ["byte_cap_evicts_oldest_segments", "reopen_recovers_active_segment"]);
-  await tests("rolly-tokio", ["--lib"], ["test_buffering::", "test_replay::", "stats_follow_an_outage_and_its_recovery"]);
+  await tests("rolly-tokio", ["--lib"], ["exporter::tests::buffering::", "exporter::tests::replay::", "stats_follow_an_outage_and_its_recovery"]);
   await tests("rolly-tokio", ["--test", "shutdown_flush"], []);
   await $`cargo build --locked --target-dir target -p rolly-example-cli`;
   await roundtrip();

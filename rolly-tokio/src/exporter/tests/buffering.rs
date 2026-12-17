@@ -1,5 +1,7 @@
-use super::test_support::{in_child_process, test_config};
-use super::*;
+use super::support::{in_child_process, test_config};
+use crate::buffer::PAYLOAD_OVERHEAD;
+use crate::exporter::*;
+use crate::ExporterLimits;
 
 /// Pause the production worker by doing all sends on a current-thread runtime
 /// without yielding. The byte budget, not an mpsc slot count, limits admission.

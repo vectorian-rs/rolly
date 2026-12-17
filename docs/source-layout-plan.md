@@ -4,7 +4,9 @@
 - `rolly-tracing/src/subscriber.rs` composes layers. `otlp.rs` tracks spans and events; `otlp/fields.rs` translates their fields, and `otlp/trace_context.rs` resolves IDs and sampling. The layer suites live in `otlp/tests/`. `stderr.rs` owns JSON span field updates.
 - `rolly-tokio/src/init.rs` installs the subscriber, `guard.rs` coordinates shutdown, and `metrics_export.rs` schedules collection. `exporter.rs` defines the handle, configuration and startup errors. See `exporter/shared.rs` for admission state, `exporter/worker.rs` for scheduling and drain barriers, `exporter/worker/replay.rs` for replay policy, and `delivery.rs` for HTTP outcomes.
 
-Production admission guarantees live in `rolly-tokio/src/exporter/test_buffering.rs`; latency and fairness measurements live in `rolly-tokio/benches/producer_admission.rs`. External collector configs live in `rolly-tokio/tests/fixtures/`.
+`rolly-tokio/src/exporter/startup.rs` validates configuration, checks endpoints and starts the worker. `exporter/tests.rs` groups private suites under `exporter/tests/`, including admission checks in `exporter/tests/buffering.rs`. Run them with `cargo test -p rolly-tokio --lib -- exporter::tests::`.
+
+Tokio latency and fairness measurements live in `rolly-tokio/benches/producer_admission.rs`. External collector configs live in `rolly-tokio/tests/fixtures/`.
 
 ## Core encoding and tests
 
