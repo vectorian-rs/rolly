@@ -6,6 +6,8 @@
 
 Production admission guarantees live in `rolly-tokio/src/exporter/test_buffering.rs`; latency and fairness measurements live in `rolly-tokio/benches/producer_admission.rs`. External collector configs live in `rolly-tokio/tests/fixtures/`.
 
+`rolly-tokio/src/delivery.rs` coordinates attempts under one upload deadline. `delivery/http.rs` builds requests, compresses payloads and reads acknowledgments. `delivery/outcome.rs` classifies results and documents the live versus replay decisions; `delivery/retry.rs` handles backoff and `Retry-After`.
+
 ## Core encoding and tests
 
 - `rolly/src/otlp_common.rs` owns OTLP attribute values, resource encoding and instrumentation scope encoding. `otlp_trace.rs`, `otlp_log.rs` and `otlp_metrics.rs` encode their respective signals; `envelope.rs` wraps and merges requests.
