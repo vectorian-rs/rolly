@@ -3,9 +3,9 @@ use opentelemetry_proto::tonic::collector::trace::v1::ExportTraceServiceRequest;
 use prost::Message;
 
 use super::*;
-use crate::otlp_common::AnyValue;
-use crate::otlp_log::SeverityNumber;
-use crate::otlp_trace::SpanKind;
+use crate::otlp::common::AnyValue;
+use crate::otlp::log::SeverityNumber;
+use crate::otlp::trace::SpanKind;
 
 fn attrs(service: &str) -> Vec<KeyValue> {
     vec![KeyValue {

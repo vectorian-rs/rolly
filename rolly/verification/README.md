@@ -9,9 +9,9 @@ Run the commands below from `rolly/` unless a section changes directory. These a
 | Tool | What it verifies | Artifacts |
 |------|-----------------|-----------|
 | TLA+ | Byte budgets, flush/shutdown, spool/replay, and registry locks | `specs/*.tla` |
-| Kani | Protobuf encoding, trace IDs and sampling, metric hashing and buckets | [`proto`](../src/proto/kani_proofs.rs), [`trace_id`](../src/trace_id/kani_proofs.rs), [`metrics`](../src/metrics/kani_proofs.rs) |
+| Kani | Protobuf encoding, trace IDs and sampling, metric hashing and buckets | [`proto`](../src/proto/kani_proofs.rs), [`trace::id`](../src/trace/id/kani_proofs.rs), [`metrics`](../src/metrics/kani_proofs.rs) |
 | cargo-fuzz | Crash/panic freedom under arbitrary inputs | `fuzz/fuzz_targets/*.rs` |
-| proptest | Protobuf field encoding, trace-ID parsing, and encoding/merging OTLP requests | [`proto/tests.rs`](../src/proto/tests.rs), [`trace_id/tests.rs`](../src/trace_id/tests.rs), [`envelope/test_properties.rs`](../src/envelope/test_properties.rs) |
+| proptest | Protobuf field encoding, trace-ID parsing, and encoding/merging OTLP requests | [`proto/tests.rs`](../src/proto/tests.rs), [`trace/id/tests.rs`](../src/trace/id/tests.rs), [`envelope/properties.rs`](../src/envelope/properties.rs) |
 
 ## TLA+ Specifications
 
@@ -138,7 +138,7 @@ The property tests belong to the library unit-test target; no extra Cargo featur
 
 ```bash
 # Run the modules containing property tests (including their ordinary unit tests):
-cargo test -p rolly --lib -- proto::tests:: trace_id::tests:: envelope::test_properties::
+cargo test -p rolly --lib -- proto::tests:: trace::id::tests:: envelope::properties::
 # Or run the entire core unit suite:
 cargo test -p rolly --lib
 ```

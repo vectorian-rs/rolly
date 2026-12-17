@@ -1,5 +1,5 @@
-use super::test_support::{body, drain, framed, has_ext, TestDir};
-use super::*;
+use super::support::{body, drain, framed, has_ext, TestDir};
+use crate::spool::*;
 
 #[test]
 fn config_defaults() {

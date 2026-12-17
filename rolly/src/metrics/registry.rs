@@ -88,7 +88,7 @@ impl MetricsRegistry {
             histograms: RwLock::new(HashMap::new()),
             default_max_cardinality: max_cardinality,
             capture_exemplars,
-            start_time_unix_nano: crate::trace_id::now_nanos(),
+            start_time_unix_nano: crate::trace::id::now_nanos(),
         }
     }
 

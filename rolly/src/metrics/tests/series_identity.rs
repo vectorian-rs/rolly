@@ -1,5 +1,5 @@
-use super::snapshot::{Attrs, Exemplar, MetricSnapshot};
-use super::MetricsRegistry;
+use crate::metrics::snapshot::{Attrs, Exemplar, MetricSnapshot};
+use crate::metrics::MetricsRegistry;
 
 #[test]
 fn attrs_order_does_not_matter() {
@@ -25,7 +25,7 @@ const COLLIDING_A_REORDERED: &[(&str, &str)] = &[("e", "e"), ("a", "d")];
 
 #[test]
 fn colliding_attribute_sets_share_a_hash() {
-    use super::attributes::attrs_hash_unordered;
+    use crate::metrics::attributes::attrs_hash_unordered;
     assert_eq!(
         attrs_hash_unordered(COLLIDING_A),
         attrs_hash_unordered(COLLIDING_B)

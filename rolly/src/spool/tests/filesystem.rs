@@ -4,11 +4,11 @@ use std::os::unix::fs::PermissionsExt;
 #[cfg(any(unix, windows))]
 use std::path::Path;
 
-use super::fs::LOCK_FILE;
 #[cfg(unix)]
-use super::test_support::set_mode;
-use super::test_support::TestDir;
-use super::*;
+use super::support::set_mode;
+use super::support::TestDir;
+use crate::spool::fs::LOCK_FILE;
+use crate::spool::*;
 
 #[cfg(unix)]
 #[test]

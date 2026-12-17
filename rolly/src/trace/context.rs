@@ -134,7 +134,7 @@ fn valid_suffix(version: u8, suffix: &[u8]) -> bool {
 }
 
 fn hex<const N: usize>(bytes: &[u8]) -> Option<[u8; N]> {
-    crate::trace_id::decode_hex::<N, true>(bytes)
+    crate::trace::id::decode_hex::<N, true>(bytes)
 }
 
 fn valid_key(key: &str) -> bool {

@@ -1,5 +1,5 @@
-use super::snapshot::MetricSnapshot;
-use super::MetricsRegistry;
+use crate::metrics::snapshot::MetricSnapshot;
+use crate::metrics::MetricsRegistry;
 
 #[test]
 fn cardinality_limit_drops_excess() {

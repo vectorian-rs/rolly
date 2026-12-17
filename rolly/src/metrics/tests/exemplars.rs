@@ -1,5 +1,5 @@
-use super::snapshot::{Exemplar, ExemplarValue, MetricSnapshot};
-use super::MetricsRegistry;
+use crate::metrics::snapshot::{Exemplar, ExemplarValue, MetricSnapshot};
+use crate::metrics::MetricsRegistry;
 
 #[test]
 fn counter_no_exemplar_without_span() {

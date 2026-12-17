@@ -1,11 +1,11 @@
 use std::fs;
 use std::io::Write;
 
-use super::record::{crc32c, COUNT_BUFFER};
 #[cfg(unix)]
-use super::test_support::set_mode;
-use super::test_support::{body, drain, framed, has_ext, TestDir};
-use super::*;
+use super::support::set_mode;
+use super::support::{body, drain, framed, has_ext, TestDir};
+use crate::spool::record::{crc32c, COUNT_BUFFER};
+use crate::spool::*;
 
 #[test]
 fn crc32c_matches_check_value() {
