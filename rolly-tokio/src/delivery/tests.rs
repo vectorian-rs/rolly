@@ -1,7 +1,12 @@
+use super::retry::parse_retry_after;
 use super::*;
 use crate::test_http::{gunzip, header, read_request, read_request_with_headers, reply, OK};
+use reqwest::header::HeaderMap;
+use rolly::__private::MAX_RESPONSE_BYTES;
+use rolly::OtlpHeaders;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::time::SystemTime;
 use tokio::time::timeout;
 use tokio::{io::AsyncWriteExt, net::TcpListener};
 
@@ -255,27 +260,31 @@ async fn replay_honors_long_retry_after_without_overflowing() {
 fn verdicts_separate_answers_outages_and_other_failures() {
     use Verdict::*;
     let http = |code| Outcome::Http(StatusCode::from_u16(code).unwrap());
-    for (outcome, verdict) in [
-        (Outcome::Delivered, Taken),
-        (Outcome::PartialRejection(1), Taken),
-        (Outcome::Unconfirmed, Taken),
-        (http(400), Refused),
-        (http(413), Refused),
-        (Outcome::Deadline, Unanswered),
-        (Outcome::Disconnected, Unanswered),
-        (http(429), Down),
-        (http(503), Down),
-        (Outcome::Unreachable, Down),
-        (Outcome::ConnectFailed, Down),
-        (http(401), Failed),
-        (http(500), Failed),
-        (Outcome::Tls, Failed),
-        (Outcome::InvalidRequest, Failed),
-        (Outcome::Transport, Failed),
+    for (outcome, verdict, spillable) in [
+        (Outcome::Delivered, Taken, false),
+        (Outcome::Warning, Taken, false),
+        (Outcome::PartialRejection(1), Taken, false),
+        (Outcome::Unconfirmed, Taken, false),
+        (http(400), Refused, false),
+        (http(413), Refused, false),
+        (Outcome::Deadline, Unanswered, true),
+        (Outcome::Disconnected, Unanswered, true),
+        (http(429), Down, true),
+        (http(502), Down, true),
+        (http(503), Down, true),
+        (http(504), Down, true),
+        (Outcome::Unreachable, Down, true),
+        (Outcome::ConnectFailed, Down, true),
+        (http(401), Failed, false),
+        (http(500), Failed, false),
+        (Outcome::Tls, Failed, false),
+        (Outcome::InvalidRequest, Failed, false),
+        (Outcome::Transport, Failed, false),
         // Slow local compression says nothing about the collector.
-        (Outcome::CompressionDeadline, Failed),
+        (Outcome::CompressionDeadline, Failed, false),
     ] {
         assert_eq!(outcome.verdict(), verdict, "{outcome}");
+        assert_eq!(outcome.verdict().spillable(), spillable, "{outcome}");
     }
 }
 
