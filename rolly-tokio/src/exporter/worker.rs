@@ -1,26 +1,28 @@
 //! Background scheduling, upload jobs and drain barriers for the Tokio exporter.
 
+mod diagnostics;
 mod replay;
-use replay::DiskReplay;
+mod upload;
 
-use std::sync::atomic::Ordering;
+use diagnostics::FailureLog;
+use replay::DiskReplay;
+use upload::Uploader;
+
 use std::sync::Arc;
 use std::time::Duration;
 
-use bytes::Bytes;
 use rolly::spool::SpoolConfig;
 use rolly::Compression;
 use tokio::sync::{mpsc, watch};
 use tokio::task::{Id, JoinError, JoinSet};
 use tokio::time::Instant;
 
-use crate::buffer::Reservation;
-use crate::delivery::{self, Outcome, Verdict};
-use crate::spooler::{Spill, Spooler};
+use crate::delivery::Outcome;
+use crate::spooler::Spooler;
 
-use super::shared::{Drops, Shared, SnapshotHold};
-use super::stats::{Availability, HealthChange};
-use super::{Ack, METRICS, SIGNALS};
+use super::shared::Shared;
+use super::stats::Availability;
+use super::{Ack, SIGNALS};
 
 /// Dispatch slot for cumulative snapshots, after the signals in [`SIGNALS`].
 /// Snapshots go to the metrics endpoint.
@@ -37,41 +39,8 @@ pub(super) struct Worker {
     /// The disk spool, if one is configured and open.
     disk: Option<DiskReplay>,
     failures: FailureLog,
-    /// Drop reasons already warned about, as [`Drops`] bits.
+    /// Drop reasons already warned about, as `Drops` bits.
     warned: u8,
-}
-
-/// Failed exports are warned about at once for each endpoint, then at most
-/// once per [`FAILURE_LOG_INTERVAL`], with the number not reported between.
-/// An outage would otherwise print one warning per batch.
-#[derive(Default)]
-struct FailureLog {
-    last: [Option<Instant>; SIGNALS.len()],
-    suppressed: [u64; SIGNALS.len()],
-}
-
-const FAILURE_LOG_INTERVAL: Duration = Duration::from_secs(60);
-
-impl FailureLog {
-    /// Whether to warn about a failure now; if so, how many earlier failures
-    /// were not reported.
-    fn allow(&mut self, endpoint: usize, now: Instant) -> Option<u64> {
-        let recent = self.last[endpoint]
-            .is_some_and(|last| now.saturating_duration_since(last) < FAILURE_LOG_INTERVAL);
-        if recent {
-            self.suppressed[endpoint] += 1;
-            return None;
-        }
-        self.last[endpoint] = Some(now);
-        Some(std::mem::take(&mut self.suppressed[endpoint]))
-    }
-
-    /// The endpoint answered again: report its next failure at once.
-    /// Returns the failures not reported so far.
-    fn reset(&mut self, endpoint: usize) -> u64 {
-        self.last[endpoint] = None;
-        std::mem::take(&mut self.suppressed[endpoint])
-    }
 }
 
 /// Runs however the worker ends, including when its runtime shuts down or it
@@ -80,23 +49,6 @@ impl FailureLog {
 impl Drop for Worker {
     fn drop(&mut self) {
         self.shared.discard_queued();
-    }
-}
-
-/// Sends request bodies to the configured endpoints.
-#[derive(Clone)]
-struct Uploader {
-    client: reqwest::Client,
-    urls: Arc<[Option<String>; SIGNALS.len()]>,
-    compression: Compression,
-    timeout: Duration,
-}
-
-impl Uploader {
-    /// Send `body` to the endpoint of `signal`, which must be configured.
-    async fn upload(&self, signal: usize, body: Bytes) -> (Outcome, Option<Instant>) {
-        let url = self.urls[signal].as_deref().unwrap();
-        delivery::upload(&self.client, url, body, self.compression, self.timeout).await
     }
 }
 
@@ -296,13 +248,7 @@ impl Worker {
         }
         self.warn_about_drops();
         if shutdown {
-            for (endpoint, signal) in SIGNALS.iter().enumerate() {
-                let not_reported = self.failures.reset(endpoint);
-                if not_reported > 0 {
-                    tracing::warn!(target: crate::DIAGNOSTICS, signal = signal.directory_name(),
-                        not_reported, "Collector exports failed since the last warning");
-                }
-            }
+            self.failures.report_suppressed();
             // Release the spool directory before acknowledging shutdown.
             self.disk = None;
         }
@@ -320,7 +266,6 @@ impl Worker {
         if let Some(report) = &report {
             let now = Instant::now();
             let endpoint = report.signal;
-            let signal = SIGNALS[endpoint].directory_name();
             let attempt = report.attempt.as_ref();
             let change = self.shared.stats.record(
                 endpoint,
@@ -328,48 +273,10 @@ impl Worker {
                 report.collector.availability(),
                 now,
             );
-            match change {
-                Some(HealthChange::Down) => tracing::warn!(target: crate::DIAGNOSTICS,
-                    signal, "Collector endpoint is down"),
-                Some(HealthChange::Back(duration)) => {
-                    let not_reported = self.failures.reset(endpoint);
-                    tracing::info!(target: crate::DIAGNOSTICS,
-                        signal, outage_seconds = duration.as_secs_f64(), failures_not_reported = not_reported,
-                        "Collector endpoint is back");
-                }
-                None => {}
-            }
-            if let Some(attempt) = attempt.filter(|a| a.outcome.needs_diagnostic()) {
-                if let Some(not_reported) = self.failures.allow(endpoint, now) {
-                    // Outcome's Display omits request URLs and untrusted collector text.
-                    let (outcome, kept_on_disk) = (&attempt.outcome, attempt.kept_on_disk);
-                    match attempt.kind {
-                        AttemptKind::Export => tracing::warn!(target: crate::DIAGNOSTICS,
-                            signal, outcome = %outcome, kept_on_disk, not_reported,
-                            "Collector export did not complete cleanly"),
-                        AttemptKind::Replay { retrying_smaller } => {
-                            tracing::warn!(target: crate::DIAGNOSTICS,
-                            signal, outcome = %outcome, retrying_smaller, kept_on_disk, not_reported,
-                            "Collector replay did not complete cleanly")
-                        }
-                    }
-                }
-            }
+            self.failures.report(endpoint, change, attempt, now);
         }
         if let Some(disk) = &mut self.disk {
             disk.finished(id, report);
-        }
-    }
-
-    /// Warn once about each reason producers have dropped telemetry for.
-    /// Producers only set a bit: writing a warning could block them.
-    fn warn_about_drops(&mut self) {
-        let new = self.shared.drops.load(Ordering::Relaxed) & !self.warned;
-        self.warned |= new;
-        for (bit, message) in Drops::MESSAGES {
-            if new & bit != 0 {
-                tracing::warn!(target: crate::DIAGNOSTICS, "{message} (counted by telemetry_dropped_total)");
-            }
         }
     }
 
@@ -415,55 +322,7 @@ impl Worker {
             self.ready[signal] &= batch.remaining > 0;
             (batch.body, batch.payloads, Some(batch.reservation), None)
         };
-        // Snapshots share the metrics endpoint but are never spooled: the
-        // next one supersedes them.
-        let endpoint = signal.min(METRICS);
-        let disk = self.disk.as_ref().filter(|_| signal != SNAPSHOT);
-
-        let mut pending = crate::loss::PendingLoss(payloads as u64);
-        if let Some(disk) = disk.filter(|disk| disk.holds_back(endpoint)) {
-            // The endpoint looks unavailable: spool without trying it.
-            let spool = disk.spool.clone();
-            self.jobs.spawn(async move {
-                let _reservation = reservation;
-                pending.disarm(); // The spool owns drop accounting from here.
-                spool.append(signal, body, payloads, Spill::HeldBack).await;
-                Report::new(signal, Collector::Unknown)
-            });
-            return true;
-        }
-
-        let spool = disk.map(|disk| disk.spool.clone());
-        let uploader = self.uploader.clone();
-        self.jobs.spawn(async move {
-            // Budgets are released when the job ends, even on panic.
-            let _held: (Option<Reservation>, Option<SnapshotHold>) = (reservation, snapshot);
-            let (outcome, retry_at) = uploader.upload(endpoint, body.clone()).await;
-            pending.disarm(); // Completed uploads are reported, even on failure.
-            let verdict = outcome.verdict();
-            let kept = match spool {
-                Some(spool) if verdict.spillable() => {
-                    spool
-                        .append(signal, body, payloads, Spill::UploadFailed)
-                        .await
-                }
-                _ => false,
-            };
-            let collector = match verdict {
-                Verdict::Taken | Verdict::Refused => Collector::Answered,
-                Verdict::Unanswered | Verdict::Down => Collector::Down(retry_at),
-                // Not retried and not spooled, per the delivery rules.
-                Verdict::Failed => Collector::Unknown,
-            };
-            Report {
-                attempt: Some(Attempt {
-                    outcome,
-                    kept_on_disk: kept,
-                    kind: AttemptKind::Export,
-                }),
-                ..Report::new(endpoint, collector)
-            }
-        });
+        self.spawn_upload(signal, body, payloads, reservation, snapshot);
         true
     }
 }

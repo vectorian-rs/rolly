@@ -6,6 +6,8 @@
 
 `rolly-tokio/src/exporter/startup.rs` validates configuration, checks endpoints and starts the worker. `exporter/tests.rs` groups private suites under `exporter/tests/`, including admission checks in `exporter/tests/buffering.rs`. Run them with `cargo test -p rolly-tokio --lib -- exporter::tests::`.
 
+The worker schedules jobs in `exporter/worker.rs`. `exporter/worker/upload.rs` owns live uploads and the handoff to disk; `exporter/worker/diagnostics.rs` handles drop warnings, rate limiting and recovery reports. Replay decisions stay in `exporter/worker/replay.rs`.
+
 Tokio latency and fairness measurements live in `rolly-tokio/benches/producer_admission.rs`. External collector configs live in `rolly-tokio/tests/fixtures/`.
 
 ## Core encoding and tests
